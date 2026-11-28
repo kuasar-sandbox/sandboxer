@@ -40,7 +40,11 @@ class SelectedHelpers(unittest.TestCase):
         # MAKEFLAGS; this isolated fixture must use its observed fake compiler.
         self.env = {k:v for k,v in os.environ.items() if k not in
                     ('BASH_ENV', 'ENV', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'GNUMAKEFLAGS', 'MAKEFILES')}
-        self.env.update(PATH=str(commands)+':'+os.environ['PATH'], BUILD_LOG=str(self.log), CC=str(compiler))
+        # The source gate also prepends a make wrapper that injects its bound
+        # Go driver. Only this isolated fixture uses the system tool path;
+        # production recipes keep their selected workspace and compiler.
+        self.env.update(PATH=str(commands)+os.pathsep+os.defpath,
+                        BUILD_LOG=str(self.log), CC=str(compiler))
 
     def run_recipe(self, selected, arch='x86_64', fail=False):
         output = self.root/'output'
