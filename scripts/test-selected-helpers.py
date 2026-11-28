@@ -35,7 +35,11 @@ class SelectedHelpers(unittest.TestCase):
         (self.root/'scripts/build-compat-ch.sh').write_text('set -eu\nmkdir -p "$2"\n'
             'go -o "$2/cloud-hypervisor-compat"\n')
         self.log = self.root/'build.log'
-        self.env = {k:v for k,v in os.environ.items() if k not in ('BASH_ENV', 'ENV', 'MAKEFLAGS', 'MFLAGS')}
+        # An enclosing source gate may set GO as a make command-line variable.
+        # Recursive make propagates it through MAKEOVERRIDES independently of
+        # MAKEFLAGS; this isolated fixture must use its observed fake compiler.
+        self.env = {k:v for k,v in os.environ.items() if k not in
+                    ('BASH_ENV', 'ENV', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'GNUMAKEFLAGS', 'MAKEFILES')}
         self.env.update(PATH=str(commands)+':'+os.environ['PATH'], BUILD_LOG=str(self.log), CC=str(compiler))
 
     def run_recipe(self, selected, arch='x86_64', fail=False):
