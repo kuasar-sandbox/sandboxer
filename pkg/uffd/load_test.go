@@ -340,7 +340,8 @@ func TestCloseDrainsIoctlBeforeFDReuse(t *testing.T) {
 	_ = loadResult(t, done)
 }
 
-func TestConcurrentBackendLoadsShareWinningPage(t *testing.T) {
+// Race coverage: concurrent loads share page installation and ownership.
+func TestRaceConcurrentBackendLoadsShareWinningPage(t *testing.T) {
 	ops := newFakeIoctls()
 	h, _ := loadHandler(t, 1, 1, newRecordingSnapshot(PageSize, sparse.Data, 0x41), ops.ops())
 	var wg sync.WaitGroup
@@ -359,7 +360,8 @@ func TestConcurrentBackendLoadsShareWinningPage(t *testing.T) {
 	}
 }
 
-func TestCloseCancelsRegistrationWaitAndConcurrentAdoption(t *testing.T) {
+// Race coverage: Close overlaps descriptor adoption and load waiters.
+func TestRaceCloseCancelsRegistrationWaitAndConcurrentAdoption(t *testing.T) {
 	h, _ := loadHandler(t, 2, 1, ZeroSource{}, newFakeIoctls().ops())
 	done := make(chan error, 1)
 	go func() { done <- h.EnsureLoaded(context.Background(), PageSize, 1) }()

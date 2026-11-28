@@ -67,6 +67,21 @@ to the trusted platform configuration, not cases. See the
 [capability contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/test/README.md#static-execution-requirements)
 for supported names, checks and historical-input compatibility.
 
+## Explicit race cases
+
+Mark a shared-memory concurrency case with a `TestRace...` name and a nearby
+comment explaining the state being exercised. CI runs ordinary tests with
+`-skip=^TestRace` and the marked cases separately with `-race -run=^TestRace`.
+The shared platform selector compiles only packages containing those marks and
+fails on skipped or incomplete selected cases; a goroutine used only for a
+functional fixture does not by itself require race instrumentation.
+
+In the six-repository workspace, run
+`python3 -B ../kuasar-sandbox/ci/integration/race_cases.py` from this repository
+to execute the marked cases, or add `--list` to inspect selection without
+compiling tests. Trusted CI supplies the frozen selector through
+`KUASAR_RACE_CASE_RUNNER` for owner entries that invoke it.
+
 ## Documentation
 
 Follow the [project documentation policy](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/CONTRIBUTING.md#documentation-contributions). Maintain full English/Chinese pairs at `name.md` and `name_zh.md` with reciprocal selectors. Preserve requirements, identifiers, examples, diagrams, facts and links; record source-backed corrections. Existing complete English-only material may remain English-only. A summary or language-detector pass is not a complete translation.

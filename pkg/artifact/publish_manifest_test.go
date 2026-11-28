@@ -52,7 +52,8 @@ func (w *blockingPublishStoreWriter) Put(ctx context.Context, _ store.WriteAdmis
 	}
 }
 
-func TestManifestPublisherCoalescesConcurrentSameKeyPuts(t *testing.T) {
+// Race coverage: same-key callers share the in-flight publication map.
+func TestRaceManifestPublisherCoalescesConcurrentSameKeyPuts(t *testing.T) {
 	inner := &blockingPublishStoreWriter{started: make(chan struct{}), release: make(chan struct{})}
 	writer := newDeduplicatingStoreWriter(inner)
 	waiting := make(chan struct{})
@@ -120,7 +121,8 @@ func (w *parallelPublishStoreWriter) Put(ctx context.Context, _ store.WriteAdmis
 	}
 }
 
-func TestManifestPublisherKeepsDifferentKeyPutsConcurrent(t *testing.T) {
+// Race coverage: different-key callers update the shared publication map concurrently.
+func TestRaceManifestPublisherKeepsDifferentKeyPutsConcurrent(t *testing.T) {
 	inner := &parallelPublishStoreWriter{started: make(chan store.ContentKey, 2), release: make(chan struct{})}
 	writer := newDeduplicatingStoreWriter(inner)
 	admission := store.WriteAdmission{Generation: "G1"}

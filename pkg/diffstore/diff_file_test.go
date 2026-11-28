@@ -444,7 +444,8 @@ func TestEncryptedBlockCOWArbitraryIOAndShortIO(t *testing.T) {
 	}
 }
 
-func TestEncryptedBlockCOWConcurrentOverlappingWrites(t *testing.T) {
+// Race coverage: encrypted overlapping writes share block initialization state.
+func TestRaceEncryptedBlockCOWConcurrentOverlappingWrites(t *testing.T) {
 	const blocks = 64
 	const size = blocks * cowBlockSize
 	baseData := patternedBytes(size)

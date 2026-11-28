@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-func TestDirtyMonotoneConcurrentAndOffsetConversion(t *testing.T) {
+// Race coverage: concurrent updates share the dirty bitmap.
+func TestRaceDirtyMonotoneConcurrentAndOffsetConversion(t *testing.T) {
 	d, err := NewDirty(193 * 4096)
 	if err != nil {
 		t.Fatal(err)

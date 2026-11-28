@@ -1637,7 +1637,8 @@ func TestMemoryControllerRestoreNormalizesAllSnapshotRelationsBeforeOpeningRepor
 	}
 }
 
-func TestMemoryControllerRestoreNormalizationSerializesConcurrentReport(t *testing.T) {
+// Race coverage: restore normalization and reports share controller admission state.
+func TestRaceMemoryControllerRestoreNormalizationSerializesConcurrentReport(t *testing.T) {
 	const capacity = uint64(1 << 30)
 	cgroup := newMemoryCgroup(t, "max", "1")
 	fakeCH := newFakeCHMemory(t, capacity)
@@ -1804,7 +1805,8 @@ func TestMemoryControllerStopBeforeStartPreventsLateWorker(t *testing.T) {
 	}
 }
 
-func TestMemoryControllerConcurrentStartStopAlwaysJoinsWorker(t *testing.T) {
+// Race coverage: Start and Stop overlap on worker lifecycle state.
+func TestRaceMemoryControllerConcurrentStartStopAlwaysJoinsWorker(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		cfg := memoryTestConfig("")
 		cfg.Resources.Allocatable.Memory = "1GiB"

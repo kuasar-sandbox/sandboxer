@@ -162,7 +162,8 @@ func TestBackendSetPublishesAfterAllValidation(t *testing.T) {
 	}
 }
 
-func TestBackendSetConcurrentCommitHasOneWinner(t *testing.T) {
+// Race coverage: concurrent Bind calls publish one shared backend set.
+func TestRaceBackendSetConcurrentCommitHasOneWinner(t *testing.T) {
 	s := bindingSetForTest(t, BlockDeviceSpec{Capacity: 4096}, BlockDeviceSpec{Capacity: 4096})
 	const n = 32
 	type result struct {
