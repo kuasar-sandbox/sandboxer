@@ -140,7 +140,8 @@ func TestCOWCacheAgeObservesEntireIdlePrefix(t *testing.T) {
 
 // Concurrent I/O must never observe an unmapped or unprepared page while
 // physical capacity is growing or shrinking in the background.
-func TestElasticCacheConcurrentResizeIO(t *testing.T) {
+// Race coverage: resizing and I/O mutate the shared cache capacity and ownership state.
+func TestRaceElasticCacheConcurrentResizeIO(t *testing.T) {
 	const miB = 1 << 20
 	cache, err := NewElasticCache(32*miB, 16*miB, 8*miB)
 	if err != nil {

@@ -121,7 +121,8 @@ func TestCheckpointCOWDenseColdAndHotRead(t *testing.T) {
 	}
 }
 
-func TestCheckpointCOWDenseConcurrentReadWriteRetainsVersion(t *testing.T) {
+// Race coverage: active writes and retained-view readers share COW versions.
+func TestRaceCheckpointCOWDenseConcurrentReadWriteRetainsVersion(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run(fmt.Sprint(encrypted), func(t *testing.T) {
 			cow, want := reopenDenseReadCOW(t, encrypted)

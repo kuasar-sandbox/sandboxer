@@ -414,7 +414,8 @@ func TestNativeJournalBinaryFieldsAndLargeEntries(t *testing.T) {
 	}
 }
 
-func TestDiagnosticConcurrentWriteCloseWhileCongested(t *testing.T) {
+// Race coverage: diagnostic writers and Close share buffered output and shutdown state.
+func TestRaceDiagnosticConcurrentWriteCloseWhileCongested(t *testing.T) {
 	r := newNativeJournalReceiver(t)
 	r.fill(t)
 	fallback := &nativeJournalFallback{}

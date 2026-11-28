@@ -101,7 +101,8 @@ func TestCheckpointFilePoolReopenRejectsReplacement(t *testing.T) {
 	}
 }
 
-func TestCheckpointFilePoolConcurrentEviction(t *testing.T) {
+// Race coverage: concurrent readers share the descriptor pool and eviction bookkeeping.
+func TestRaceCheckpointFilePoolConcurrentEviction(t *testing.T) {
 	dir := t.TempDir()
 	p := newCheckpointFilePool()
 	defer p.Close()

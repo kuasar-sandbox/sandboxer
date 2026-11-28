@@ -145,7 +145,8 @@ func TestReadinessEmitterNilNotifierHasNoEffect(t *testing.T) {
 	e.notifyReady()
 }
 
-func TestReadinessEmitterConcurrentNotifications(t *testing.T) {
+// Race coverage: concurrent notifications share readiness transitions.
+func TestRaceReadinessEmitterConcurrentNotifications(t *testing.T) {
 	var mu sync.Mutex
 	var got []ReadinessEvent
 	e := newReadinessEmitter(func(event ReadinessEvent) {

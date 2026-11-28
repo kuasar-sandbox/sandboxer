@@ -43,7 +43,8 @@ func TestCOWCacheIndependentDiskWriteback(t *testing.T) {
 	checkDirtyCharges(t, c)
 }
 
-func TestCOWCacheConcurrentOwnersKeepQueuesAndAccounting(t *testing.T) {
+// Race coverage: concurrent disk owners share dirty queues and cache accounting.
+func TestRaceCOWCacheConcurrentOwnersKeepQueuesAndAccounting(t *testing.T) {
 	const owners, blocks, writes = 4, 12, 48
 	c := testCacheWithLimits(t, 8, 6, 2, cacheHooks{})
 	disks := make([]*Disk, owners)

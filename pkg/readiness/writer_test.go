@@ -88,7 +88,8 @@ func TestWriterEPIPEDisablesWithoutFailure(t *testing.T) {
 	}
 }
 
-func TestWriterConcurrentNotifyAndClose(t *testing.T) {
+// Race coverage: notifications race with closure of the shared readiness writer.
+func TestRaceWriterConcurrentNotifyAndClose(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

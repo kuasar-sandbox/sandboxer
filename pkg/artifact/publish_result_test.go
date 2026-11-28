@@ -265,7 +265,8 @@ func TestReportSkipEReplacementBoundary(t *testing.T) {
 	}
 }
 
-func TestReportConcurrentOperations(t *testing.T) {
+// Race coverage: publication calls share storage and publication result state.
+func TestRaceReportConcurrentOperations(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	storage, _ := NewProcessStorage(plaintextRefConfig())
