@@ -8,7 +8,7 @@
 
 SHELL := /bin/bash
 
-.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory test-e2e-scripts release test-release clean help
+.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline test-e2e-scripts release test-release clean help
 
 # ---------------------------------------------------------------------------
 # Architecture selection (identical block across all kuasar-sandbox repos)
@@ -117,10 +117,18 @@ e2e-launch-recovery:
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
 		-o "$(E2E_FIXTURE_DIR)/launch-recovery" ./test/fixtures/launchrecovery
 
-e2e-dirty-memory:
+e2e-dirty-memory: e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline
+
+e2e-dirty-memory-guest:
 	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/dirty-memory-guest" ./test/fixtures/dirtymemory
+
+e2e-memorycompare:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/memorycompare" ./test/fixtures/memorycompare
+
+e2e-memorybaseline:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/memorybaseline" ./test/fixtures/memorybaseline
 
 # The cgroup-control E2E must fork before libc or a language runtime starts in
@@ -134,6 +142,7 @@ e2e-cgroup-fork-probe:
 	python3 -c 'import struct,sys; h=open(sys.argv[1],"rb").read(64); assert h[:7]==b"\x7fELF\x02\x01\x01" and struct.unpack_from("<H",h,18)[0]=={"x86_64":62,"aarch64":183}[sys.argv[2]], "cgroup probe compiler produced the wrong target architecture"' "$(E2E_FIXTURE_DIR)/cgroup-fork-probe" "$(TARGET_ARCH)"
 
 test-e2e-scripts:
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-selected-helpers.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_cache_startup.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_case_timing.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_dirty_memory.py
