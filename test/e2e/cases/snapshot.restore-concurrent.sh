@@ -123,11 +123,32 @@ mkdiff() {
     mkfs.ext4 -q -F -O ^has_journal "$1.template"
 }
 
-wait_marker() { # <regex> <log> <pid> [attempts]
-    local attempts="${4:-600}"
-    for _ in $(seq 1 "$attempts"); do
-        grep -qE "$1" "$2" 2>/dev/null && return 0
-        kill -0 "$3" 2>/dev/null || return 1
+tick_record() { # <log> <minimum_tick> [expected_nonce]
+    # Check every record so a restarted process cannot hide behind an earlier
+    # matching record. Return the last tick and its in-memory process identity.
+    awk -v minimum="$2" -v nonce="${3:-}" '
+        /^TICK([[:space:]]|$)/ {
+            sub(/\r$/, "")
+            if (NF != 3 || $2 !~ /^[0-9]+$/ ||
+                $3 !~ /^NONCE=[0-9a-f]+$/ || length($3) != 38) {
+                invalid=1; exit
+            }
+            current=substr($3, 7)
+            if (nonce == "") nonce=current
+            if (current != nonce) { invalid=1; exit }
+            tick=$2
+        }
+        END {
+            if (invalid || tick == "" || tick + 0 < minimum) exit 1
+            print tick, nonce
+        }
+    ' "$1"
+}
+
+wait_tick() { # <log> <pid> <minimum_tick> [expected_nonce]
+    for _ in $(seq 1 600); do
+        tick_record "$1" "$3" "${4:-}" >/dev/null 2>&1 && return 0
+        kill -0 "$2" 2>/dev/null || return 1
         sleep 0.05
     done
     return 1
@@ -264,7 +285,7 @@ boot:
       diff: file://$WORK/blk1-a.diff
       diff_template: file://$WORK/blk1-a.diff.template
 launch:
-  args: ["-c", "import sys,time\nprint('PYBOOT-OK', flush=True)\ni=0\nwhile True:\n    print('TICK', i, flush=True)\n    i+=1\n    time.sleep(0.25)"]
+  args: ["-c", "import os,time\nnonce=os.urandom(16).hex()\nprint('PYBOOT-OK', flush=True)\ni=0\nwhile True:\n    print('TICK', i, 'NONCE='+nonce, flush=True)\n    i+=1\n    time.sleep(0.25)"]
   restart: never
   cgroup_control: true
 EOF
@@ -274,7 +295,7 @@ LOG_A="$OUT/cold-a.log"
 launch_run "-" "$WORK/cold-a.yaml" "$SID_A" "$WORK/a.ready" "$LOG_A"
 RUN_PIDS+=("$RUN_PID")
 await_ready "$SID_A" "$WORK/a.ready" "$RUN_READER_PID" "$RUN_PID" "$LOG_A"
-wait_marker '^TICK 10[[:space:]]*$' "$LOG_A" "$RUN_PID" \
+wait_tick "$LOG_A" "$RUN_PID" 10 \
     || { tail -40 "$LOG_A" >&2 || true; e2e_fail "cold boot did not reach TICK 10"; }
 
 SNAP_DIR="$WORK/snapshot"
@@ -285,7 +306,11 @@ wait "$RUN_PID" 2>/dev/null || true
 RUN_PIDS=()
 SNAP_FILE="$SNAP_DIR/$SID_A.snapshot"
 [ -f "$SNAP_FILE" ] || e2e_fail "snapshot is missing"
-PRE_SNAP_TICK="$(grep -oE '^TICK [0-9]+' "$LOG_A" | tail -1 | awk '{print $2}')"
+# The source has stopped and its output has drained. A cold restart generates
+# a different nonce even if its counter later catches up.
+SOURCE_RECORD="$(tick_record "$LOG_A" 10)" \
+    || e2e_fail "missing or invalid final source process record in $LOG_A"
+read -r PRE_SNAP_TICK SOURCE_NONCE <<< "$SOURCE_RECORD"
 WANT_TICK=$((PRE_SNAP_TICK + 5))
 
 # ============ Stage 2: concurrent restore of S onto TAP_B and TAP_C ========
@@ -335,9 +360,9 @@ for sid in "$SID_B" "$SID_C"; do
         || e2e_fail "$sid exec is not pinned to /init"
 done
 
-wait_marker "^TICK $WANT_TICK[[:space:]]*$" "$LOG_B" "$PID_B" \
+wait_tick "$LOG_B" "$PID_B" "$WANT_TICK" "$SOURCE_NONCE" \
     || { tail -40 "$LOG_B" >&2 || true; e2e_fail "restore B did not keep counting to TICK $WANT_TICK"; }
-wait_marker "^TICK $WANT_TICK[[:space:]]*$" "$LOG_C" "$PID_C" \
+wait_tick "$LOG_C" "$PID_C" "$WANT_TICK" "$SOURCE_NONCE" \
     || { tail -40 "$LOG_C" >&2 || true; e2e_fail "restore C did not keep counting to TICK $WANT_TICK"; }
 
 sleep 2 # let the guest finish network re-apply before pinging
@@ -392,7 +417,7 @@ launch_run "$SNAP_FILE" "$WORK/restore-x.yaml" "$SID_X" "$WORK/x.ready" "$LOG_X"
 RUN_PIDS+=("$RUN_PID")
 await_ready "$SID_X" "$WORK/x.ready" "$RUN_READER_PID" "$RUN_PID" "$LOG_X"
 PID_X="$RUN_PID"
-wait_marker "^TICK $WANT_TICK[[:space:]]*$" "$LOG_X" "$PID_X" \
+wait_tick "$LOG_X" "$PID_X" "$WANT_TICK" "$SOURCE_NONCE" \
     || { tail -40 "$LOG_X" >&2 || true; e2e_fail "cross-mode tap->tapfd restore did not keep counting"; }
 
 # The captured id is CH's runtime-assigned device id (not always _net0 for
@@ -434,7 +459,7 @@ boot:
       diff: file://$WORK/blk1-y.diff
       diff_template: file://$WORK/blk1-y.diff.template
 launch:
-  args: ["-c", "import time\nprint('NETUP', flush=True)\ni=0\nwhile True:\n    print('TICK', i, flush=True)\n    i+=1\n    time.sleep(0.25)"]
+  args: ["-c", "import os,time\nnonce=os.urandom(16).hex()\nprint('NETUP', flush=True)\ni=0\nwhile True:\n    print('TICK', i, 'NONCE='+nonce, flush=True)\n    i+=1\n    time.sleep(0.25)"]
   restart: never
   cgroup_control: true
 EOF
@@ -444,7 +469,7 @@ LOG_Y="$OUT/cold-y.log"
 launch_run "-" "$WORK/cold-y.yaml" "$SID_Y" "$WORK/y.ready" "$LOG_Y"
 RUN_PIDS+=("$RUN_PID")
 await_ready "$SID_Y" "$WORK/y.ready" "$RUN_READER_PID" "$RUN_PID" "$LOG_Y"
-wait_marker '^TICK 10[[:space:]]*$' "$LOG_Y" "$RUN_PID" \
+wait_tick "$LOG_Y" "$RUN_PID" 10 \
     || { tail -40 "$LOG_Y" >&2 || true; e2e_fail "tapfd cold boot did not reach TICK 10"; }
 
 SNAP_FD="$WORK/snap-fd"
@@ -455,7 +480,9 @@ wait "$RUN_PID" 2>/dev/null || true
 RUN_PIDS=()
 SNAP_FD_FILE="$SNAP_FD/$SID_Y.snapshot"
 [ -f "$SNAP_FD_FILE" ] || e2e_fail "S_fd snapshot is missing"
-PRE_SNAP_TICK_FD="$(grep -oE '^TICK [0-9]+' "$LOG_Y" | tail -1 | awk '{print $2}')"
+SOURCE_RECORD_FD="$(tick_record "$LOG_Y" 10)" \
+    || e2e_fail "missing or invalid final source process record in $LOG_Y"
+read -r PRE_SNAP_TICK_FD SOURCE_NONCE_FD <<< "$SOURCE_RECORD_FD"
 WANT_TICK_FD=$((PRE_SNAP_TICK_FD + 5))
 
 mk_restore_yaml "$WORK/restore-d.yaml" "$TAP_D" "${GUESTIPS[3]}" "$WORK/blk1-d.diff" "$MAC_B"
@@ -466,7 +493,7 @@ launch_run "$SNAP_FD_FILE" "$WORK/restore-d.yaml" "$SID_D" "$WORK/d.ready" "$LOG
 RUN_PIDS+=("$RUN_PID")
 await_ready "$SID_D" "$WORK/d.ready" "$RUN_READER_PID" "$RUN_PID" "$LOG_D"
 PID_D="$RUN_PID"
-wait_marker "^TICK $WANT_TICK_FD[[:space:]]*$" "$LOG_D" "$PID_D" \
+wait_tick "$LOG_D" "$PID_D" "$WANT_TICK_FD" "$SOURCE_NONCE_FD" \
     || { tail -40 "$LOG_D" >&2 || true; e2e_fail "cross-mode tapfd->tap restore did not keep counting"; }
 
 if grep -q "net_fds=" "$LOG_D"; then
@@ -535,10 +562,10 @@ readiness_wait_event "$WIN_READY" 2 ready "$WIN_PID" \
 readiness_stop_watchdog
 readiness_assert_wire "$WIN_READY" "$WIN_READER" $'control_ready\nready\n' \
     || e2e_fail "collision winner readiness wire is not exact"
-wait_marker "^TICK $WANT_TICK[[:space:]]*$" "$WIN_LOG" "$WIN_PID" \
+wait_tick "$WIN_LOG" "$WIN_PID" "$WANT_TICK" "$SOURCE_NONCE" \
     || { tail -40 "$WIN_LOG" >&2 || true; e2e_fail "collision winner did not keep counting to TICK $WANT_TICK"; }
 
-grep -qE "Resource busy|ResourceBusy|EBUSY|ConfigureTap" "$LOSE_LOG" \
+grep -qE 'ConfigureTap\(Os[[:space:]]*\{[[:space:]]*code:[[:space:]]*16,' "$LOSE_LOG" \
     || { tail -40 "$LOSE_LOG" >&2 || true; e2e_fail "collision loser log lacks an EBUSY signature"; }
 
 kill -TERM "$PID_CB" "$PID_CC" 2>/dev/null || true
