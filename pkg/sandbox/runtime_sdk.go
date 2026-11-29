@@ -842,6 +842,9 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 				// derive from that effective baseline without changing callers.
 				portable.Boot.Kernel = r.hostProjection.KernelRef
 				portable.Boot.Runtime = r.hostProjection.RuntimeRef
+				// A separately started Runtime owns the boot parameters that
+				// actually took effect, even when its source baseline differs.
+				portable.Boot.Cmdline = cfg.Boot.Cmdline
 				err = portable.Validate()
 			} else {
 				matched, matchErr := config.RuntimeContentMatches(portable.Boot.Runtime, r.hostProjection.RuntimeRef)
@@ -1112,7 +1115,10 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	}
 	ls.Files = cfg.ProtoFiles()
 	ls.Init = toProtoInit(cfg.Init)
-	ls.Plugins = toProtoPlugins(cfg.Launch.Plugin)
+	ls.Plugins, err = toProtoPlugins(cfg.Launch.Plugin)
+	if err != nil {
+		return fail(err)
+	}
 	ls.SharePID = cfg.Launch.PIDNamespace == "shared"
 	ls.StopGraceSec = cfg.StopGraceSeconds()
 	ls.Stdio = spec.Stdio.ProtoSpec()

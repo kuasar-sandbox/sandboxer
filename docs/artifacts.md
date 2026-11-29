@@ -324,22 +324,52 @@ newline. An output write failure is a command failure.
 Sandbox E:
 
 ```json
-{"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
+{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
 ```
 
 Snapshot S:
 
 ```json
-{"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
+{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
 ```
 
-Sandbox has only `sandboxRef` and `removedRefs`; Snapshot additionally has
-`snapshotRef`. Snapshot's `sandboxRef` is the E actually referenced by final S,
+`refs:true` supplies every applicable complete reference set. `sandboxRefs`
+contains final E and every immutable root/data-disk layer, including attached
+Workspace disks; `snapshotRefs` contains final S and its memory parents. The
+examples above have no retained parents. Arrays are sorted and unique, contain
+their corresponding roots, and describe sets rather than recovery order.
+Snapshot's `sandboxRef` is the E actually referenced by final S,
 including a reused E or the selector of its chosen Bundle carrier. For example,
 an E in the final located Bundle is `file://<carrier>.bundle@manifest:<E-key>@location:<name>`;
 an E chosen from remote storage remains `manifest://<E-key>`. Equal content keys
 in different carriers, locations or domains do not by themselves identify the
-same reference. Empty `removedRefs` is `[]`, never `null`.
+same reference. A complete report always includes `removedRefs`; an empty
+difference is `[]`, never `null`. Completeness describes known metadata, not a
+new check that every retained object is currently accessible.
+
+`refs:false` retains only the required roots and omits `snapshotRefs`,
+`sandboxRefs`, `diskRefs` and `removedRefs`. Even an empty or null `removedRefs`
+is invalid in this form. Missing arrays do not describe empty dependencies or
+an empty difference. A decoder accepts only the exact old S/E report shape
+without `refs`, validates it under the old rules, then normalizes it to
+`refs:false` and drops the old difference. Explicit false cannot use that
+compatibility branch. Null/wrong-type `refs`, duplicate or unknown fields,
+role mismatches and trailing output remain errors.
+
+The same report contract applies to `export --upload --json`, including live E,
+assembled E and selected-disk upload. Local `export --output` and every
+`snapshot` command retain their existing JSON and default output. Publish's
+default full root ref, E upload's default bare Manifest key and selected-disk
+upload's default bare DiskV1 remain unchanged.
+
+Selected-disk `export --source-ref REF --disk NAME --upload --json` returns
+`disk: DiskV1` together with `refs:true`, `diskRefs` and `removedRefs`, including
+the `--to-ref-location` variant. `diskRefs` contains the final `disk.base` and
+all `disk.base_from_refs`, sorted and deduplicated. There is no `diskRef` field;
+capacity and layer order remain in `disk`. Only the selected disk participates
+in its difference: lookup S/E roots, unrelated disks and memory are excluded.
+`--output`, with or without `--json`, still returns a bare DiskV1. Consumers of
+the former bare single-disk `--upload --json` must read the new `disk` field.
 
 `removedRefs` is the original topology minus the retained final topology within
 the operation's existing parsing boundary. It includes old roots and known local
@@ -355,6 +385,8 @@ Unchanged opaque branches retain their known boundaries without descendant scans
 
 With `--skip-verify-ref`, an old replaced ref is a leaf whether readable or
 missing. Reporting never opens old E or its descendants to discover removals.
+An unselected Bundle lookup alias without a known carrier is omitted from the
+known old set; it must not be reported as a Manifest Store object.
 An explicit native `(base=A, base_from_refs=[B,C])` still knows all of A/B/C,
 including the explicit `--reduce-ref A=X` shortcut. Default verification may
 reuse the original config it already parsed for equivalence. Reporting adds no
@@ -378,8 +410,11 @@ selector leaving the topology does not mean the physical Bundle is unreferenced;
 other checkpoints, retained versions or sandboxes can still use it. Source
 retention and garbage collection remain their owners' responsibilities.
 
-The library retains `PublishResult.Role`/`Ref` and adds `SandboxRef` and
-`RemovedRefs`; `result.Report()` produces the safe public `PublishReport`.
+The library retains `PublishResult.Role`/`Ref`, the paired `SandboxRef`, complete
+scoped reference sets and the known difference; `result.Report()` produces the
+safe public `PublishReport`. `ExportDisk(ctx, req)` still returns DiskV1;
+`ExportDiskWithReport(ctx, req)` returns the same final DiskV1 and its report
+metadata from one export, with `Report()` providing the public disk report.
 Image-only `PublishSource(ctx, RoleImage, source)` callers are unchanged. For an
 already assembled Snapshot, the caller supplies its known final E:
 
@@ -387,9 +422,10 @@ already assembled Snapshot, the caller supplies its known final E:
 result, err := publisher.PublishSource(ctx, artifact.RoleSnapshot, source, cfg.SandboxRef)
 ```
 
-This creation path owns no original root, so its removals are empty. It uses the
-caller-supplied role and final E without scanning the assembled source or opening
-its published dependencies. The caller keeps ownership of the assembled source.
+This opaque creation path uses the caller-supplied role and final E without
+scanning the assembled source or opening its published dependencies. If its
+S/E report is requested, it returns `refs:false` and omits all collections,
+including `removedRefs`. The caller keeps ownership of the assembled source.
 
 ```bash
 sandbox-ctl publish --json --quiet --to-ref-location release=file:///srv/sandbox-artifacts ./s1.snapshot
@@ -485,7 +521,7 @@ file://<digest>.overlay@digest:<digest>
 The destination host resolves disk refs through actual paths, a source directory, or named ref-locations. Boot component policy depends on how the sandbox starts:
 
 - Every cold startup uses the selected target kernel/runtime. A valid `<configured-kernel-path>.sha256` sidecar supplies kernel identity; when absent, the raw kernel is hashed once before CH starts. The runtime Bundle supplies its declared footer identity.
-- Cold `run --from` and the SDK `RunSource.Apply` path derive a new C0 with those target identities while retaining the source workload, disk graph and ancestry. The source E is unchanged; its old boot identities do not constrain a new cold boot.
+- Cold `run --from` and the SDK `RunSource.Apply` path derive a new C0 with those target identities and the actual runtime cmdline while retaining the source workload, disk graph and ancestry. Omitted `boot.cmdline` inherits E's extras; an explicit string replaces them, including an empty string to clear them. The new C0 and subsequent exports retain the selected extras without accumulating the source value. The source E is unchanged; its old boot identities do not constrain a new cold boot.
 - Memory restore preserves the original C0 and resumes the captured kernel. It does not require, open, or hash an external kernel or read a kernel sidecar. Its external runtime must match C0 by **digest scheme and digest**; the serialized basename is only a lookup hint, so the configured file may have a different name.
 
 The source-cold reprojection requires the original `LaunchSpec` returned by
@@ -863,6 +899,8 @@ These use separate schemas. Re-snapshot can merge disk layers and memory layers 
 
 Snapshot/export dependency planning materializes only node-local dependencies that lack portable provenance. Remote `manifest://` refs remain unchanged, as do already located file refs. If a logical Manifest comes from a located Bundle, its ref becomes that Bundle's canonical located `@manifest` selector. Consequently a Manifest-backed immutable root image is not duplicated as a new `.overlay` every time a snapshot is saved or published, and located parent chains are not copied into the new publication directory. Unlocated local tarstream/Bundle dependencies are validated before freeze and materialized when the destination does not already own them so the portable root does not depend on the calling node's private paths. Immutable root carriers materialize as `.image`; only root/data writable layers that must be retained as separate dependencies materialize as `.overlay`. The current writable root top is carried by Sandbox E's payload and does not produce another `.overlay`.
 
+Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; a local output Bundle contains only the new layers. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding-and-directory-projections) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
+
 <a id="checkpoint-history"></a>
 
 ### Managed checkpoint history and selective cleanup
@@ -998,6 +1036,40 @@ restore protection and saving; otherwise it cancels and joins the entire writer,
 closes RAM, then atomically publishes RAMReleased + Discarded. Late FileReady is
 forbidden. Cancellation needs no directory EX, so other holders cannot block it;
 ordinary GC later reclaims physical files.
+
+<a id="secret-plugins"></a>
+
+## Customer keys from Secret plugins
+
+`MANIFEST_KEY` and `manifest.key` accept either a 64-character hexadecimal
+customer key or a Secret plugin reference. `MANIFEST_KEY` retains precedence.
+The reference stays as text in configuration and the process environment;
+accelerator SDK resolves its actual 32-byte key when artifact access needs it.
+
+```bash
+export KUASAR_SECRET_PLUGINS='kms::/run/secret-broker.sock:cache_ttl=30s:cache_size=4k'
+export MANIFEST_KEY='@kms/tenant-a/manifest-v1'
+```
+
+The broker socket must be accessible to the host process running
+`sandbox-ctl`, including through any container mount boundary. Configure its
+environment before starting that process; no broker socket or customer key is
+needed inside the Guest. YAML references must be quoted, for example
+`key: "@kms/tenant-a/manifest-v1"`.
+
+The SDK splits a reference at its first `/`. The remaining key is opaque and
+keeps further `/` or `_` characters; it cannot contain a colon or whitespace.
+An unknown plugin or failed resolution is an error and never selects the
+configuration-file key as a fallback. Content IDs and artifact references such
+as `manifest://...` keep their existing syntax.
+
+Each `ProcessStorage` resolves its customer key at most once and keeps that
+result for its Manifest, Bundle, local/ref tarstream and DIFF access, including
+borrowed views and checkpoint saving. The plugin's cache TTL controls future
+SDK resolutions; it does not rotate an existing storage object's key. Use
+stable, versioned secret names and retain the corresponding key while its
+encrypted artifacts are needed. SDK embeddings continue to supply a scoped
+resolver through `NewProcessStorageWithCustomerKey`.
 
 <a id="artifact-publication"></a>
 
@@ -1172,15 +1244,16 @@ E2B memory=true
 
 S/E suffix geometry, deterministic ZIP encoding and sparse prefix/append views are implemented by `accelerator/pkg/tailzip`. Sandboxer supplies ordered role entries and size limits; the Sandbox/Snapshot modules retain their portable config, JSON/state and device-topology validation. Logical reference locations use `manifest.RefLocations`.
 
-<a id="related"></a>
+<a id="physical-retirement"></a>
 
-## Related documentation
+## Deferred physical retirement of a frozen runtime
 
-[Runtime: start, control, capture and restore](runtime.md) | [Sandbox configuration reference](configuration.md) | [Guest memory and lazy restore](memory.md) | [Block storage: devices, writable state and checkpoints](block-storage.md) | [Resource control and usage accounting](resources.md) | [Guest ABI: boot, applications and host protocols](guest-abi.md) | [VMM integration and Cloud Hypervisor patches](vmm.md)
-
-[Component entry](../README.md) · [Native builds and patch materials](../native-deps/README.md)
-
-### Deferred physical retirement of a frozen runtime (#476)
+For managed checkpoint pauses, completion of runtime retirement and release of
+its physical RAM are separate events. The retained holder owns pending save and
+release work; keep its files and process under the node owner until that work
+finishes. Publish the selected capture before relying on it on another node.
+The [checkpoint workflow](block-storage.md#checkpoints) defines the local and
+portable completion boundaries.
 
 For negotiated managed captures, an irreversible checkpoint commit fences the
 old execution, joins its backends, releases ordinary disk and RunDir ownership,
@@ -1201,3 +1274,11 @@ CPU tail is unknown. S/E, Bundle and tarstream formats are unchanged. An older
 host without the capability uses the original record version and synchronous
 CH exit. Older readers fail closed on local v3 records; handle these local
 captures before downgrading a node to a reader that does not support v3.
+
+<a id="related"></a>
+
+## Related documentation
+
+[Runtime: start, control, capture and restore](runtime.md) | [Sandbox configuration reference](configuration.md) | [Guest memory and lazy restore](memory.md) | [Block storage: devices, writable state and checkpoints](block-storage.md) | [Resource control and usage accounting](resources.md) | [Guest ABI: boot, applications and host protocols](guest-abi.md) | [VMM integration and Cloud Hypervisor patches](vmm.md)
+
+[Component entry](../README.md) · [Native builds and patch materials](../native-deps/README.md)

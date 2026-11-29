@@ -2,13 +2,50 @@
 
 # Sandbox 配置参考
 
-本页定义 Host `sandbox.yaml`、有序覆盖、有效默认值和输出目标。先理解字段归属示例，
-再渲染最终配置并运行。配置选择策略；[Runtime](runtime_zh.md) 定义消费配置的操作，
+本页定义 Host `sandbox.yaml`、有序覆盖、有效默认值和输出目标。先准备冷启动工作负载配置或仅含
+Host 字段的恢复投影，再渲染最终配置并运行。配置选择策略；[Runtime](runtime_zh.md) 定义消费配置的操作，
 [资源](resources_zh.md)定义 Budget 与计量，[块存储](block-storage_zh.md)定义存储生命周期。
 
 E/S 的可移植 schema 由[制品](artifacts_zh.md#portable-config)定义；Guest 消息和进程语义由
 [Guest ABI](guest-abi_zh.md)定义。Manifest/store/crypto/cache 配置仍由 accelerator 负责，
 共用 YAML 输入并不意味着这些字段属于 sandbox schema。
+
+## 准备工作负载配置
+
+新应用选择已发布的 Kernel、Runtime、flatten 后镜像及可写文件系统源。新的 ext4 upper 或数据盘
+可以使用内建初始化器。以下完整冷启动配置使用镜像 Entrypoint/Cmd，并增加独立 workspace 数据盘：
+
+```yaml
+resources:
+  capacity: {cpu: 2, memory: 2GiB}
+  allocatable: {cpu: 2, memory: 2GiB}
+boot:
+  kernel: file:///absolute/release/bin/vmlinux
+  runtime: file:///absolute/release/bin/sandbox-runtime.bundle
+  root:
+    base: file:///absolute/images/app.img
+    overlay:
+      diff_template: mkfs://ext4?size=1GiB
+  disks:
+    - name: work
+      diff_template: mkfs://ext4?size=8GiB
+mounts:
+  - {target: /workspace, type: disk, source: work}
+```
+
+替换绝对路径、按工作负载选择容量，再执行
+`sandbox-ctl config --config sandbox.yaml --check strict`。初始化器使用文档定义的无 journal ext4
+格式；需要其他特性时使用外部模板。其容量是设备大小，不是 Host 空间预留，也不是文件系统扩容命令。
+详见[文件系统源](#disk-capacity)。
+
+Workspace 是捕获图中的独立磁盘。从 E 派生或恢复 S 时，其名称、数组位置和挂载拓扑必须稳定。
+普通自动创建的 writer 在 Runtime 退出时删除；依赖保留前，先捕获状态或选择显式/checkpoint 所有权流程。
+预留 `slot` 只声明未来设备，即使带容量也仍未绑定，直到 `disk bind` 收到完整磁盘定义。数据在启动后
+才到达时使用[延迟绑定](#late-binding)，无需准备占位文件或尝试在恢复时修改磁盘拓扑。
+
+内存恢复先用 `sandbox-ctl config --config sandbox.yaml --mode restore -o restore-host.yaml`
+生成仅含 Host 字段的文件，再检查当前 Host 路径和网络身份。不要把冷启动的 `launch`、`files`、
+`mounts` 或 `init` 复制进去；这些属于捕获状态。完整步骤见[独立使用流程](runtime_zh.md#standalone-workflow)。
 
 <a id="sandbox-yaml"></a>
 
@@ -184,7 +221,7 @@ Size 是 `512MiB` 等字节大小字符串；duration 是 `30s` 等 Go duration 
 | `network.interface` | String；有 source 时 `eth0` | 无网络 source 时所有 Guest 网络字段必须为空 |
 | `boot.kernel` | 本地绝对 `file://` 引用 | 冷启动 kernel binding；内存恢复接受但忽略此字段，不依赖外部 kernel。冷启动身份/sidecar 规则见 [Runtime](runtime_zh.md#runtime-sdk) |
 | `boot.runtime` | 本地绝对 `file://` 引用 | Runtime Bundle binding；恢复匹配捕获的 digest scheme 和 footer 声明摘要，不比较 basename。原 basename 仅用于同目录候选查找；见[选择规则](runtime_zh.md#restore) |
-| `boot.cmdline` | String；空 | 与自动启动参数合并的额外参数；仅供冷启动 Host 输入 |
+| `boot.cmdline` | String；空 | 原样追加在自动启动参数之后的额外参数；仅供冷启动 Host 输入 |
 | `boot.root.base` | Artifact ref；single-disk 模式可省略 | Overlay 模式必须的 EROFS lower；single-disk 模式可选 ext4 lower |
 | `boot.root.overlay` | Object；省略选择 single disk | 存在时选择独立只读 lower 和可写 ext4 upper |
 | `boot.root.diff`、`boot.root.diff_template`、`boot.root.base_from_refs` | Local ref、模板引用、有序 ref list | 仅 single-disk 的可写绑定、provisioning template 和 lower chain；与 overlay 互斥 |
@@ -200,6 +237,8 @@ Lower chain 要求 base。冷启动的可写 ext4 设备需要可挂载 base/tem
 启用 `--enable-checkpoint` 后，可写文件归于派生的 checkpoint 目录，包括自动选择的路径，正常退出后也保留。
 该模式的[归属与清理规则](block-storage_zh.md#checkpoints)由块存储契约定义。容量来自所选磁盘源，
 不是 quota 或 resize flag，见[容量与迁移](#disk-capacity)。
+
+<a id="late-binding"></a>
 
 ### 延迟绑定与子目录挂载
 
@@ -225,7 +264,30 @@ sandbox-ctl export --source-ref "$PAUSED_E" --disk work --output "$OUT" > work.d
 sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json
 ```
 
-本地输出为包含所需块层的 Bundle。跨宿主交付可用 `--upload` 发布内容，并向两端提供相应的 Manifest 配置。初始化新盘时，`--disk-spec` 也可读取含 `kind: disk`、`version: 1` 以及 `diff_template` 或 size-only 创建容量的 JSON。绑定可以通过 `--ref-location NAME=file:///dir` 提供命名位置。
+单盘导出与 Sandbox 发布遵循相同的依赖规则。已发布的纯块层 `manifest://` 引用，以及带不可变身份的具名文件引用（包括 Bundle 选择器），会原样保留，不打开其 payload。目标参数决定仍需物化的层写到哪里：
+
+| 目标参数 | 新物化层的位置 | 返回的新层引用 |
+| --- | --- | --- |
+| `--output DIR` | 本地的一个 Bundle | 带 Bundle 成员选择器的绝对文件路径 |
+| `--upload` | 配置的 Manifest Store | `manifest://` 引用 |
+| `--upload --to-ref-location NAME=file:///absolute/dir` | 具名目录中的一个 Bundle | 带 `@location:NAME` 的相对 Bundle 成员选择器 |
+
+具名目标替代 Manifest Store 目标。其语法、校验和输入位置冲突规则与 `sandbox-ctl publish --to-ref-location` 一致。目标名称也用于解析同名来源引用；显式提供同名 `--ref-location` 时，必须指向同一目录。仅涉及文件的具名导出可以省略 Manifest 配置，通过 `MANIFEST_KEY` 满足默认 Bundle 加密策略。完整盘图已经发布时，不新建 Bundle，也不写入 Store 或具名目录。返回的 `DiskV1` 始终列全有序层图，可以同时包含新生成和原样保留的引用。
+
+默认 stdout 及本地 `--output --json` 仍为裸 DiskV1。显式 `--upload --json`
+返回 `disk: DiskV1` 与 `refs`、`diskRefs`、`removedRefs`；将该 JSON 用于绑定时
+需要提取 `disk` 字段。详见[上传报告合同](artifacts_zh.md#publication-report)。
+
+`export --to-ref-location` 仅支持与 `--source-ref E-or-S --disk NAME --upload` 一起使用；实时捕获、`--checkpoint`、通过 `--from` 组装镜像，以及 `--output` 均不接受此参数。例如：
+
+```bash
+sandbox-ctl export --source-ref "$PAUSED_E" --disk work \
+  --upload --to-ref-location shared=file:///srv/disk-exports > work.disk.json
+sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json \
+  --ref-location shared=file:///srv/disk-exports
+```
+
+更换输出目录不会搬迁已经发布的父层。接收端仍需能够访问这些父层，并提供相应的命名位置映射和密钥。源沙箱私有的 checkpoint 版本和未发布 Bundle 成员需要物化，清理源沙箱后导出的盘仍可使用。缺少已记录容量时读取顶层元数据、转换旧式 Sandbox 包装的磁盘层，或在层数超限时合并完整视图，仍会读取所需来源。初始化新盘时，`--disk-spec` 也可读取含 `kind: disk`、`version: 1` 以及 `diff_template` 或 size-only 创建容量的 JSON。绑定可以通过 `--ref-location NAME=file:///dir` 提供命名位置。
 
 ### 工作负载字段
 
@@ -241,6 +303,7 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json
 | `launch.pid_namespace` | `private`、`shared`；`private` | Private 使应用成为 namespace PID 1；shared 暴露负责回收孤儿的 Runtime PID 1 |
 | `launch.user` | 身份 String；镜像 user，否则 root | `uid:gid` 或 `name:group` |
 | `launch.stop_signal` | 信号名/数字；镜像值，否则 `SIGTERM` | 停止信号 |
+| `launch.restore_signal`、`launch.plugin[].restore_signal` | 可选信号名或十进制字符串；无默认值 | 内存恢复时独立通知存活的主程序/plugin 主进程；`""` 清除继承。Linux 1–64；[Guest 约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#restore-notifications) |
 | `launch.stop_grace_period` | Duration；`10s` | SIGKILL 前宽限期，以整秒传给 Guest |
 | `launch.start_timeout` | Duration；空/零无强制限制 | Host 等待 `launch_ack`，包含有序 init 工作 |
 | `launch.plugin[].exec`、`.args`、`.env`、`.workdir`、`.user` | String/list/map/string/string | 同 workload root/cgroup 内的伴随进程；进程 ABI 见 [Guest ABI](guest-abi_zh.md#launch-spec) |
@@ -251,6 +314,16 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json
 | `init[].exec`、`.args`、`.env`、`.workdir`、`.user` | String/list/map/string/string | 应用启动前按顺序执行的一次性命令 |
 | `init[].timeout` | Duration；空/零无限制 | 非零退出或 timeout 中止初始化 |
 | `metadata` | String map；空 | Opaque portable 值，runtime 不解释 |
+
+### 恢复信号策略
+
+支持 `restore_signal: SIGUSR1`、`restore_signal: USR1` 或 `restore_signal: "10"`。
+普通冷启动省略表示不通知；从 E 冷派生时省略继承，显式 `restore_signal: ""` 清除。
+主程序与 plugin 字段相互独立，plugin 列表继续整体替换。策略可持久保存，并随导出和
+捕获保留。内存 restore 使用捕获的策略，拒绝 launch 覆盖。本字段不继承 OCI StopSignal
+或停止信号默认值。信号不等待业务初始化完成；systemd 用户可以按
+[Guest 约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#restore-notifications)
+在 `sandbox-restore.target` 上注册同步服务。
 
 ### Systemd 启动策略
 
@@ -299,12 +372,14 @@ Capture 命令的 `--timeout` 由 [Runtime 操作](runtime_zh.md#snapshot)单独
 
 | Owner | Fields |
 |---|---|
-| Artifact strong | root/data immutable graph, disk count/order/name, topology, self position, cmdline |
+| Artifact strong | root/data immutable graph, disk count/order/name, topology, self position |
 | Host strong | kernel/runtime actual path, active diff/template, cgroup/controller, network provider, timeout, usage, manifest/crypto/ref-location, CH binary |
-| Persistent override allowed | resources workload defaults, launch, mounts, files, init, metadata |
+| Persistent override allowed | `boot.cmdline`, resources workload defaults, launch, mounts, files, init, metadata |
 | Instance-only | IP/MAC/hostname, ephemeral files/env, stdio/forward |
 
 受保护字段有冲突时明确报出 field context. Host不能通过省略或 YAML merge静默改变 disk graph. Persistent `mounts` 可以修改普通 tmpfs/empty mount 的声明,但 data-disk mount 的 source、target、subpath 和顺序 必须保持 artifact topology,不能借 mount override移动磁盘.
+
+`boot.cmdline` 随目标 kernel 一起选择：省略时继承源 E 的额外参数，显式空字符串清除它们，非空字符串替换它们。选定的字符串写入新 C0 和后续导出制品，不与源 E 的额外参数累加。Sandboxer 将其原样追加在自动启动参数之后，保留引号、空白与顺序；重复参数遵循对应 Linux 参数的语义。内存恢复拒绝显式提供 `boot.cmdline`，并保留捕获的参数值。
 
 Network必须满足:
 
@@ -315,7 +390,7 @@ portable interface       == explicitly supplied host interface
 
 Direct EROFS E只有 read-only image. 目标 host必须提供可用 `diff_template`（含 `mkfs://ext4?size=...`），或已格式化的 explicit diff. 缺少可挂载 upper时在 controller/network/CH side effect 前失败.
 
-最终调用普通 `sandbox.Run`;`run --from` 不进入 `restore.Run`. 从来源派生的冷启动解析目标 kernel/runtime 身份，并将其写入新 C0，同时保留生效的来源工作负载与磁盘图。来源 boot 身份不要求冷启动继续使用旧 kernel/runtime，也不放宽上面的受保护字段。内存恢复则保留捕获的 C0，需要兼容的本地 runtime 绑定，但不依赖外部 kernel。
+最终调用普通 `sandbox.Run`;`run --from` 不进入 `restore.Run`. 从来源派生的冷启动解析目标 kernel/runtime 身份，并将其与选定的 cmdline 一起写入新 C0，同时保留生效的来源工作负载与磁盘图。来源 boot 身份不要求冷启动继续使用旧 kernel/runtime，也不放宽上面的受保护字段。内存恢复则保留捕获的 C0，需要兼容的本地 runtime 绑定，但不依赖外部 kernel。
 
 默认 `run --from` 继续执行上述强 ownership rules. `--replace-boot` 只选择另一条显式、原子的 cold derivation:
 
@@ -454,13 +529,12 @@ kick 即可重试尚未开始的请求；已开始的 I/O 仍须完成排空。�
 预热实例 Launch 与磁盘 slot 绑定不会重置额度；内存恢复使用目标 Host 合并后的 QoS
 策略，制品不携带该策略。
 
-**升级注意：** 旧版省略脏页额度时取最终缓存的一半，本轮改为不增加额外限制，实际
-脏页内存仍受缓存授额约束。旧版规范化配置中已写出的显式正值继续生效；重新生成配置
-或覆盖 `max_dirty_size: 0` 才会采用新默认。应先升级 `sandbox-ctl` / Sandboxer SDK，
-再使用新 Orchestrator 默认配置：旧版既拒绝新增字段，也拒绝显式的 0 脏页额度，而新版
-默认 Host YAML 会包含这个 0。缓存本身没有无限制大小、关闭开关或 DIO 数据操作失败
-后的 buffered 重试。上述控制是 Host policy，不进入 Sandbox E 与 Snapshot S 的
-portable 身份。
+**升级兼容性：** 省略脏页额度或设置 `max_dirty_size: 0` 均不增加额外限制，实际脏页内存
+仍受缓存授额约束。默认取最终缓存一半的旧版本生成的配置包含显式正值，该限制继续生效；
+重新生成配置或设置 `max_dirty_size: 0` 才会采用默认策略。使用相互匹配的 `sandbox-ctl` /
+Sandboxer SDK 与 Orchestrator：拒绝 0 脏页额度或不支持 QoS 字段的旧 reader 无法读取默认
+Host YAML。缓存本身没有无限制大小、关闭开关或 DIO 数据操作失败后的 buffered 重试。
+上述控制是 Host policy，不进入 Sandbox E 与 Snapshot S 的 portable 身份。
 
 缓存物理页仍计入 `sandbox-ctl` 所属 `ctl/` cgroup，不修改 Guest 内存预算、balloon
 或 `vmm/` 控制。共享物理盘的 runner/builder unit 配置与有条件生效的 DIO 优先级见

@@ -8,7 +8,7 @@
 
 SHELL := /bin/bash
 
-.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory test-e2e-scripts release test-release clean help
+.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline test-e2e-scripts release test-release clean help
 
 # ---------------------------------------------------------------------------
 # Architecture selection (identical block across all kuasar-sandbox repos)
@@ -34,6 +34,12 @@ endif
 # ---------------------------------------------------------------------------
 GO             := go
 GO_BUILD_FLAGS := -trimpath
+# Version is explicitly supplied by release builds; ordinary builds are dev.
+BUILD_VERSION ?= dev
+VERSION_TAG := $(shell git tag --points-at HEAD --list 'v[0-9]*' --sort=refname 2>/dev/null | \
+	grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-preview\.[0-9]{8}(\.[1-9][0-9]*)?)?$$' | \
+	awk -v preferred="$(BUILD_VERSION)" 'NR == 1 { first = $$0 } $$0 == preferred { exact = $$0 } END { print (exact != "" ? exact : first) }')
+VERSION_LDFLAGS := -X github.com/kuasar-sandbox/sandboxer/internal/version.releaseVersion=$(BUILD_VERSION) -X github.com/kuasar-sandbox/sandboxer/internal/version.gitTag=$(VERSION_TAG)
 BINDIR         := bin/$(TARGET_ARCH)
 BUILD_DIR      := build/$(TARGET_ARCH)
 E2E_FIXTURE_DIR ?= $(abspath build/e2e-tools/$(TARGET_ARCH))
@@ -65,7 +71,7 @@ build: sandbox-ctl cloud-hypervisor
 
 sandbox-ctl:
 	@mkdir -p "$(BINDIR)"
-	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(BINDIR)/sandbox-ctl" ./cmd/sandbox-ctl
+	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -ldflags '$(VERSION_LDFLAGS)' -o "$(BINDIR)/sandbox-ctl" ./cmd/sandbox-ctl
 	$(call link_bin,sandbox-ctl)
 
 native-deps:
@@ -111,10 +117,18 @@ e2e-launch-recovery:
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
 		-o "$(E2E_FIXTURE_DIR)/launch-recovery" ./test/fixtures/launchrecovery
 
-e2e-dirty-memory:
+e2e-dirty-memory: e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline
+
+e2e-dirty-memory-guest:
 	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/dirty-memory-guest" ./test/fixtures/dirtymemory
+
+e2e-memorycompare:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/memorycompare" ./test/fixtures/memorycompare
+
+e2e-memorybaseline:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -o "$(E2E_FIXTURE_DIR)/memorybaseline" ./test/fixtures/memorybaseline
 
 # The cgroup-control E2E must fork before libc or a language runtime starts in
@@ -128,6 +142,9 @@ e2e-cgroup-fork-probe:
 	python3 -c 'import struct,sys; h=open(sys.argv[1],"rb").read(64); assert h[:7]==b"\x7fELF\x02\x01\x01" and struct.unpack_from("<H",h,18)[0]=={"x86_64":62,"aarch64":183}[sys.argv[2]], "cgroup probe compiler produced the wrong target architecture"' "$(E2E_FIXTURE_DIR)/cgroup-fork-probe" "$(TARGET_ARCH)"
 
 test-e2e-scripts:
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-selected-helpers.py
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_cache_startup.py
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_case_timing.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_dirty_memory.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_e2e_path_id.py
 	PYTHONDONTWRITEBYTECODE=1 python3 test/source/cgroup_fork_probe_test.py
@@ -158,7 +175,7 @@ release:
 	connector_tag="$(CONNECTOR_VERSION)"; runtime_tag="$(RUNTIME_VERSION)"; \
 	workspace="$$(python3 -B "$(KUASAR_PLATFORM_DIR)/ci/integration/go_workspace.py" \
 		--root .. --owners sandboxer --version "$(VERSION)" --dependency-tag "accelerator=$$accelerator_tag" --dependency-tag "connector=$$connector_tag" --dependency-tag "guest-runtime=$$runtime_tag")"; \
-	$(release_make) build GOWORK="$$workspace" BINDIR="$(abspath $(BINDIR))"; \
+	$(release_make) build GOWORK="$$workspace" BUILD_VERSION="$(VERSION)" BINDIR="$(abspath $(BINDIR))"; \
 	rm -rf "$(BUILD_DIR)/release-bundle"; \
 	GOWORK="$$workspace" RELEASE_BIN_DIR="$(abspath $(BINDIR))" \
 	RELEASE_SOURCE_ROOT="$(CURDIR)" \
@@ -185,3 +202,18 @@ help:
 	@echo "  test-release       test component release packaging"
 	@echo "  test / vet / clean"
 	@echo "  TARGET_ARCH        x86_64 (default) | aarch64"
+
+.PHONY: check-version
+# Verify the newly built clean release binaries on their native architecture.
+check-version:
+	@test "$(HOST_ARCH)" = "$(TARGET_ARCH)"
+	@set -e; source="$(VERSION_TAG)"; \
+	if [ -z "$$source" ]; then source="$$(git rev-parse HEAD | cut -c1-12)"; fi; \
+	for name in sandbox-ctl; do \
+	  binary="$(BINDIR)/$$name"; \
+	  actual="$$("$$binary" --version)"; \
+	  rc=0; "$$binary" --version unexpected >/dev/null 2>&1 || rc=$$?; \
+	  if [ "$$rc" -ne 2 ]; then echo "$$name accepted extra version arguments" >&2; exit 1; fi; \
+	  expected="$$name $(BUILD_VERSION) ($$source)"; \
+	  if [ "$$actual" != "$$expected" ]; then printf 'expected %s, got %s\n' "$$expected" "$$actual" >&2; exit 1; fi; \
+	done

@@ -3,8 +3,8 @@
 # Sandbox configuration reference
 
 This is the reference for host `sandbox.yaml`, ordered overlays, effective
-defaults and output targets. Begin with the ownership example, then render the
-effective configuration before running it. Configuration selects policies;
+defaults and output targets. Start with a cold workload configuration or a Host-only
+restore projection, then render the effective configuration before running it. Configuration selects policies;
 [Runtime](runtime.md) defines the operation that consumes them,
 [resources](resources.md) defines Budget and accounting, and
 [block storage](block-storage.md) defines the resulting storage lifetime.
@@ -13,6 +13,53 @@ Portable E/S schemas belong to [artifacts](artifacts.md#portable-config).
 Guest messages and process semantics belong to [Guest ABI](guest-abi.md).
 Manifest/store/crypto/cache configuration remains in accelerator; sharing a YAML
 input does not make it part of the sandbox schema.
+
+## Prepare a workload configuration
+
+For a new application, select the published kernel and runtime, a flattened image,
+and a writable filesystem source. A fresh ext4 upper or data disk can use the
+built-in initializer. This complete cold configuration uses the image's
+Entrypoint/Cmd and adds an independent workspace disk:
+
+```yaml
+resources:
+  capacity: {cpu: 2, memory: 2GiB}
+  allocatable: {cpu: 2, memory: 2GiB}
+boot:
+  kernel: file:///absolute/release/bin/vmlinux
+  runtime: file:///absolute/release/bin/sandbox-runtime.bundle
+  root:
+    base: file:///absolute/images/app.img
+    overlay:
+      diff_template: mkfs://ext4?size=1GiB
+  disks:
+    - name: work
+      diff_template: mkfs://ext4?size=8GiB
+mounts:
+  - {target: /workspace, type: disk, source: work}
+```
+
+Replace the absolute paths, choose capacities for the workload and validate with
+`sandbox-ctl config --config sandbox.yaml --check strict`. The initializer uses
+the documented no-journal ext4 profile; use an external template when other
+features are required. Its capacity is a device size, not a host-space reservation
+or a filesystem resize command. See [filesystem sources](#disk-capacity).
+
+The workspace is a separate disk in the captured graph. Its name, array position
+and mount topology must remain stable when deriving from E or restoring S.
+An ordinary automatically created writer is removed on runtime exit: capture its
+state or choose the explicit/checkpoint ownership workflow before relying on
+retention. A reserved `slot` only declares a future device; even a slot with a size
+is unbound until `disk bind` receives a complete disk definition. Use
+[late binding](#late-binding-and-directory-projections) when the data arrives after
+launch, rather than preparing placeholder files or trying to change disk topology
+on restore.
+
+For memory restore, derive the Host-only file with
+`sandbox-ctl config --config sandbox.yaml --mode restore -o restore-host.yaml`.
+Then review current Host paths and network identity. Do not copy cold-only
+`launch`, `files`, `mounts` or `init` into that file; those are captured state.
+The [standalone workflow](runtime.md#standalone-workflow) shows the full sequence.
 
 <a id="sandbox-yaml"></a>
 
@@ -202,7 +249,7 @@ reservation protocol and failure behavior are defined in [resources](resources.m
 | `network.interface` | String; `eth0` when a source exists | Without a network source all guest network fields must be empty |
 | `boot.kernel` | Local absolute `file://` reference | Cold-start kernel binding; accepted but ignored on memory restore, which needs no external kernel. Cold identity/sidecar rules: [Runtime](runtime.md#runtime-sdk) |
 | `boot.runtime` | Local absolute `file://` reference | Runtime Bundle binding; restore matches the captured digest scheme and declared footer digest, not the basename. The original basename is a sibling-lookup hint; [selection](runtime.md#restore) |
-| `boot.cmdline` | String; empty | Extra arguments merged with automatic boot arguments; cold-only host input |
+| `boot.cmdline` | String; empty | Extra arguments appended verbatim after automatic boot arguments; cold-only host input |
 | `boot.root.base` | Artifact reference; optional in single-disk mode | Required EROFS lower in overlay mode; optional ext4 lower in single-disk mode |
 | `boot.root.overlay` | Object; omitted selects single disk | Presence selects separate read-only lower and writable ext4 upper |
 | `boot.root.diff`, `boot.root.diff_template`, `boot.root.base_from_refs` | Local reference, template reference, ordered ref list | Single-disk-only writable binding, provisioning template and lower chain; mutually exclusive with overlay |
@@ -223,6 +270,8 @@ directory and survive normal exit, including automatically selected paths. Follo
 [checkpoint ownership and cleanup](block-storage.md#checkpoints) for that mode.
 Capacity comes from the selected disk source, not a quota or resize flag.
 See [capacity and migration](#disk-capacity).
+
+<a id="late-binding"></a>
 
 ### Late binding and directory projections
 
@@ -248,7 +297,31 @@ sandbox-ctl export --source-ref "$PAUSED_E" --disk work --output "$OUT" > work.d
 sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json
 ```
 
-Local delivery creates a Bundle containing the required block layers. For delivery across hosts, use `--upload` with the appropriate Manifest configuration on both ends. To initialize a new disk, supply a JSON object with `kind: disk`, `version: 1`, and either a `diff_template` reference or a size-only creation capacity. Bind can register named locations with `--ref-location NAME=file:///dir`.
+Disk export follows the same dependency policy as Sandbox publication. It retains published pure-block `manifest://` references and immutable named file references, including Bundle selectors, without opening their payloads. The destination controls where layers that still need materialization are written:
+
+| Destination options | Newly materialized layers | Returned references for those layers |
+| --- | --- | --- |
+| `--output DIR` | One local Bundle | Absolute file paths with Bundle member selectors |
+| `--upload` | Configured Manifest Store | `manifest://` references |
+| `--upload --to-ref-location NAME=file:///absolute/dir` | One Bundle in the named directory | Relative Bundle member selectors with `@location:NAME` |
+
+The named destination replaces the Manifest Store destination. Its syntax, validation, and input-location conflict rules match `sandbox-ctl publish --to-ref-location`. The target name also resolves source references with that name; an explicit `--ref-location` for the same name must identify the same directory. A file-only named export can omit Manifest configuration and use `MANIFEST_KEY` for the default Bundle encryption policy. A disk whose complete graph is already published needs no new Bundle, Store write, or named-directory write. The returned `DiskV1` always lists the complete ordered graph and can contain both new and retained references.
+
+Default stdout and local `--output --json` remain a bare DiskV1. Explicit
+`--upload --json` returns `disk: DiskV1` with `refs`, `diskRefs` and
+`removedRefs`; consumers binding that JSON must select its `disk` field.
+See the [upload report contract](artifacts.md#publication-report).
+
+`export --to-ref-location` is supported only with `--source-ref E-or-S --disk NAME --upload`; live capture, `--checkpoint`, image assembly with `--from`, and `--output` do not accept it. For example:
+
+```bash
+sandbox-ctl export --source-ref "$PAUSED_E" --disk work \
+  --upload --to-ref-location shared=file:///srv/disk-exports > work.disk.json
+sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json \
+  --ref-location shared=file:///srv/disk-exports
+```
+
+Changing the output directory does not move existing published parents. A receiver needs access to those parents and the corresponding named-location mappings and keys. Source-private checkpoint versions and unpublished Bundle members are materialized so deleting the source sandbox does not invalidate the exported disk. Reading the top layer to determine an otherwise unknown capacity, converting a legacy Sandbox-wrapped disk layer, or compacting a graph that exceeds the layer limit still reads the required sources. To initialize a new disk, supply a JSON object with `kind: disk`, `version: 1`, and either a `diff_template` reference or a size-only creation capacity. Bind can register named locations with `--ref-location NAME=file:///dir`.
 
 ### Workload fields
 
@@ -264,6 +337,7 @@ Local delivery creates a Bundle containing the required block layers. For delive
 | `launch.pid_namespace` | `private`, `shared`; `private` | Private makes the application namespace PID 1; shared exposes a Runtime PID 1 that reaps orphaned processes |
 | `launch.user` | Identity string; image user, otherwise root | `uid:gid` or `name:group` |
 | `launch.stop_signal` | Signal name/number; image value, otherwise `SIGTERM` | Shutdown signal |
+| `launch.restore_signal`, `launch.plugin[].restore_signal` | Optional signal name or decimal string; no default | Independently notify the live main/plugin process on memory restore; `""` clears inheritance. Linux 1–64; [Guest contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#restore-notifications) |
 | `launch.stop_grace_period` | Duration; `10s` | Grace before SIGKILL, represented as whole seconds to the Guest |
 | `launch.start_timeout` | Duration; empty/zero means no forced limit | Host wait for `launch_ack`, including ordered init work |
 | `launch.plugin[].exec`, `.args`, `.env`, `.workdir`, `.user` | String/list/map/string/string | Companion process declaration in the same workload root/cgroup; process ABI is in [Guest ABI](guest-abi.md#launch-spec) |
@@ -274,6 +348,18 @@ Local delivery creates a Bundle containing the required block layers. For delive
 | `init[].exec`, `.args`, `.env`, `.workdir`, `.user` | String/list/map/string/string | Ordered one-shot commands before application startup |
 | `init[].timeout` | Duration; empty/zero means no timeout | Nonzero exit or timeout aborts initialization |
 | `metadata` | String map; empty | Opaque portable values; runtime does not interpret them |
+
+### Restore signal policy
+
+Use `restore_signal: SIGUSR1`, `restore_signal: USR1` or `restore_signal: "10"`.
+Ordinary cold omission means no notification. Cold derivation from E inherits an
+omitted field; explicit `restore_signal: ""` clears it. Main and plugin fields are
+independent, and the plugin list keeps whole-list replacement. The policy is
+portable and retained on export/capture. Memory restore uses the captured policy
+and rejects launch overrides. This field never inherits the OCI StopSignal or
+the shutdown default. Signals do not wait for business initialization; systemd
+users can register synchronous services on `sandbox-restore.target` using the
+[Guest contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#restore-notifications).
 
 ### Systemd launch policy
 
@@ -329,12 +415,14 @@ explicit policy choice, not as the product default.
 
 | Owner | Fields |
 |---|---|
-| Artifact strong | Immutable root/data graph, disk count/order/name, topology, self position, cmdline |
+| Artifact strong | Immutable root/data graph, disk count/order/name, topology, self position |
 | Host strong | Actual kernel/runtime paths, active diff/template, cgroup/controller, network provider, timeouts, usage, Manifest/crypto/ref-location, CH binary |
-| Persistent override allowed | Resource workload defaults, launch, mounts, files, init, metadata |
+| Persistent override allowed | `boot.cmdline`, resource workload defaults, launch, mounts, files, init, metadata |
 | Instance-only | IP/MAC/hostname, ephemeral files/env, stdio/forward |
 
 Conflicts with protected fields return explicit field context. Hosts cannot silently change disk graphs through omission or YAML merging. Persistent `mounts` may change ordinary tmpfs/empty declarations, but data-disk mount sources, targets, names, and order must retain artifact topology. A mount override cannot move a disk.
+
+Select `boot.cmdline` with the target kernel: omission inherits the source E's extra arguments, an explicit empty string clears them, and a nonempty string replaces them. The selected string is stored in the new C0 and subsequent exports; it is never concatenated with the source E's extras. Sandboxer appends it verbatim after its automatic boot arguments, preserving quoting, whitespace, and order. Repeated parameters follow their Linux parameter semantics. Memory restore rejects an explicit `boot.cmdline` and retains the captured value.
 
 Networking must satisfy:
 
@@ -345,7 +433,7 @@ portable interface       == explicitly supplied host interface
 
 A direct EROFS E contains only a read-only image. The destination host must supply a `diff_template` (including `mkfs://ext4?size=...`) or an explicitly bound, already formatted diff. A missing mountable upper fails before controller/network/CH side effects.
 
-The final call is ordinary `sandbox.Run`; `run --from` does not enter `restore.Run`. The source-derived cold path resolves the target kernel/runtime identities and records them in a new C0 while preserving the effective source workload and disk graph. Source boot identities do not require an old kernel/runtime for cold startup; this does not relax the protected fields above. Memory restore instead preserves the captured C0 and requires a compatible local runtime binding, without an external kernel.
+The final call is ordinary `sandbox.Run`; `run --from` does not enter `restore.Run`. The source-derived cold path resolves the target kernel/runtime identities and records them with the selected cmdline in a new C0 while preserving the effective source workload and disk graph. Source boot identities do not require an old kernel/runtime for cold startup; this does not relax the protected fields above. Memory restore instead preserves the captured C0 and requires a compatible local runtime binding, without an external kernel.
 
 Default `run --from` continues to enforce these strong ownership rules. `--replace-boot` selects a separate, explicit, atomic cold derivation:
 
@@ -506,16 +594,16 @@ quiesce completes. Policies are fixed when the runtime is created; launching a
 prewarmed runtime or binding a disk slot does not reset its budget. Memory
 restore uses the destination host's merged QoS policy, not artifact policy.
 
-**Upgrade:** the previous omitted dirty limit was half the final cache size.
-It now means no extra dirty limit; physical dirty memory is still bounded by
-the cache grant. Previously normalized configs containing an explicit positive
-value retain it. Regenerate them or use `max_dirty_size: 0` to opt into the new
-default. Upgrade `sandbox-ctl`/the Sandboxer SDK before using the new
-Orchestrator defaults: old versions reject both the new keys and an explicit
-zero dirty limit, and the new default Host YAML includes that zero. There is
-no unlimited cache size, cache disable switch, or buffered retry after a failed
-DIO data operation. These controls are host policy, excluded from portable
-Sandbox E and Snapshot S identities.
+**Upgrade compatibility:** omitting the dirty limit or setting
+`max_dirty_size: 0` imposes no extra dirty limit; physical dirty memory remains
+bounded by the cache grant. Configurations generated by versions that defaulted
+to half the final cache size contain an explicit positive value and retain that
+limit. Regenerate them or set `max_dirty_size: 0` to use the default policy.
+Use a matching `sandbox-ctl`/Sandboxer SDK and Orchestrator combination: older
+readers that reject zero dirty limits or lack the QoS fields cannot consume the
+default Host YAML. There is no unlimited cache size, cache disable switch, or
+buffered retry after a failed DIO data operation. These controls are host policy,
+excluded from portable Sandbox E and Snapshot S identities.
 
 The payload remains charged to `sandbox-ctl` in the existing `ctl/` cgroup;
 Guest balloon, Guest reservation and `vmm/` controls are unchanged. For shared

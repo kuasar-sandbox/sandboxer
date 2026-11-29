@@ -725,7 +725,8 @@ func TestResolvedHoleAndZeroRunsUseOnePlusFifteenPages(t *testing.T) {
 	}
 }
 
-func TestConcurrentFaultsKeepSingleTailReservation(t *testing.T) {
+// Race coverage: fault handlers share tail reservation and inflight accounting.
+func TestRaceConcurrentFaultsKeepSingleTailReservation(t *testing.T) {
 	const pages = 64
 	source := newRecordingSnapshot(pages*PageSize, sparse.Data, 0x4a)
 	entered := make(chan struct{}, 2)

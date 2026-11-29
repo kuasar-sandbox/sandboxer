@@ -335,7 +335,8 @@ func TestBlockCOW_DescriptorSplitPreservesMaterializedBlock(t *testing.T) {
 	}
 }
 
-func TestBlockCOW_ConcurrentOverlappingFirstWrites(t *testing.T) {
+// Race coverage: overlapping writers share block initialization and COW state.
+func TestRaceBlockCOW_ConcurrentOverlappingFirstWrites(t *testing.T) {
 	const blocks = 64
 	const size = blocks * cowBlockSize
 	baseData := patternedBytes(size)

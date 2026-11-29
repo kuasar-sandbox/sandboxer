@@ -220,7 +220,8 @@ func (b stopAfterReadBackend) writeAt(ctx context.Context, p []byte, off int64) 
 	return n, err
 }
 
-func TestPermanentReadSurvivesConcurrentQueueStop(t *testing.T) {
+// Race coverage: the worker and queue stop share completion and pending-request state.
+func TestRacePermanentReadSurvivesConcurrentQueueStop(t *testing.T) {
 	for _, write := range []bool{false, true} {
 		for _, cause := range []error{io.EOF, context.Canceled, context.DeadlineExceeded} {
 			s, q, mem, _ := recoveryQueue(t, recoveryStream{read: func(context.Context, []byte) (int, error) {

@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/version"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 )
 
@@ -44,6 +45,9 @@ func init() {
 }
 
 func main() {
+	if version.PrintIfRequested("sandbox-ctl") {
+		return
+	}
 	if len(os.Args) < 2 {
 		printUsage(os.Stderr)
 		os.Exit(2)
@@ -108,6 +112,7 @@ func printUsage(w *os.File) {
 	fmt.Fprintf(w, `sandbox-ctl — sandbox runtime control
 
 Usage:
+  sandbox-ctl --version
   sandbox-ctl shutdown --sandbox-id <sid> --run-id <run-id>
                         [--path-id <leaf>] [--run-root <dir>] [--timeout <duration>]
   sandbox-ctl run       [--config host.yaml[:instance.yaml]] [--manifest-config <path>]
@@ -130,7 +135,8 @@ Usage:
                         [--mode local|bundle] [--resume]
                         [--run-root <dir>] [--timeout <sec>]
   # With --checkpoint, optional --output must be the owner's checkpoint directory.
-  sandbox-ctl export    --source-ref <saved-E-or-S> --disk <name> (--output <dir> | --upload)
+  sandbox-ctl export    --source-ref <saved-E-or-S> --disk <name>
+                        (--output <dir> | --upload [--to-ref-location name=file:///absolute/path])
                         [--source-dir <dir>] [--manifest-config <file>] [--ref-location name=file:///path]
   sandbox-ctl disk bind --path-id <leaf> --disk <name> --disk-spec <file|->
                         [--ref-location name=file:///path]
@@ -183,7 +189,9 @@ configuration. It is required for any manifest:// resource and for local
 file artifacts when crypto.local is auto or required. file://-only off-mode
 configurations may omit it. The sensitive manifest.key may be supplied via
 the MANIFEST_KEY env var instead of the config file (MANIFEST_KEY overrides
-a manifest.key set in the file).
+a manifest.key set in the file). Both accept a 64-character hex key or a
+Secret plugin reference such as @kms/tenant/manifest-v1. Configure plugins
+with KUASAR_SECRET_PLUGINS; see docs/artifacts.md#secret-plugins.
 
 run starts one sandbox VM and blocks until the guest exits. Plain --config is
 an explicit cold start. --from opens a Sandbox E and follows the same cold-start

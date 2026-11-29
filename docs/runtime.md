@@ -8,9 +8,11 @@ prepare inputs, create a base runtime, launch a workload, execute or capture it,
 and close it. It owns operation/state preconditions and coordination across the
 guest, VMM, memory, disks and resource controller.
 
-For a first standalone run, build the binaries as described in the
-[README](../README.md#build-and-test), prepare the kernel, runtime Bundle and a
-flattened workload image, and render a [configuration](configuration.md#render-config).
+For a first standalone run, use the matching published sandboxer, Runtime and
+Kernel from a selected aggregate release. Prepare a flattened workload image with
+[guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/using-guest-runtime.md),
+then render a [configuration](configuration.md#render-config). A source build is
+an alternative documented in the [README](../README.md#build-and-test).
 Use the [run examples](#run) to choose explicit cold start, cold start from E, or
 restore from S. Follow [capture](#snapshot) with a new SandboxID to reuse a
 snapshot as an independent instance. There is no separate live-fork CLI or SDK;
@@ -25,35 +27,59 @@ snapshot as an independent instance. There is no separate live-fork CLI or SDK;
 | Disk checkpoint list/delete/GC and `Disk` APIs | [Block storage](block-storage.md#checkpoints) |
 | Usage commands and resource accounting | [Resources](resources.md#usage-cli) |
 
-This guide describes the current source revision. A selected platform release
-may pin different component versions; use its included guides and matching
-artifacts. The current reader rejects the old `snapshot.cfg` disk-graph schema;
-there is no dual reader, automatic migration or arbitrary cross-version restore
-guarantee. See [artifact compatibility](artifacts.md#compatibility).
+Use the guides and matching artifacts from the same selected platform release.
+The reader rejects the legacy `snapshot.cfg` disk-graph schema; there is no dual
+reader, automatic migration or arbitrary cross-version restore guarantee. See [artifact compatibility](artifacts.md#compatibility).
 
 <a id="standalone-workflow"></a>
 
 ## Complete standalone workflow
 
-Prepare an absolute local kernel path, a matching runtime Bundle, and a flattened
-EROFS workload image with a mountable ext4 upper source. A preformatted template,
-existing diff or immutable upper is required; `run` does not format a blank file.
-The following sequence assumes those inputs are bound in `sandbox.yaml` and the
-chosen workload remains alive. Local operations need the Linux/KVM privileges
-listed in the [build and runtime prerequisites](../README.md#build-and-test).
+This workflow owns one VM directly. For persistent node services, application
+templates and cluster placement, use the
+[platform quickstart](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart.md).
 
-1. Create and edit the complete commented template, then validate it:
+Prepare absolute paths to the selected local kernel, runtime Bundle and flattened
+EROFS workload image. For a new writable upper, use the built-in
+`mkfs://ext4?size=1GiB` initializer; no host `truncate` or `mkfs.ext4` step is needed.
+The [filesystem-source contract](configuration.md#disk-capacity) covers sizes,
+the no-journal profile and externally prepared templates for other filesystem
+features. An arbitrary blank raw file is still not a valid filesystem source.
+The chosen workload must remain alive for exec and capture. Local operations need
+the Linux/KVM privileges listed in the
+[build and runtime prerequisites](../README.md#build-and-test).
+
+1. Create the commented template and replace its example paths and workload:
 
    ```bash
    sandbox-ctl config --template -o sandbox.yaml
-   # Set the kernel, runtime, image, ext4 source and workload for this host.
+   ```
+
+   For a fresh overlay root, set `boot.root` as below, leaving the kernel and
+   runtime paths in `boot.kernel` and `boot.runtime`. Omit an overlay `base` and
+   an explicit `diff` for this fresh instance:
+
+   ```yaml
+   boot:
+     root:
+       base: file:///absolute/path/to/app.img
+       overlay:
+         diff_template: mkfs://ext4?size=1GiB
+   ```
+
+   This is a fragment to merge into the template, not a second `boot` mapping.
+   The template's `network: {}` starts without a NIC. If the workload needs
+   networking, replace it with a TAP or connector binding supplied by the host;
+   the commented examples do not create that binding. Then validate the complete file:
+
+   ```bash
    sandbox-ctl config --config sandbox.yaml --check strict
    ```
 
 2. Start the runtime in one terminal:
 
    ```bash
-   sandbox-ctl run --config sandbox.yaml --sandbox-id demo-1
+   sandbox-ctl run --config sandbox.yaml --sandbox-id demo-1 --tty=false
    ```
 
 3. In another terminal, use a command that exists in the workload, then capture
@@ -61,7 +87,7 @@ listed in the [build and runtime prerequisites](../README.md#build-and-test).
 
    ```bash
    sandbox-ctl exec --sandbox-id demo-1 -- /bin/sh -c 'printf "guest ready\n"'
-   sandbox-ctl snapshot --path-id demo-1 --output ./artifacts --resume
+   sandbox-ctl snapshot --path-id demo-1 --output ./artifacts --resume --json
    ```
 
 4. Project host-only restore configuration and create an independent instance:
@@ -70,16 +96,41 @@ listed in the [build and runtime prerequisites](../README.md#build-and-test).
    sandbox-ctl config --config sandbox.yaml --mode restore -o restore-host.yaml
    sandbox-ctl config --config restore-host.yaml --mode restore --check strict
    sandbox-ctl run --restore ./artifacts/demo-1.snapshot \
-     --config restore-host.yaml --sandbox-id demo-2
+     --config restore-host.yaml --sandbox-id demo-2 --tty=false
    ```
 
-The snapshot command reports its committed root; use that returned reference if
-output mode or location differs from this local example. Review current-instance
-network identity and writable paths before reusing host configuration for another
-SandboxID. Closing either runtime releases that runtime's ownership; destroying
-a runtime does not authorize deleting shared immutable artifact dependencies.
-Use [live export](#export) when the desired result is a cold-start E without
-memory state, or [offline assembly](artifacts.md#assemble) to build E without a VM.
+The snapshot command reports the committed `snapshotRef` and its `sandboxRef`.
+Use the returned reference if output mode or location differs from this local
+alias example. Keep its dependency graph available, not just the alias. Review
+current-instance network identity and writable paths before reusing host
+configuration for another SandboxID. The restored instance resumes the captured
+processes; it does not rerun Init or accept a replacement launch command.
+
+To finish the example, stop each foreground `run` through its owning terminal
+with Ctrl+C and wait for it to exit. Automatic ordinary diffs are removed on exit;
+explicit writable paths and checkpoint storage have their separate retention
+rules. Destroying a runtime does not authorize deleting shared artifacts.
+
+### Choose the state to retain
+
+| Goal | Recommended operation | What to verify |
+| --- | --- | --- |
+| Reuse application files and configuration with a fresh process | [Live `export`](#export), then `run --from` its E; use [offline assembly](artifacts.md#assemble) if the image is already prepared | Init and application startup run again; memory and external sessions are not retained. |
+| Resume the captured application in another instance | `snapshot --resume`, then `run --restore` its S with a new SandboxID | The source continues; the destination needs the captured runtime identity, compatible VMM/device inputs and its own host/network bindings. |
+| Keep frequent captures on the same node | Launch with `--enable-checkpoint`, then explicitly capture with `--checkpoint ID` | [Checkpoint storage](block-storage.md#checkpoints) retains local disk versions; enabling the backend alone does not change ordinary copy capture. |
+| Move a retained capture to another node or shared storage | [Publish](artifacts.md#publish) the complete S/E graph and use the returned references | A local checkpoint or holder is not a portable backup; publication materializes its selected local versions. Retained published parents still need access and keys. |
+
+Capture already freezes managed processes, drains block I/O and syncs managed
+ext4 filesystems. Do not add an unconditional Guest-wide `sync` or cache-drop loop
+to every capture. Applications that coordinate external state must still prepare
+that state, and restore handlers must be installed before capture; see
+[Guest restore notifications](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#restore-notifications).
+`--drop-caches` is optional, not a filesystem consistency requirement.
+
+A failed `--resume` capture is not a guarantee that the source remains usable.
+If reattachment cannot establish ACK/MUX after the bounded retry, the owner
+terminates the runtime. Inspect the operation result and owner logs before
+retrying; the [failure contract](#capture-barrier) describes the remaining limits.
 
 <a id="runtime-states"></a>
 
@@ -173,7 +224,8 @@ then use the returned shape and the same launch value with `Start`, or with
 `StartRuntime` followed by `Launch`. Derivation reads disk capacities and freezes
 the opened source identity, input portable boot refs and selected host boot paths;
 it does not open host kernel/runtime files. `StartRuntime` resolves the target
-components, and `Launch` derives a new C0 with their identities while preserving
+components, and `Launch` derives a new C0 with their identities and the runtime's
+selected cmdline while preserving
 the source workload and disk graph. Changing source provenance or input boot refs
 after Apply, or host boot paths after derivation, is rejected. Copying the returned
 value preserves this binding; reconstructing public fields with
@@ -184,7 +236,7 @@ matching host identities. `ReplaceBoot` uses a complete explicit cold boot graph
 and derives C0 from it. The retained source record owns no additional readers,
 storage or checkpoint pins.
 
-`RuntimeSpec` contains kernel/Bundle bindings, CPU/memory and resource policy,
+`RuntimeSpec` contains kernel/Bundle bindings, the extra kernel cmdline, CPU/memory and resource policy,
 host TAP/provider/namespace requirements, console/control settings and ordered
 `RuntimeDiskSpec` entries. Each logical disk fixes its name, single/overlay
 layout and logical capacities. Overlay expands to a read-only base followed by
@@ -617,7 +669,7 @@ A Snapshot always contains memory execution state. One operation produces E and 
 Human-readable local output lists both `Snapshot S` and `Sandbox E`. Default upload stdout still contains only the S Manifest key for shell compatibility. `snapshot_done` returns both `snapshot_ref` and `sandbox_ref`; existing `memory_size`, `memory_resident`, pause/dump timing, and compatibility `overlay_*` response fields remain. `overlay_*` currently mirrors E's identity; only E contains the actual disk graph. The legacy field name `memory_resident` counts explicit logical memory coverage (Data plus Zero), including released pages retained as Zero; it is neither physical residency nor encoded payload size.
 
 `snapshot --json` emits exactly `{snapshotRef,sandboxRef,removedRefs}` and
-`export --json` emits exactly `{sandboxRef,removedRefs}`, with `removedRefs:[]`
+local E `export --output DIR --json` emits exactly `{sandboxRef,removedRefs}`, with `removedRefs:[]`
 for capture. These identities come from the completed runtime response (or the
 assembly producer for `export --from`). The CLI does not reopen S or infer E
 from a filename. A single-root Bundle binds both selectors to the actual final
@@ -627,6 +679,14 @@ location. The output directory stays in the caller's execution context. Invalid
 or incomplete responses produce an error and no successful JSON. `--resume`
 uses the same identity contract; existing default human output and upload-key
 stdout remain available without `--json`.
+
+`export --upload --json` returns the complete E publication report described in
+[publication results](artifacts.md#publication-report). This applies to live
+capture and `--from` assembly; it does not change any `snapshot` output. The
+live upload report uses a distinct control request so an older owner rejects
+it before capture. Its response is chunked within the existing 64 KiB control
+frame limit; references are neither truncated nor downgraded to unknown because
+the complete report exceeds one frame.
 
 For paired RFC-142 deployment, upgrade sandboxer together with orchestrator.
 Operators must clear the old orchestrator local database before upgrading and

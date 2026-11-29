@@ -288,21 +288,41 @@ Bundle 的临时解析上下文。
 Sandbox E：
 
 ```json
-{"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
+{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
 ```
 
 Snapshot S：
 
 ```json
-{"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
+{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
 ```
 
-Sandbox 仅有 `sandboxRef` 和 `removedRefs`；Snapshot 额外包含 `snapshotRef`。
+`refs:true` 提供全部适用角色的完整引用集合。`sandboxRefs` 包含最终 E 以及根盘、
+数据盘的所有不可变层，包括已接入的 Workspace；`snapshotRefs` 包含最终 S 及其内存
+父层。上例没有保留父层。数组有序、唯一且包含对应主引用，表达集合而非恢复层序。
 Snapshot 的 `sandboxRef` 是最终 S 实际引用的 E，包括复用的 E 或实际选中 Bundle 的
 selector。例如，最终 located Bundle 中的 E 为
 `file://<carrier>.bundle@manifest:<E-key>@location:<name>`；从远端选中的 E 仍为
 `manifest://<E-key>`。不同 carrier、location 或身份域中相同的内容 key 本身不代表
-同一个引用。空 `removedRefs` 必须为 `[]`，不能为 `null`。
+同一个引用。完整报告必须包含 `removedRefs`，空差集使用 `[]`，不能为 `null`。
+完整性描述已知元数据，不表示重新验证所有保留制品此刻均可访问。
+
+`refs:false` 只保留本角色必需的根引用，省略 `snapshotRefs`、`sandboxRefs`、
+`diskRefs` 和 `removedRefs`，即使空或 null 的 `removedRefs` 也不允许。缺失数组
+不代表依赖为空或差集为空。解码器只对缺少 `refs` 且精确符合旧 S/E 报告形状的输入
+按旧规则校验，再归一为 `refs:false` 并丢弃旧差集。显式 false 不能进入该兼容分支。
+null／错误类型的 `refs`、重复或未知字段、角色不匹配及尾随输出仍然报错。
+
+同一报告合同用于 `export --upload --json`，覆盖实时 E、组装 E 和选定磁盘上传。
+本地 `export --output` 与全部 `snapshot` 命令保持原 JSON 和默认输出。publish 默认
+输出完整根引用，E 上传默认输出裸 Manifest key，单盘上传默认输出裸 DiskV1，均不改变。
+
+单盘 `export --source-ref REF --disk NAME --upload --json` 返回 `disk: DiskV1`
+以及 `refs:true`、`diskRefs`、`removedRefs`，包括 `--to-ref-location` 变体。
+`diskRefs` 包含最终 `disk.base` 及全部 `disk.base_from_refs`，排序去重；不设
+`diskRef`，容量与层顺序保留在 `disk`。差集只覆盖选中磁盘，不包含查表用 S/E 根、
+其他磁盘或内存。`--output` 无论是否带 `--json`，仍输出裸 DiskV1。原来消费单盘
+`--upload --json` 裸 DiskV1 的调用方需要改为读取 `disk` 字段。
 
 `removedRefs` 是本次操作已有解析边界内，原拓扑减去最终保留拓扑的差集，包含退出拓扑的
 旧根和已知本地/远端磁盘、内存引用。原配置字段和原生 lower 列表在修改前记录；最终采用、
@@ -313,7 +333,8 @@ selector。例如，最终 located Bundle 中的 E 为
 分支沿用已知边界，不扫描后代。
 
 启用 `--skip-verify-ref` 后，被替换的旧引用无论可读还是缺失，均按叶子处理；报告不会
-为了发现退出引用而打开旧 E 或其后代。显式原生配置
+为了发现退出引用而打开旧 E 或其后代。未选中且载体未知的 Bundle lookup alias 不计入
+已知旧引用集合，不能将它当作 Manifest Store 对象报告。显式原生配置
 `(base=A, base_from_refs=[B,C])` 仍已知 A/B/C 三个引用，显式 `--reduce-ref A=X`
 快路径也必须计入。默认验证模式可复用等价性证明已经解析的原配置。两种模式下，报告均
 不增加对象扫描、payload 读取、摘要计算或临时 payload 文件，只保存有界引用/绑定元数据。
@@ -329,8 +350,10 @@ JSON 不增加 path、context、identifier 或字段映射对象，成功结果�
 已无人使用；其他 checkpoint、保留版本或 sandbox 仍可能引用它。源保留和垃圾回收仍由
 原有职责方负责。
 
-库保留 `PublishResult.Role`/`Ref`，增加 `SandboxRef`、`RemovedRefs`，通过
-`result.Report()` 生成安全的公开 `PublishReport`。仅发布镜像的
+库保留 `PublishResult.Role`/`Ref`、配对 `SandboxRef`、带完整作用域的引用集合及
+已知差集，通过 `result.Report()` 生成安全的公开 `PublishReport`。
+`ExportDisk(ctx, req)` 仍返回 DiskV1；`ExportDiskWithReport(ctx, req)` 在同一次
+导出中返回相同的最终 DiskV1 及报告元数据，由 `Report()` 生成公开磁盘报告。仅发布镜像的
 `PublishSource(ctx, RoleImage, source)` 调用不变。对于已组装 Snapshot，调用方传入已知
 的最终 E：
 
@@ -338,7 +361,9 @@ JSON 不增加 path、context、identifier 或字段映射对象，成功结果�
 result, err := publisher.PublishSource(ctx, artifact.RoleSnapshot, source, cfg.SandboxRef)
 ```
 
-纯创建路径没有原根，差集为空。发布器使用调用方提供的 role 和最终 E，不扫描已组装 source，也不打开其中已经发布的依赖。已组装 source 的所有权仍归调用方。
+该不透明创建路径使用调用方提供的 role 和最终 E，不扫描已组装 source，也不打开
+其中已经发布的依赖。如请求其 S/E 报告，则返回 `refs:false`，省略全部集合及
+`removedRefs`。已组装 source 的所有权仍归调用方。
 
 ```bash
 sandbox-ctl publish --json --quiet --to-ref-location release=file:///srv/sandbox-artifacts ./s1.snapshot
@@ -433,7 +458,7 @@ file://<digest>.overlay@digest:<digest>
 目标 host 通过实际 path、source directory 或 named ref-location 解析磁盘引用。启动组件策略取决于启动方式：
 
 - 所有冷启动都使用目标 host 选定的 kernel/runtime。有效的 `<configured-kernel-path>.sha256` sidecar 提供 kernel identity；sidecar 缺失时，在 CH 启动前对原始 kernel 完整计算一次 hash。runtime Bundle 提供其声明的 footer identity。
-- 冷启动 `run --from` 与 SDK 的 `RunSource.Apply` 路径使用目标身份派生新的 C0，同时保留来源 workload、磁盘图与 ancestry。源 E 不变；其旧 boot identity 不约束新冷启动。
+- 冷启动 `run --from` 与 SDK 的 `RunSource.Apply` 路径使用目标身份和实际 runtime cmdline 派生新的 C0，同时保留来源 workload、磁盘图与 ancestry。省略 `boot.cmdline` 时继承 E 的额外参数；显式字符串替换它们，空字符串清除它们。新 C0 与后续导出制品保留选定参数，不与源值累加。源 E 不变；其旧 boot identity 不约束新冷启动。
 - 内存 restore 保持原 C0，并恢复捕获的 kernel；不要求、打开或 hash 外部 kernel，也不读取 kernel sidecar。外部 runtime 必须按 **digest scheme 和 digest** 匹配 C0；序列化的 basename 只是查找提示，配置的文件可以改名。
 
 源 E 冷启动的身份重投影要求保留 `RunSource.Apply` 返回的原始 `LaunchSpec`；
@@ -780,6 +805,8 @@ freeze前完整校验，在目标目录尚未拥有依赖时物化，避免产�
 root carrier物化为`.image`;只有需要作为独立dependency保存的root/data writable layer物化为
 `.overlay`. 当前root writable top由Sandbox E payload承载,不生成第二份`.overlay`.
 
+单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；本地输出 Bundle 只包含新层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#延迟绑定与子目录挂载)。
+
 <a id="checkpoint-history"></a>
 
 ### 托管 checkpoint 历史合并与选择性清理
@@ -877,6 +904,33 @@ CaptureRecord 写版本 2，并读取/升级版本 1；固定 Descriptor 仍为�
 存在外部引用就恢复保护继续保存；否则取消并等待整个写入任务结束，关闭 RAM 后
 原子发布 RAMReleased + Discarded，禁止迟到的 FileReady。取消不需要目录 EX，
 其他 holder 不会阻挡它；物理文件随后按普通 GC 回收。
+
+<a id="secret-plugins"></a>
+
+## 通过 Secret plugin 获取客户密钥
+
+`MANIFEST_KEY` 和 `manifest.key` 支持 64 字符十六进制客户密钥或 Secret plugin
+引用，仍以 `MANIFEST_KEY` 为优先。配置和进程环境保留引用文本；制品访问需要密钥
+时，由 accelerator SDK 取得实际的 32 字节密钥。
+
+```bash
+export KUASAR_SECRET_PLUGINS='kms::/run/secret-broker.sock:cache_ttl=30s:cache_size=4k'
+export MANIFEST_KEY='@kms/tenant-a/manifest-v1'
+```
+
+运行 `sandbox-ctl` 的宿主进程必须能访问 broker socket，包括容器挂载边界内的
+访问。应在启动进程前配置其环境；Guest 不需要 broker socket 或客户密钥。
+YAML 中的引用必须加引号，例如 `key: "@kms/tenant-a/manifest-v1"`。
+
+SDK 按第一个 `/` 分离插件名，其余 key 作为不透明文本保留，可含后续 `/`、`_`，
+但不能包含冒号或空白。插件未配置或解析失败直接报错，不回退为配置文件中的密钥。
+内容 ID 和 `manifest://...` 等制品引用继续使用原有语法。
+
+每个 `ProcessStorage` 最多解析一次客户密钥，其 Manifest、Bundle、本地及命名
+位置 tarstream、DIFF、借用视图和 checkpoint 保存均使用该结果。插件缓存 TTL
+只控制之后的 SDK 解析，不会让现有存储对象自动换钥。使用稳定、带版本的密钥名称，
+并在仍需读取加密制品时保留对应密钥。SDK 嵌入方继续通过
+`NewProcessStorageWithCustomerKey` 提供作用域内的解析器。
 
 <a id="artifact-publication"></a>
 
@@ -1059,15 +1113,13 @@ E2B memory=true
 
 S/E 后缀几何、确定性 ZIP 编码及 sparse prefix/append 视图由 `accelerator/pkg/tailzip` 实现。Sandboxer 提供有序角色条目与大小上限；Sandbox/Snapshot 模块保留 portable config、JSON/state 和设备拓扑校验。逻辑引用位置共用 `manifest.RefLocations`。
 
-<a id="related"></a>
+<a id="physical-retirement"></a>
 
-## 相关文档
+## 已冻结 Runtime 的延后物理退役
 
-[Runtime：启动、控制、捕获与恢复](runtime_zh.md) | [Sandbox 配置参考](configuration_zh.md) | [Guest 内存与按需恢复](memory_zh.md) | [块存储：设备、可写状态与 Checkpoint](block-storage_zh.md) | [资源控制与 Usage 计量](resources_zh.md) | [Guest ABI：启动、应用与 Host 协议](guest-abi_zh.md) | [VMM 集成与 Cloud Hypervisor 补丁](vmm_zh.md)
-
-[组件入口](../README_zh.md) · [构建与补丁材料](../native-deps/README_zh.md)
-
-### 已冻结 Runtime 的延后物理退役（#476）
+托管 checkpoint 暂停中，Runtime 退役完成与物理 RAM 释放是两个事件。保留的 holder 持有待完成的
+保存及释放工作；完成前由节点 owner 管理其进程和文件。在其他节点依赖这次捕获前先发布所选结果。
+本地与可移植完成边界见 [checkpoint 流程](block-storage_zh.md#checkpoints)。
 
 对支持延后 VMM 退出的托管捕获，Checkpoint 不可逆提交后，原 Runtime 同步结束执行，
 停止后端、释放磁盘所有权及 RunDir，并完成终态 usage 和既有 retained 额度交接。
@@ -1083,3 +1135,11 @@ dev/inode；正常及异常路径均要求真正的线程组退出及既有 RAM 
 未采集的 CH CPU 尾段标记未知。S/E、Bundle 与 tarstream 格式不变。
 旧管理端未授权时使用原记录版本与同步 CH 退出；旧读取者对本地 v3 记录 fail closed，
 节点降级前需处理这些本地捕获（不可让旧版本管理仍含 v3 记录的目录）。
+
+<a id="related"></a>
+
+## 相关文档
+
+[Runtime：启动、控制、捕获与恢复](runtime_zh.md) | [Sandbox 配置参考](configuration_zh.md) | [Guest 内存与按需恢复](memory_zh.md) | [块存储：设备、可写状态与 Checkpoint](block-storage_zh.md) | [资源控制与 Usage 计量](resources_zh.md) | [Guest ABI：启动、应用与 Host 协议](guest-abi_zh.md) | [VMM 集成与 Cloud Hypervisor 补丁](vmm_zh.md)
+
+[组件入口](../README_zh.md) · [构建与补丁材料](../native-deps/README_zh.md)

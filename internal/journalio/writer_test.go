@@ -154,7 +154,8 @@ func TestWriterIndependentTargetsAndCopiedFields(t *testing.T) {
 	}
 }
 
-func TestWriterConcurrentWholeRecordsAndClose(t *testing.T) {
+// Race coverage: writers share record assembly and race with Close.
+func TestRaceWriterConcurrentWholeRecordsAndClose(t *testing.T) {
 	var entries []entry
 	w := mustWriter(t, Target{Tag: "app"}, nil, "", capture(&entries))
 	var wg sync.WaitGroup

@@ -6,8 +6,10 @@
 本页按 Runtime 对象的一生组织：准备输入、创建基础 runtime、启动工作负载、执行或捕获、关闭。
 操作与状态前提，以及 Guest、VMM、内存、磁盘和资源控制器之间的协调，均由本页定义。
 
-首次独立使用时，先按 [README](../README_zh.md#构建与测试) 构建二进制，准备内核、runtime Bundle
-和 flatten 后的工作负载镜像，再生成[配置](configuration_zh.md#render-config)。
+首次独立使用时，采用选定聚合发行版中匹配的 sandboxer、Runtime 和 Kernel，按
+[guest-runtime 指南](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/using-guest-runtime_zh.md)
+准备 flatten 后的工作负载镜像，再生成[配置](configuration_zh.md#render-config)。
+也可按 [README](../README_zh.md#构建与测试) 从源码构建。
 按[运行示例](#run)选择显式冷启动、从 E 冷启动或从 S 恢复。捕获后使用新的 SandboxID
 可以创建独立实例；当前没有单独的运行中 fork CLI 或 SDK，这一流程由
 `snapshot --resume` 与 `run --restore` 表达。
@@ -21,38 +23,60 @@
 | 磁盘 checkpoint list/delete/GC 与 `Disk` API | [块存储](block-storage_zh.md#checkpoints) |
 | Usage 命令与资源计量 | [资源](resources_zh.md#usage-cli) |
 
-本指南对应当前源码。平台发行版可能选择不同组件版本，应使用该版本附带的指南及匹配制品。
-当前 reader 拒绝旧 `snapshot.cfg` 磁盘图 schema；不提供双 reader、自动迁移或任意版本恢复保证。
+使用同一选定平台发行版附带的指南及匹配制品。Reader 拒绝旧 `snapshot.cfg` 磁盘图 schema；
+不提供双 reader、自动迁移或任意版本恢复保证。
 具体见[制品兼容性](artifacts_zh.md#compatibility)。
 
 <a id="standalone-workflow"></a>
 
 ## 完整独立使用流程
 
-先准备本地绝对 kernel 路径、匹配 runtime Bundle、flatten 后的 EROFS 工作负载镜像和可挂载的 ext4 upper
-源。必须有已格式化 template、已有 diff 或 immutable upper；`run` 不负责把空白文件格式化。
-以下流程假定这些输入已绑定到 `sandbox.yaml`，且所选工作负载持续运行。本地操作要求
+本流程直接持有一个 VM。持久节点服务、应用模板及集群调度见
+[平台快速开始](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/quickstart_zh.md)。
+
+先准备选定本地 Kernel、Runtime Bundle 和 flatten 后 EROFS 工作负载镜像的绝对路径。
+新建可写 upper 时使用内建的 `mkfs://ext4?size=1GiB` 初始化源，无需先在 Host 执行
+`truncate` 或 `mkfs.ext4`。[文件系统源契约](configuration_zh.md#disk-capacity)说明容量、无 journal
+格式，以及需要其他文件系统特性时如何使用外部模板。任意空白 raw 文件仍不是有效的文件系统源。
+执行 exec 和捕获时，所选工作负载必须持续运行。本地操作要求
 [构建与运行前提](../README_zh.md#构建与测试)列出的 Linux/KVM 权限。
 
-1. 生成并编辑完整注释模板，然后校验：
+1. 生成完整注释模板，替换示例路径和工作负载：
 
    ```bash
    sandbox-ctl config --template -o sandbox.yaml
-   # 设置本机 kernel、runtime、image、ext4 source 和工作负载。
+   ```
+
+   新建 overlay 根盘时，将 `boot.root` 设为下列内容，Kernel 和 Runtime 路径仍分别填写在
+   `boot.kernel`、`boot.runtime`。这个新实例不设置 overlay `base` 或显式 `diff`：
+
+   ```yaml
+   boot:
+     root:
+       base: file:///absolute/path/to/app.img
+       overlay:
+         diff_template: mkfs://ext4?size=1GiB
+   ```
+
+   这是合入模板的配置片段，不是在同一文件中再添加一份 `boot`。
+   模板的 `network: {}` 表示不创建 NIC。工作负载需要联网时，替换为 Host 提供的 TAP 或
+   connector 绑定；注释中的示例不会创建该绑定。随后校验完整文件：
+
+   ```bash
    sandbox-ctl config --config sandbox.yaml --check strict
    ```
 
 2. 在一个终端启动 runtime：
 
    ```bash
-   sandbox-ctl run --config sandbox.yaml --sandbox-id demo-1
+   sandbox-ctl run --config sandbox.yaml --sandbox-id demo-1 --tty=false
    ```
 
 3. 在另一个终端执行工作负载中确实存在的命令，然后捕获可复用 snapshot，并继续原实例：
 
    ```bash
    sandbox-ctl exec --sandbox-id demo-1 -- /bin/sh -c 'printf "guest ready\n"'
-   sandbox-ctl snapshot --path-id demo-1 --output ./artifacts --resume
+   sandbox-ctl snapshot --path-id demo-1 --output ./artifacts --resume --json
    ```
 
 4. 投影仅含 Host 字段的恢复配置，创建独立实例：
@@ -61,13 +85,32 @@
    sandbox-ctl config --config sandbox.yaml --mode restore -o restore-host.yaml
    sandbox-ctl config --config restore-host.yaml --mode restore --check strict
    sandbox-ctl run --restore ./artifacts/demo-1.snapshot \
-     --config restore-host.yaml --sandbox-id demo-2
+     --config restore-host.yaml --sandbox-id demo-2 --tty=false
    ```
 
-Snapshot 命令会报告已提交根引用；若输出模式或位置不同于这个 local 示例，应使用实际返回 ref。
-将 Host 配置用于另一个 SandboxID 前，要检查当前实例网络身份和可写路径。关闭某个 runtime 只释放它的
-所有权；销毁 runtime 不授权删除共享不可变依赖。只需要冷启动 E 而无需内存状态时，使用[在线 export](#export)；
-希望完全不启动 VM 时，使用[离线组装](artifacts_zh.md#assemble)。
+Snapshot 命令报告已提交的 `snapshotRef` 及其 `sandboxRef`；若输出模式或位置不同于这个本地别名
+示例，应使用实际返回引用。保留其完整依赖图，不能只保留别名。将 Host 配置用于另一个 SandboxID 前，
+检查当前实例网络身份和可写路径。恢复实例继续捕获的进程，不重跑 Init，也不接受新的启动命令。
+
+结束示例时，在各自持有前台 `run` 的终端按 Ctrl+C，并等待进程退出。普通自动 diff 随退出删除；
+显式可写路径和 checkpoint 存储遵循各自保留规则。销毁 Runtime 不授权删除共享制品。
+
+### 选择要保留的状态
+
+| 目标 | 推荐操作 | 核对事项 |
+| --- | --- | --- |
+| 复用应用文件及配置，以新进程启动 | [在线 `export`](#export) 后用 E 执行 `run --from`；已有镜像时可[离线组装](artifacts_zh.md#assemble) | Init 和应用启动重新执行；内存及外部会话不保留。 |
+| 在另一个实例继续捕获的应用 | `snapshot --resume` 后以新 SandboxID 对 S 执行 `run --restore` | 源实例继续运行；目标需要捕获时的 Runtime 身份、兼容 VMM/设备输入及自己的 Host/网络绑定。 |
+| 在同一节点频繁保留捕获 | 启动时加 `--enable-checkpoint`，每次捕获显式加 `--checkpoint ID` | [Checkpoint 存储](block-storage_zh.md#checkpoints)保留本地磁盘版本；仅启用后端不会改变普通复制捕获。 |
+| 将保留的捕获移到其他节点或共享存储 | [发布](artifacts_zh.md#publish)完整 S/E 图，使用返回引用 | 本地 checkpoint 或 holder 不是可移植备份；发布会物化选中的本地版本。保留的已发布父层仍需对应访问条件及密钥。 |
+
+捕获已经冻结受管进程、排空块 I/O，并同步受管 ext4 文件系统。无需在每次捕获前无条件增加 Guest
+全局 `sync` 或清缓存循环。与外部状态协同的应用仍需准备该状态；恢复处理器必须在捕获前安装，见
+[Guest 恢复通知](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#restore-notifications)。
+`--drop-caches` 是可选项，不是文件系统一致性的前提。
+
+`--resume` 捕获失败不保证源实例仍可用。若有界重试后重新附着仍无法建立 ACK/MUX，owner 会终止
+Runtime。重试前先检查操作结果和 owner 日志；剩余限制见[失败契约](#capture-barrier)。
 
 <a id="runtime-states"></a>
 
@@ -152,7 +195,7 @@ selector，Apply 后即可关闭 source；返回结果中的 storage 仍为借�
 再将返回的 shape 和同一个 launch 值交给 `Start`，或依次调用 `StartRuntime`、
 `Launch`。Derive 读取磁盘容量，冻结已打开 source 的 identity、输入的 portable boot refs
 与选定的 host boot 路径，不打开 host kernel/runtime 文件。`StartRuntime` 解析目标
-组件，`Launch` 使用这些组件的 identity 派生新 C0，同时保留 source 工作负载和磁盘图。
+组件，`Launch` 使用这些组件的 identity 和 runtime 实际选定的 cmdline 派生新 C0，同时保留 source 工作负载和磁盘图。
 Apply 后改变来源 provenance 或输入 boot refs、Derive 后改变 host boot 路径，都会被拒绝。
 复制返回值会保留绑定；用 `LaunchSpecFromConfig` 重建公开字段不会。
 完整的 Apply 结果也可以在并非由该 source 派生 shape 的基础 Runtime 上启动。
@@ -160,7 +203,7 @@ Apply 后改变来源 provenance 或输入 boot refs、Derive 后改变 host boo
 `ReplaceBoot` 使用完整的显式 cold boot graph，并据此派生 C0。
 来源记录不额外持有 reader、storage 或 checkpoint pin。
 
-`RuntimeSpec` 包含 kernel/Bundle 绑定、CPU/内存及资源策略、宿主
+`RuntimeSpec` 包含 kernel/Bundle 绑定、额外内核 cmdline、CPU/内存及资源策略、宿主
 TAP/provider/namespace 要求、console/control 设置和有序的 `RuntimeDiskSpec`。
 每个逻辑盘固定名称、single/overlay 布局和逻辑容量。Overlay 展开为只读 base 加
 可写 upper，single 展开为一个可写设备。所有设备固定使用既有最小 virtio feature
@@ -538,13 +581,18 @@ Snapshot 始终包含 memory execution state. 一次操作在同一 freeze point
 Local human output同时列出 `Snapshot S` 与 `Sandbox E`. Upload stdout 仍只输出 S Manifest key,保持 shell 兼容性. `snapshot_done` 同时返回 `snapshot_ref` 与 `sandbox_ref`;既有 `memory_size`、`memory_resident`、pause/dump timing 和 compatibility `overlay_*` response 字段保留. `overlay_*` 当前镜像 E identity,真正 disk graph 只在 E 中. 既有字段名 `memory_resident` 统计显式逻辑内存覆盖量（Data 加 Zero），包括保留为 Zero 的释放页；它不表示物理驻留量或编码后的 payload 大小。
 
 Capture 的 `snapshot --json` 恰好返回 `{snapshotRef,sandboxRef,removedRefs}`，
-`export --json` 恰好返回 `{sandboxRef,removedRefs}`，capture 的 `removedRefs` 固定为
+本地 E `export --output DIR --json` 恰好返回 `{sandboxRef,removedRefs}`，capture 的 `removedRefs` 固定为
 `[]`。身份直接来自成功的 runtime 响应（`export --from` 则来自 assembly 生产者）。CLI
 不重新打开 S，也不根据扩展名推断 E。单根 Bundle 的两个 selector 都绑定实际最终
 Bundle 文件；upload Snapshot 返回两个实际 Manifest 身份。本地引用仅公开 basename，
 保留 `@digest`、`@hmac`、`@manifest` 及已有 location，输出目录留在调用方执行上下文。
 缺失或无效的响应返回错误，不输出成功 JSON。`--resume` 使用同一身份契约；不带
 `--json` 时继续保留原有人类可读输出和 upload key stdout。
+
+`export --upload --json` 返回[发布结果](artifacts_zh.md#publication-report)中的完整
+E 报告，适用于实时捕获与 `--from` 组装，不改变任何 `snapshot` 输出。实时上传报告
+使用独立控制请求，使旧 owner 在捕获前拒绝不支持的请求。响应在既有 64 KiB 控制帧
+限额内分片传递，不因完整报告超过单帧而截断引用或降级为未知。
 
 RFC-142 配对部署必须同时升级 sandboxer 与 orchestrator。操作员升级前须清空旧
 orchestrator 本地数据库并重新创建记录；两个组件均不迁移、不回填，也不自动删除用户

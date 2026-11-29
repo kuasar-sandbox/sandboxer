@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -29,20 +30,21 @@ func exportCmd(args []string) int {
 	sourceRef := fs.String("source-ref", "", "offline saved Sandbox E or Snapshot S")
 	sourceDir := fs.String("source-dir", "", "root for relative saved source refs")
 	diskName := fs.String("disk", "", "export only this saved data disk")
-	jsonOutput := fs.Bool("json", false, "emit the completed Sandbox E reference as JSON")
+	jsonOutput := fs.Bool("json", false, "emit JSON; uploads include complete artifact reference reports")
 	sandboxID := fs.String("sandbox-id", "", "live sandbox id; optional output alias for image assembly")
 	pathID := fs.String("path-id", "", "live run-root directory leaf (takes precedence over --sandbox-id)")
 	from := fs.String("from", "", "flattened EROFS reference for image-to-Sandbox-E assembly")
 	configPath := fs.String("config", "", "assembly sandbox.yaml path(s), ':'-separated (or SANDBOX_CONFIG)")
 	outDir := fs.String("output", "", "local output directory")
-	upload := fs.Bool("upload", false, "upload artifacts to the manifest store")
+	upload := fs.Bool("upload", false, "publish artifacts; offline disk --to-ref-location overrides the manifest store")
 	mode := fs.String("mode", ctl.SnapshotModeLocal, "local carrier: local|bundle")
 	resume := fs.Bool("resume", false, "live export: keep the sandbox running")
 	runRoot := fs.String("run-root", "", "tmpfs run root (or SANDBOX_RUN_ROOT; default /run/sandbox)")
 	manifestPath := fs.String("manifest-config", "", "storage config YAML (or MANIFEST_CONFIG)")
 	timeoutS := fs.Int("timeout", 0, "seconds to wait for export_done (0 = indefinite)")
 	refLocations := config.RefLocations{}
-	fs.Var(refLocations, "ref-location", "trusted ref location name=file:///absolute/path (repeatable)")
+	fs.Var(refLocations, "ref-location", "trusted input ref location name=file:///absolute/path (repeatable)")
+	toRefLocation := fs.String("to-ref-location", "", "offline disk export with --upload: publish to name=file:///absolute/path instead of the manifest store")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -50,24 +52,42 @@ func exportCmd(args []string) int {
 		fmt.Fprintln(os.Stderr, "export: unexpected positional arguments")
 		return 2
 	}
+	toRefLocationSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "to-ref-location" {
+			toRefLocationSet = true
+		}
+	})
 	if *sourceRef != "" || *sourceDir != "" || *diskName != "" {
-		allowed := map[string]bool{"source-ref": true, "source-dir": true, "disk": true, "upload": true, "output": true, "manifest-config": true, "json": true, "ref-location": true, "timeout": true}
+		allowed := map[string]bool{"source-ref": true, "source-dir": true, "disk": true, "upload": true, "output": true, "manifest-config": true, "json": true, "ref-location": true, "to-ref-location": true, "timeout": true}
 		var incompatible string
 		fs.Visit(func(f *flag.Flag) {
 			if !allowed[f.Name] {
 				incompatible = f.Name
 			}
 		})
-		if incompatible != "" || *diskName == "" || *sourceRef == "" || *upload == (*outDir != "") || *timeoutS < 0 {
-			fmt.Fprintln(os.Stderr, "export: offline disk export requires --source-ref REF --disk NAME and one of --output DIR or --upload; incompatible option:", incompatible)
+		if incompatible != "" || *diskName == "" || *sourceRef == "" || *upload == (*outDir != "") || *timeoutS < 0 || toRefLocationSet && !*upload {
+			fmt.Fprintln(os.Stderr, "export: offline disk export requires --source-ref REF --disk NAME and one of --output DIR or --upload; --to-ref-location requires --upload; incompatible option:", incompatible)
 			return 2
 		}
+		var target config.RefLocations
+		if toRefLocationSet {
+			name, directory, err := parsePublishTarget(*toRefLocation, refLocations)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "export: %v\n", err)
+				return 2
+			}
+			target = config.RefLocations{name: directory}
+		}
 		cfg, err := config.LoadManifestConfig(*manifestPath)
-		if err != nil {
+		if err != nil && !errors.Is(err, manifest.ErrConfigNotProvided) {
 			fmt.Fprintf(os.Stderr, "export: %v\n", err)
 			return 1
 		}
-		storage, err := artifact.NewProcessStorage(cfg)
+		if toRefLocationSet && cfg == nil {
+			cfg = &config.ManifestConfig{Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
+		}
+		storage, err := newCLIStorage(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "export: %v\n", err)
 			return 1
@@ -78,7 +98,22 @@ func exportCmd(args []string) int {
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(*timeoutS)*time.Second)
 			defer cancel()
 		}
-		result, err := storage.ExportDisk(ctx, artifact.ExportDiskRequest{SourceRef: *sourceRef, SourceDir: *sourceDir, DiskName: *diskName, OutputDir: *outDir, Upload: *upload, RefLocations: refLocations})
+		req := artifact.ExportDiskRequest{SourceRef: *sourceRef, SourceDir: *sourceDir, DiskName: *diskName, OutputDir: *outDir, Upload: *upload, RefLocations: refLocations, ToRefLocation: target}
+		var result any
+		if *upload && *jsonOutput {
+			var exported artifact.DiskExportResult
+			exported, err = storage.ExportDiskWithReport(ctx, req)
+			if err == nil {
+				var report artifact.DiskReport
+				report, err = exported.Report()
+				result = struct {
+					Disk artifact.DiskV1 `json:"disk"`
+					artifact.DiskReport
+				}{Disk: exported.Disk, DiskReport: report}
+			}
+		} else {
+			result, err = storage.ExportDisk(ctx, req)
+		}
 		if err = errors.Join(err, storage.Close()); err == nil {
 			err = json.NewEncoder(os.Stdout).Encode(result)
 		}
@@ -101,6 +136,10 @@ func exportCmd(args []string) int {
 			refLocationSet = true
 		}
 	})
+	if toRefLocationSet {
+		fmt.Fprintln(os.Stderr, "export: --to-ref-location is supported only for offline disk export with --upload")
+		return 2
+	}
 	if *mode != ctl.SnapshotModeLocal && *mode != ctl.SnapshotModeBundle {
 		fmt.Fprintf(os.Stderr, "export: --mode %q invalid (want local|bundle)\n", *mode)
 		return 2
@@ -150,7 +189,7 @@ func exportCmd(args []string) int {
 		return 2
 	}
 	if *from == "" && (manifestSet || refLocationSet) {
-		fmt.Fprintln(os.Stderr, "export: live mode uses the running sandbox storage/ref bindings; --manifest-config and --ref-location are assembly-only")
+		fmt.Fprintln(os.Stderr, "export: live mode uses the running sandbox storage/ref bindings; --manifest-config and --ref-location are offline-only")
 		return 2
 	}
 	if *outDir != "" {
@@ -222,6 +261,9 @@ func liveExport(pathID, outDir string, upload bool, mode string, modeSet, resume
 		_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutS) * time.Second))
 	}
 	req := ctl.Request{Type: ctl.TypeExportRequest, OutDir: outDir, Upload: upload, ResumeAfter: resume}
+	if upload && jsonOutput {
+		req.Type = ctl.TypeExportReportRequest
+	}
 	if len(checkpointIDs) > 0 && checkpointIDs[0] != "" {
 		req.Type = ctl.TypeCheckpointExportRequest
 		req.CheckpointID = checkpointIDs[0]
@@ -234,7 +276,12 @@ func liveExport(pathID, outDir string, upload bool, mode string, modeSet, resume
 		return 1
 	}
 	var resp ctl.Response
-	if err := ctl.ReadMessage(conn, &resp); err != nil {
+	if upload && jsonOutput {
+		resp, err = ctl.ReadExportReportResponse(conn)
+	} else {
+		err = ctl.ReadMessage(conn, &resp)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "export: receive response: %v\n", err)
 		return 1
 	}
@@ -275,13 +322,23 @@ func assembleSandboxEExport(raw, configPaths, sandboxID, outDir string, upload b
 		fmt.Fprintf(os.Stderr, "export: local crypto: %v\n", err)
 		return 1
 	}
-	defer storage.Close()
+	storageOpen := true
+	defer func() {
+		if storageOpen {
+			_ = storage.Close()
+		}
+	}()
 	image, err := sandbox.OpenFlattenedImage(ctx, raw, storage, locations)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export: %v\n", err)
 		return 1
 	}
-	defer image.Close()
+	imageOpen := true
+	defer func() {
+		if imageOpen {
+			_ = image.Close()
+		}
+	}()
 	opener := sandbox.FileStreamOpener(func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error) {
 		return storage.OpenFileWithLocations(ctx, path, ref, locations)
 	})
@@ -310,7 +367,7 @@ func assembleSandboxEExport(raw, configPaths, sandboxID, outDir string, upload b
 		Cfg: cfg, PortableConfig: portable, ManifestCfg: manifestCfg,
 		Fetcher: storage.Fetcher(), RefLocations: locations,
 		CustomerKeyFn: storage.CustomerKeyFunc(), LocalCodec: storage.LocalCodec(), LocalRequired: storage.LocalRequired(),
-	}, make([]bool, 1+len(portable.Boot.Disks)), outDir, admission, bundleTarget)
+	}, make([]bool, 1+len(portable.Boot.Disks)), outDir, admission, bundleTarget, upload && jsonOutput)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export: dependencies: %v\n", err)
 		return 1
@@ -376,7 +433,45 @@ func assembleSandboxEExport(raw, configPaths, sandboxID, outDir string, upload b
 	if parsed, err := manifest.ParseRef(ref); err == nil && parsed.Scheme == manifest.RefSchemeManifest {
 		resp.SandboxManifestKey = parsed.Path
 	}
+	if upload && jsonOutput {
+		before := dependencyPlan.OriginalRefs()
+		input, err := assemblyInputReference(raw)
+		if err == nil {
+			before = append(before, input)
+			var result artifact.PublishResult
+			result, err = artifact.NewSandboxPublishResult(ref, portable, before)
+			if err == nil {
+				resp.ExportReferences = &ctl.ExportReferences{SandboxRefs: result.SandboxRefs, RemovedRefs: result.RemovedRefs}
+			}
+		}
+		imageOpen, storageOpen = false, false
+		err = errors.Join(err, image.Close(), storage.Close())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "export: finalize upload report: %v\n", err)
+			return 1
+		}
+	}
 	return printExportResult(upload, resp, jsonOutput)
+}
+
+// The flattened image has one explicit carrier (no Bundle fallback selection).
+// Keep its complete local scope for the operation delta until Report projects it.
+func assemblyInputReference(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "file://") && !strings.HasPrefix(raw, "manifest://") {
+		path, err := filepath.Abs(raw)
+		if err != nil {
+			return "", err
+		}
+		return (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path}).String(), nil
+	}
+	ref, err := manifest.ParseRef(raw)
+	if err != nil {
+		return "", err
+	}
+	if ref.Scheme == manifest.RefSchemeFile && ref.Location == "" {
+		ref.Path, err = filepath.Abs(ref.Path)
+	}
+	return ref.String(), err
 }
 
 func newAssemblyArtifactSink(outDir, sandboxID string, upload bool, mode string, manifestCfg *config.ManifestConfig, storage *artifact.ProcessStorage, admission store.WriteAdmission, refs []string) (snapshot.ArtifactSink, error) {
@@ -399,6 +494,9 @@ func newAssemblyArtifactSink(outDir, sandboxID string, upload bool, mode string,
 
 func printExportResult(upload bool, resp ctl.Response, jsonOutput bool) int {
 	if jsonOutput {
+		if upload {
+			return printExportReportJSON(resp)
+		}
 		return printCaptureJSON(resp, artifact.RoleSandbox)
 	}
 	if upload {
@@ -413,6 +511,28 @@ func printExportResult(upload bool, resp ctl.Response, jsonOutput bool) int {
 	}
 	if resp.SandboxRef != "" {
 		fmt.Printf("  ref:       %s\n", resp.SandboxRef)
+	}
+	return 0
+}
+
+func printExportReportJSON(resp ctl.Response) int {
+	if resp.Type != ctl.TypeExportDone || resp.ExportReferences == nil {
+		fmt.Fprintln(os.Stderr, "export: missing completed upload reference report")
+		return 1
+	}
+	report, err := (artifact.PublishResult{
+		Role: artifact.RoleSandbox, Ref: resp.SandboxRef, Refs: true,
+		SandboxRefs: resp.ExportReferences.SandboxRefs, RemovedRefs: resp.ExportReferences.RemovedRefs,
+	}).Report()
+	if err == nil {
+		err = report.Validate(artifact.RoleSandbox)
+	}
+	if err == nil {
+		err = json.NewEncoder(os.Stdout).Encode(report)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "export: invalid upload reference report: %v\n", err)
+		return 1
 	}
 	return 0
 }
