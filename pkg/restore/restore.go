@@ -453,6 +453,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		TargetTap:    snapCfg.Network.TAP,
 		IsTapFD:      snapCfg.Network.TapFD != nil,
 		RuntimePath:  runtimePath,
+		NetworkQoS:   snapCfg.Resources.Network,
 	})
 	if err != nil {
 		return -1, fmt.Errorf("rewrite config.json: %w", err)
