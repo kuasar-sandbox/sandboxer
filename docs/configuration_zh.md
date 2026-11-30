@@ -147,7 +147,7 @@ Template 同时标明 portable、host-only 和 ephemeral 字段。Restore mode �
 全部文件加载完后只应用一次默认值。渲染会规范化 YAML，不保留注释；`config --template` 则输出带注释的编写模板。
 
 `config --check strict` 按 `--mode default|restore` 校验值。此 flag 不保证历史普通顶层 YAML loader
-拒绝所有未知字段；`usage`、`resources.diff_cow`、`resources.watermark_high` 等严格子 schema 有各自
+拒绝所有未知字段；`usage`、`resources.diff_cow`、`resources.network`、`resources.watermark_high` 等严格子 schema 有各自
 解码检查。`run --from` 和 restore 还保留字段存在性并执行制品归属规则，因此显式零/空值不总等于省略。
 不得用不受约束的普通 merge 替换制品磁盘图。
 
@@ -192,6 +192,8 @@ Size 是 `512MiB` 等字节大小字符串；duration 是 `30s` 等 Go duration 
 | `resources.overhead.memory` | Size；有 cgroup 时 `32MiB` | 向 `memory.max` 增加 VMM overhead；在线运行显式对象要求 cgroup |
 | `resources.watermark_high.ratio` | 数值；`0.875` | 严格位于零和一之间；显式对象要求 cgroup |
 | `resources.startup.memory` | Size；capacity memory | 正值、不超过 capacity；与 allocatable headroom 独立 |
+| `resources.network.bandwidth` | Size/秒；默认不限速 | 非负整字节名义速率，RX/TX 独立计量；见[策略](#network-qos) |
+| `resources.network.pps` | 非负整数；默认不限速 | 每秒虚拟帧操作数，RX/TX 独立计量；0 清除前层限制 |
 | `resources.diff_cow.cache_size` | Size；`32MiB` | 全 sandbox 共享 cache；正的 4 KiB 整数倍 |
 | `resources.diff_cow.max_dirty_size` | Size；`0` | 整体脏页额度；0 不额外限制，正值为 4 KiB 整数倍且不超过 `cache_size` |
 | `resources.diff_cow.max_dirty_size_per_disk` | Size；`0` | 统一的单盘脏页额度；正值为 4 KiB 整数倍 |
@@ -459,6 +461,53 @@ Usage 在普通 cold、`run --from` 和 `run --restore` 中都是 host policy,
 关闭时 Host 不创建 usage sampler、usage 长连接或周期保存. 既有资源控制报告
 和 balloon policy 不变. Guest 磁盘组装仍保留有界私有文件系统句柄, 使后续内存
 恢复可以开启 usage; 保留句柄本身不调度读取.
+
+<a id="network-qos"></a>
+
+## `resources.network`：带宽与 PPS
+
+用两个可选的 Host 策略字段限制 sandbox 的 virtio-net 流量。RX 与 TX 使用
+相同配置值，各自独立计量：
+
+```yaml
+resources:
+  network:
+    bandwidth: 100MiB
+    pps: 100000
+```
+
+`bandwidth` 按既有 size 语法表达字节/秒：`100MiB` 表示每个方向
+104857600 字节/秒，`1KiB` 表示 1024。短写 `KB`/`MB` 也按 1024
+的幂解析；不接受 bit-rate 单位或 `/s` 后缀。`pps` 是非负 `uint64`，
+表示每秒虚拟帧操作次数。两维可独立配置；省略或 0 表示该维不限速。
+Host YAML 叠加时，省略叶子继承前层值，显式 0 清除前层限制；config
+重新输出配置时保留显式零。
+
+此策略不创建网卡，也不要求 cgroup 管理。它作用于当前单队列对的
+virtio-net 路径，同时支持 named TAP 和 TAPFD。vsock、Guest stdio、
+基于 vsock 的端口转发与 Host 制品下载不在此限制范围。两个方向预算独立，
+因此 `100MiB` 允许 RX、TX 同时各自使用名义 100 MiB/s。字段配置启动/
+恢复时的策略，不提供运行中更新 API。
+
+显式冷启动、`run --from` 和内存恢复均使用当前 Host 策略。此策略不进入
+`PortableSandboxConfig`；旧配置、旧制品无需补字段，默认不限速。内存快照
+捕获的 CH `config.json` 可能含旧 limiter。Restore 在本次运行副本中用
+当前 Host 策略替换整个对象：省略/零的维度清除对应旧限制；当前策略全部
+不限速时清除两维。源制品和捕获的设备拓扑、身份保持不变。
+
+限流由 Cloud Hypervisor v51.1 原生机制提供。每个启用的桶容纳一秒配置量，
+初始为满桶，按经过时间补充；空闲后普通桶可再次补满，不配置额外一次性
+burst。因此允许突发，不构成瞬时严格硬上限。CH 先处理最后一个 descriptor
+chain 再扣额度；冷却、token 取整与包大小会使实测速率高于或低于配置的
+名义速率，极低 PPS 下相对误差可能明显。PPS 按 virtio-net descriptor-chain
+操作计数，分段/合并 offload 开启时不一定等于物理线上包数。带宽按 TAP I/O
+长度计入 virtio-net header，CH 报告的 RX/TX 字节计数则不包含该 header。
+详见 [VMM 机制](vmm_zh.md#virtio-net-qos)。
+
+用 `sandbox-ctl config --config sandbox.yaml --check strict` 或该命令的
+restore mode 校验配置。可重复的数据面验收使用 prepared E2E runner 中的
+`sandbox.network-qos.sh`：记录方向、payload 大小、时长、包/字节计数和当前策略，
+区分初始满桶与持续流量。仅检查生成的 CH 配置不能证明吞吐或 wire-PPS 行为。
 
 <a id="diff-cow-policy"></a>
 

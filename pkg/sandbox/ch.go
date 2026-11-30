@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/chnetwork"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -126,7 +127,14 @@ func CHCommandWithInitialBudget(cfg *config.SandboxConfig, initialBudget uint64,
 		args = append(args, "--balloon", balloonOpts)
 	}
 
+	networkLimits, err := cfg.Resources.Network.Limits()
+	if err != nil {
+		return nil, err
+	}
 	if netArg := chNetArg(cfg.Network.TAP, tapFDNum, netMAC); netArg != "" {
+		if limiter := chnetwork.NewRateLimiter(networkLimits.Bandwidth, networkLimits.PPS); limiter != nil {
+			netArg += "," + limiter.CLI()
+		}
 		args = append(args, "--net", netArg)
 	}
 

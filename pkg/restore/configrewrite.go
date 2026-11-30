@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+
+	"github.com/kuasar-sandbox/sandboxer/internal/chnetwork"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
 // pathRewrite gathers the runtime paths and network backend that supersede
@@ -16,20 +19,27 @@ type pathRewrite struct {
 	VsockSock    string
 	TargetTap    string
 	IsTapFD      bool
-	RuntimePath  string // validated absolute runtime pmem backing file
+	RuntimePath  string                  // validated absolute runtime pmem backing file
+	NetworkQoS   config.NetworkQoSConfig // current host policy; zero clears captured limits
 }
 
 // rewriteConfigPaths takes a config.json blob, parses as a generic map,
 // and patches the runtime-bound paths and virtio-net backend to point at this
-// restore session's resources. Only the host backend paths/selectors change;
-// the rest of the VM config is preserved bit-for-bit (CH validates fields like
-// memory.size and device state against state.json).
+// restore session's resources. Host backend paths/selectors and network QoS
+// come from the current host; guest topology and device identity are preserved
+// (CH validates fields like memory.size and device state against state.json).
 //
 // Returns the rewritten config JSON and the captured network device ID.
 func rewriteConfigPaths(in []byte, p pathRewrite) ([]byte, string, error) {
 	if p.TargetTap != "" && p.IsTapFD {
 		return nil, "", fmt.Errorf("rewriteConfigPaths: cannot specify both TargetTap and IsTapFD")
 	}
+
+	networkLimits, err := p.NetworkQoS.Limits()
+	if err != nil {
+		return nil, "", err
+	}
+	limiter := chnetwork.NewRateLimiter(networkLimits.Bandwidth, networkLimits.PPS)
 
 	var cfg map[string]any
 	if err := json.Unmarshal(in, &cfg); err != nil {
@@ -75,6 +85,14 @@ func rewriteConfigPaths(in []byte, p pathRewrite) ([]byte, string, error) {
 			nm, ok := nets[0].(map[string]any)
 			if !ok || nm == nil {
 				return nil, "", fmt.Errorf("rewriteConfigPaths: config.json.net[0] must be an object")
+			}
+			// Replace the complete host policy, including removal of captured
+			// dimensions. Typed buckets keep uint64 tokens exact when marshaled
+			// into this otherwise generic JSON document.
+			if limiter == nil {
+				delete(nm, "rate_limiter_config")
+			} else {
+				nm["rate_limiter_config"] = limiter
 			}
 			if rawID, exists := nm["id"]; exists && rawID != nil {
 				if idStr, ok := rawID.(string); ok && idStr != "" {

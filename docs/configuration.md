@@ -166,7 +166,7 @@ once after all files. Rendering normalizes YAML and does not preserve comments.
 Use `config --check strict` to validate values for the selected `--mode
 default|restore`. This flag is not a promise that the historical top-level
 ordinary YAML loader rejects every unknown field. Owned strict sub-schemas,
-including `usage`, `resources.diff_cow` and `resources.watermark_high`, have their
+including `usage`, `resources.diff_cow`, `resources.network` and `resources.watermark_high`, have their
 own decoding checks. `run --from` and restore additionally retain field presence
 and enforce artifact ownership; a zero or empty explicit value is not always
 equivalent to omission. Do not use unconstrained ordinary merging to replace an
@@ -219,6 +219,8 @@ objects stay absent unless a consumer resolves a documented default.
 | `resources.overhead.memory` | Size; `32MiB` with a cgroup | Adds VMM overhead to `memory.max`; explicit object requires a cgroup for a live run |
 | `resources.watermark_high.ratio` | Number; `0.875` | Strictly between zero and one; explicit object requires a cgroup |
 | `resources.startup.memory` | Size; capacity memory | Positive, at most capacity; independent of allocatable headroom |
+| `resources.network.bandwidth` | Size per second; unrestricted | Nonnegative whole-byte nominal rate, independently for RX and TX; [policy](#network-qos) |
+| `resources.network.pps` | Nonnegative integer; unrestricted | Virtual frame operations per second, independently for RX and TX; zero clears a prior limit |
 | `resources.diff_cow.cache_size` | Size; `32MiB` | Sandbox-wide cache, positive 4 KiB multiple |
 | `resources.diff_cow.max_dirty_size` | Size; `0` | Aggregate dirty bytes; zero disables this extra limit, positive values must be 4 KiB multiples no larger than `cache_size` |
 | `resources.diff_cow.max_dirty_size_per_disk` | Size; `0` | Uniform dirty limit for each writable disk; positive values must be 4 KiB multiples |
@@ -507,6 +509,64 @@ or periodic save. Existing resource-control reporting and balloon policy are
 unchanged. Guest disk assembly still retains its bounded private filesystem
 handles so a later memory restore can enable usage; retaining a handle does
 not schedule reads.
+
+<a id="network-qos"></a>
+
+## `resources.network`: bandwidth and PPS
+
+Set the two optional host policy fields to limit the sandbox's virtio-net
+traffic. The same values apply independently to RX and TX:
+
+```yaml
+resources:
+  network:
+    bandwidth: 100MiB
+    pps: 100000
+```
+
+`bandwidth` is bytes per second using the existing size syntax: `100MiB`
+means 104857600 bytes/second in each direction, and `1KiB` means 1024.
+The short `KB`/`MB` forms also use powers of 1024; bit-rate suffixes and
+`/s` are not accepted. `pps` is a nonnegative `uint64` count of virtual
+frame operations per second. Either dimension can be supplied alone.
+Omission or zero imposes no limit for that dimension. In host YAML overlays,
+omitted leaves inherit and explicit zero clears the earlier value; config
+rendering preserves that explicit zero.
+
+This policy does not create a NIC or require cgroup management. It applies to
+the current single-queue-pair virtio-net path with either named TAP or TAPFD.
+It does not limit vsock traffic, guest stdio, vsock-backed port forwarding, or
+host artifact downloads. The two directions have separate budgets, so
+`100MiB` permits nominal rates of 100 MiB/s RX and 100 MiB/s TX at the same
+time. The fields configure launch/restore policy; there is no live-update API.
+
+The policy belongs to the current host for explicit cold start, `run --from`,
+and memory restore. It is excluded from `PortableSandboxConfig`; old
+configurations and artifacts need no new fields and remain unrestricted by
+default. A memory snapshot's captured CH `config.json` can contain its old
+limiter. Restore replaces that entire object in the per-run copy with the
+current host policy: an omitted/zero dimension removes its captured limit,
+and an entirely unrestricted policy removes both. Source artifacts and
+captured device topology/identity are unchanged.
+
+Cloud Hypervisor v51.1 supplies the limiter. Each enabled bucket holds one
+second of configured tokens, starts full and refills according to elapsed
+time; an idle bucket can fill again. There is no extra one-time burst.
+This allows bursts and is not an instantaneous hard ceiling. CH processes
+the last descriptor chain before charging it, and its cooldown, token
+rounding and packet size can cause measured rates above or below the
+configured nominal rate. Relative error can be substantial at very low PPS.
+PPS counts virtio-net descriptor-chain operations, not necessarily physical
+wire packets when segmentation/coalescing offloads are active. Bandwidth
+includes the virtio-net header in the TAP I/O length; CH's reported RX/TX
+byte counters exclude that header. See the [VMM mechanism](vmm.md#virtio-net-qos).
+
+Validate with `sandbox-ctl config --config sandbox.yaml --check strict` or
+the restore mode of that command. Repeatable data-plane acceptance belongs
+to `sandbox.network-qos.sh` in the prepared E2E runner: record direction, payload
+size, elapsed time, packet/byte counts and the current policy; distinguish
+the initial full bucket from sustained traffic. A generated CH configuration
+alone does not establish throughput or wire-PPS behavior.
 
 <a id="diff-cow-policy"></a>
 

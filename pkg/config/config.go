@@ -203,6 +203,7 @@ func (c RestoreConfig) validate() error {
 // See docs/resources.md#deployment-modes for the three deployment modes driven by
 // Control.CgroupPath / Control.Controller presence.
 type ResourcesConfig struct {
+	Network     NetworkQoSConfig  `yaml:"network,omitempty"`
 	DiffCOW     DiffCOWConfig     `yaml:"diff_cow,omitempty"`
 	Capacity    CapacityConfig    `yaml:"capacity"`
 	Allocatable AllocatableConfig `yaml:"allocatable"`
@@ -1085,6 +1086,9 @@ func (c *SandboxConfig) validateRuntimeResources(requireCgroupCapability bool) e
 	if _, _, err := c.Resources.DiffCOW.Bytes(); err != nil {
 		return err
 	}
+	if err := c.Resources.Network.Validate(); err != nil {
+		return err
+	}
 	if _, _, err := c.Usage.Intervals(); err != nil {
 		return err
 	}
@@ -1390,6 +1394,9 @@ func validateFiles(field string, files []FileConfig) error {
 // applies explicitly supplied target-node allocatable CPU/memory policy.
 func (c *SandboxConfig) ValidateRestoreHostConfig() error {
 	if _, _, err := c.Resources.DiffCOW.Bytes(); err != nil {
+		return err
+	}
+	if err := c.Resources.Network.Validate(); err != nil {
 		return err
 	}
 	if _, _, err := c.Usage.Intervals(); err != nil {
