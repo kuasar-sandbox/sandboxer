@@ -510,13 +510,17 @@ content; there is no private PATH-origin metadata or second provenance protocol.
 
 Portable content excludes:
 
-- Cgroup paths/fds/controllers, overhead, watermark, startup, and `resources.diff_cow` cache policy.
+- Cgroup paths/fds/controllers, overhead, watermark, startup, `resources.diff_cow` policy, and `resources.network` QoS.
 - TAP/TapFD providers, helpers, sockets, IP/MAC/hostname.
 - The CH binary, run-root/base-root, and active diff paths.
 - Manifest/customer keys, crypto secrets, access tokens, and ref-location host paths.
 - Restore prefetch and host protocol timeouts.
 - Stdio/forward endpoints.
 - `ephemeral_files` and `launch.ephemeral_env`.
+
+The snapshot's CH configuration may still contain the captured network limiter.
+Restore replaces or removes it in the per-run configuration using the current
+host [network policy](configuration.md#network-qos); it is not portable policy.
 
 Local immutable refs must contain a basename and identity, for example:
 

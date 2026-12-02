@@ -289,6 +289,36 @@ on both cold start and restore. This is separate from the 4 KiB Guest page size.
 The zone `id` is required by the parser; the platform uses `ram0`. Complete cold
 start and restore commands are described in [Runtime](runtime.md) [CH command-line boundary](#vmm-command-line) and [Memory restore data flow](runtime.md#restore).
 
+<a id="virtio-net-qos"></a>
+
+### Native virtio-net rate limiting
+
+The optional [network policy](configuration.md#network-qos) uses native CH
+v51.1 support and adds no VMM patch. The shared
+[conversion](../internal/chnetwork/config.go) emits `bw_size`/`ops_size`
+from the resolved bytes/second and PPS values, `bw_refill_time`/
+`ops_refill_time=1000`, and zero `*_one_time_burst`. Disabled dimensions
+have no bucket. Cold launch appends these options to `--net`; restore writes
+the corresponding `rate_limiter_config.bandwidth` and `.ops` typed objects
+into the captured network configuration, or removes the limiter when disabled.
+
+CH creates separate RX and TX limiter instances for each queue pair. The
+current cold launcher uses one pair; TAPFD restore accepts one queue FD.
+The native mechanism is not a shared network limiter across arbitrary queue
+pairs. Net device snapshot state does not preserve token budgets, so restore
+starts fresh ordinary buckets with the current host policy.
+
+The [v51.1 queue path](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v51.1/net_util/src/queue_pair.rs)
+does TAP I/O before charging the descriptor chain and stops further work on
+exhaustion. Normal insufficient-budget handling uses a 100ms cooldown; a
+request larger than the bucket follows proportional over-consumption timing.
+The [limiter](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v51.1/rate_limiter/src/lib.rs)
+refills lazily from elapsed time and rounds token increments to integers.
+The 1000ms configuration is a time-to-fill basis, not a fixed one-second send
+window or sleep. Use measured sustained traffic and
+[documented metering boundaries](configuration.md#network-qos), especially
+for low PPS and offloaded frames.
+
 <a id="patches"></a>
 
 ## Patch organization

@@ -212,6 +212,8 @@ func mapDelete(m *yaml.Node, key string) {
 const skeletonCold = `# sandbox.yaml — sandbox-ctl run --config <this>
 # Fill the placeholder paths/values. Schema reference: docs/configuration.md#sandbox-yaml.
 resources:
+  # Host-owned rates per RX/TX direction; 0 means unlimited. Does not create a NIC.
+  network: { bandwidth: 0, pps: 0 }
   # Shared cache; omitted/zero QoS limits add no constraint. No per-disk partition.
   diff_cow:
     discard: auto
@@ -292,6 +294,8 @@ const skeletonRestore = `# restore host yaml — sandbox-ctl run --restore <ref>
 restore:
   prefetch: off                            # off (default) | memory (current memory self)
 resources:
+  # Current host rates replace captured limits; 0 means unlimited per direction.
+  network: { bandwidth: 0, pps: 0 }
   # One sandbox-wide plaintext COW budget; dirty is a subset of total.
   diff_cow:
     cache_size: 32MiB
