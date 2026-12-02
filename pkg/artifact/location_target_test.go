@@ -767,8 +767,35 @@ func TestLocalSinksRetainAtomicRenameCommit(t *testing.T) {
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	path := filepath.Join(filepath.Dir(current), "..", "snapshot", "sink.go")
-	parsed, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	snapshotDir := filepath.Join(filepath.Dir(current), "..", "snapshot")
+
+	// The shared sink commit helper must keep the O(1) atomic no-replace
+	// renameat2 as its primary path and must never downgrade to a replacing
+	// rename; the weak-filesystem fallback commits through link instead (#506).
+	helper, err := parser.ParseFile(token.NewFileSet(), filepath.Join(snapshotDir, "commit_no_replace.go"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperRenameat2, helperPlainRename := false, false
+	ast.Inspect(helper, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			switch selector.Sel.Name {
+			case "Renameat2":
+				helperRenameat2 = true
+			case "Rename":
+				helperPlainRename = true
+			}
+		}
+		return true
+	})
+	if !helperRenameat2 {
+		t.Error("snapshot commitNoReplace no longer uses the atomic no-replace renameat2 commit")
+	}
+	if helperPlainRename {
+		t.Error("snapshot commitNoReplace downgrades to a replacing rename")
+	}
+
+	parsed, err := parser.ParseFile(token.NewFileSet(), filepath.Join(snapshotDir, "sink.go"), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,9 +809,10 @@ func TestLocalSinksRetainAtomicRenameCommit(t *testing.T) {
 			continue
 		}
 		ast.Inspect(function.Body, func(node ast.Node) bool {
-			selector, ok := node.(*ast.SelectorExpr)
-			if ok && selector.Sel.Name == "Renameat2" {
-				want[function.Name.Name] = true
+			if call, ok := node.(*ast.CallExpr); ok {
+				if identifier, ok := call.Fun.(*ast.Ident); ok && identifier.Name == "commitNoReplace" {
+					want[function.Name.Name] = true
+				}
 			}
 			return true
 		})

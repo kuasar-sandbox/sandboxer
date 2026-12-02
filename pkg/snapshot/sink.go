@@ -200,7 +200,7 @@ func (s *FileSink) writeArtifact(ctx context.Context, kind string, src sparse.So
 		s.logf("snapshot memory carrier: physical_bytes=%d identity=%s:%s", info.Size(), scheme, digest)
 	}
 	final := filepath.Join(s.outDir, digest+"."+kind)
-	err = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, final, unix.RENAME_NOREPLACE)
+	err = commitNoReplace(s.logf, tmp, final)
 	if err == unix.EEXIST {
 		// A codec-backed write always emits ciphertext, including in auto
 		// mode. Reuse must therefore prove that an existing final has the
@@ -213,7 +213,7 @@ func (s *FileSink) writeArtifact(ctx context.Context, kind string, src sparse.So
 	if err != nil {
 		return "", "", "", fmt.Errorf("commit %s without replacement: %w", kind, err)
 	}
-	keepTmp = true // rename consumed the path; deferred cleanup has nothing to remove
+	keepTmp = true // the commit consumed the path; deferred cleanup has nothing to remove
 	return scheme, digest, final, nil
 }
 
@@ -582,7 +582,7 @@ func (s *BundleSink) finalize(ctx context.Context, root store.ContentKey, basena
 	}
 	s.closed = true
 	final := filepath.Join(s.outDir, basename)
-	err := unix.Renameat2(unix.AT_FDCWD, s.tmpPath, unix.AT_FDCWD, final, unix.RENAME_NOREPLACE)
+	err := commitNoReplace(s.logf, s.tmpPath, final)
 	if err == unix.EEXIST {
 		if err := s.validateExisting(ctx, final, root); err != nil {
 			return fmt.Errorf("reuse existing snapshot Bundle: %w", err)
