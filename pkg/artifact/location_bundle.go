@@ -104,7 +104,7 @@ func (t *locationPublishTarget) pinBundlePlan(plan bundlePublishPlan) ([]locatio
 	}
 
 	for _, raw := range expectedRefs {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return fail(err)
 		}

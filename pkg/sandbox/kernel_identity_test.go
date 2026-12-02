@@ -822,3 +822,25 @@ func TestSandboxEChecksumProjectionMatchesFallback(t *testing.T) {
 		t.Fatalf("assembly read kernel despite sidecar: %d", n)
 	}
 }
+
+func TestKernelHostBindingPreservesLiteralRuntimeMarker(t *testing.T) {
+	for _, basename := range []string{"vmlinux@runtime-v1", "vmlinux@runtime:old.bundle:digest:" + strings.Repeat("a", 64)} {
+		t.Run(basename, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), basename)
+			payload := []byte("kernel content")
+			if err := os.WriteFile(path, payload, 0600); err != nil {
+				t.Fatal(err)
+			}
+			uri := "file://" + path
+			if err := VerifyKernelArtifact(uri); err != nil {
+				t.Fatalf("literal host path rejected: %v", err)
+			}
+			got, err := buildKernelRef(uri)
+			digest := sha256.Sum256(payload)
+			want := testKernelRef(basename, hex.EncodeToString(digest[:]))
+			if err != nil || got != want {
+				t.Fatalf("kernel projection = %q, %v; want %q", got, err, want)
+			}
+		})
+	}
+}

@@ -432,7 +432,7 @@ const kernelSidecarLimit = 4096
 // binding's sibling path. The boolean is false only when that path itself is
 // absent; a dangling link or a bad present file is an error.
 func optionalKernelRef(uri string) (string, bool, error) {
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Location != "" || !filepath.IsAbs(ref.Path) {
 		return "", false, errors.New("expected absolute unlocated file:// binding")
 	}
@@ -503,7 +503,7 @@ func parseKernelChecksum(raw []byte, basename string) (string, error) {
 // SHA-256 scan or sidecar lookup. Cold identity resolution performs this
 // preflight before trusting a sidecar or hashing the payload.
 func VerifyKernelArtifact(uri string) error {
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Location != "" || !filepath.IsAbs(ref.Path) {
 		return fmt.Errorf("expected absolute unlocated file:// binding")
 	}
@@ -534,7 +534,7 @@ func buildKernelRef(uri string) (string, error) {
 	} else if present {
 		return checksum, nil
 	}
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Location != "" || !filepath.IsAbs(ref.Path) {
 		return "", fmt.Errorf("expected absolute unlocated file:// binding")
 	}
@@ -2754,7 +2754,7 @@ func portableSnapshotDependencyRef(ctx context.Context, dependency artifactDepen
 	if err != nil || !found {
 		return "", false, err
 	}
-	physicalRef, err := manifest.ParseRef(physical)
+	physicalRef, err := manifest.ParseBaseRef(physical)
 	if err != nil {
 		return "", false, err
 	}
@@ -2855,7 +2855,7 @@ func selectedDependencyRef(logical manifest.Ref, source manifestbundle.ManifestS
 		}
 		raw, path = lookup.binding.RootRef, lookup.binding.RootPath
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil || ref.Scheme != manifest.RefSchemeFile {
 		// The final graph is still complete when the caller did not supply
 		// a physical name for an already-open borrowed source. Only known
@@ -2864,7 +2864,7 @@ func selectedDependencyRef(logical manifest.Ref, source manifestbundle.ManifestS
 	}
 	ref = ref.Base()
 	if ref.Location == "" && filepath.Base(ref.Path) == ref.Path && lookup.binding != nil {
-		if parent, err := manifest.ParseRef(lookup.binding.RootRef); err == nil {
+		if parent, err := manifest.ParseBaseRef(lookup.binding.RootRef); err == nil {
 			// A relative sibling selected from bundle/refs is in the current
 			// carrier's named location, not the node's checkpoint namespace.
 			ref.Location = parent.Location
@@ -3087,7 +3087,7 @@ func bundleSourceForLookup(ctx context.Context, key store.ContentKey, opts RunOp
 	if source.Ref == "" {
 		return "", "", false, fmt.Errorf("selected referenced Bundle has no source ref")
 	}
-	ref, err := manifest.ParseRef(source.Ref)
+	ref, err := manifest.ParseBaseRef(source.Ref)
 	if err != nil {
 		return "", "", false, err
 	}
@@ -3126,7 +3126,7 @@ func bundleManifestMergeRefWithLookup(ctx context.Context, raw string, opts RunO
 	if err != nil || !found {
 		return "", false, err
 	}
-	physical, err := manifest.ParseRef(sourceRef)
+	physical, err := manifest.ParseBaseRef(sourceRef)
 	if err != nil {
 		return "", false, err
 	}
@@ -3189,7 +3189,7 @@ func bundleKnownRefPaths(opts RunOptions) map[string]string {
 		if err != nil {
 			return
 		}
-		ref, err := manifest.ParseRef(source)
+		ref, err := manifest.ParseBaseRef(source)
 		if err != nil || ref.Scheme != manifest.RefSchemeFile {
 			return
 		}
@@ -3230,7 +3230,7 @@ func mapRootBinding(paths map[string]string, portable *config.PortableRootConfig
 		if logical == "" || logical == "self" || bound == "" {
 			return
 		}
-		if ref, err := manifest.ParseRef(bound); err == nil && ref.Scheme == manifest.RefSchemeFile {
+		if ref, err := manifest.ParseBaseRef(bound); err == nil && ref.Scheme == manifest.RefSchemeFile {
 			relativeDir := ""
 			if source != nil {
 				relativeDir = source.RelativeDir
@@ -3553,7 +3553,7 @@ func canonicalizeConfiguredTarRefsWithOpener(ctx context.Context, cfg *config.Sa
 				if *raw == "" {
 					return nil
 				}
-				ref, err := manifest.ParseRef(*raw)
+				ref, err := manifest.ParseBaseRef(*raw)
 				if err != nil {
 					return err
 				}
@@ -3609,7 +3609,7 @@ func canonicalConfiguredTarRef(raw string, locations config.RefLocations, codec 
 }
 
 func canonicalConfiguredTarRefWithOpener(ctx context.Context, raw string, locations config.RefLocations, codec tarstream.Codec, required bool, opener FileStreamOpener) (string, error) {
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return "", protectLocalArtifactError(codec, "parse local artifact ref", err)
 	}
@@ -3671,7 +3671,7 @@ func buildDiskRef(uri string, locations config.RefLocations, codec tarstream.Cod
 }
 
 func buildDiskRefWithOpener(uri string, locations config.RefLocations, codec tarstream.Codec, required bool, opener FileStreamOpener) (string, error) {
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil {
 		return "", err
 	}

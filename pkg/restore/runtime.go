@@ -59,7 +59,7 @@ func ResolveRuntimeBinding(ctx context.Context, configured, required string) (st
 		want.Path == "." || want.Path == ".." || strings.ContainsAny(want.Path, `/\\`) {
 		return "", errors.New("boot.runtime portable identity must be an unlocated file basename with digest")
 	}
-	host, err := manifest.ParseRef(configured)
+	host, err := manifest.ParseBaseRef(configured)
 	if err != nil {
 		return "", fmt.Errorf("boot.runtime host binding: %w", err)
 	}

@@ -64,15 +64,12 @@ func ParseDiffTemplate(raw string) (DiffTemplateRef, error) {
 	if strings.HasPrefix(strings.ToLower(raw), "mkfs:") {
 		return parseMkfsTemplate(raw)
 	}
-	r, err := manifest.ParseRef(raw)
+	r, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return DiffTemplateRef{}, err
 	}
 	if r.String() != raw {
 		return DiffTemplateRef{}, fmt.Errorf("diff_template: noncanonical source reference")
-	}
-	if !r.Runtime.IsZero() {
-		return DiffTemplateRef{}, fmt.Errorf("diff_template: snapshot runtime declaration is not applicable")
 	}
 	kind := DiffTemplateManifest
 	if r.Scheme == manifest.RefSchemeFile {

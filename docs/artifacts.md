@@ -80,11 +80,21 @@ change parent keys, introduce extra layers, or add another data-reading path.
 Actual runtime compatibility is still checked from the captured portable config
 at restore time.
 
-A new memory capture declares the basename and content digest from its own
-immutable `PortableConfig.Boot.Runtime`. The declaration is attached before the
-holder commits its existing CaptureRecord, so a lost reply or later background
-save cannot replace it with the host's current default. Re-exporting an existing
-unannotated source does not invent a declaration. There is no new runtime column,
+A new memory capture takes the basename and content digest from its own
+immutable `PortableConfig.Boot.Runtime`. Runtime filenames do not require a
+`.bundle` suffix: names such as `sandbox-runtime.erofs`,
+`sandbox-runtime.bundle-26.11.0.B002`, and `runtime` remain valid. The optional
+annotation has its own bounded UTF-8 basename grammar. If an otherwise valid
+historical C0 name cannot be represented there (for example, it contains a
+control character or a literal `@runtime` marker), capture retains the original
+identity in E and produces an unannotated S reference. This metadata limitation
+does not block memory capture or weaken runtime-format and digest checks.
+Malformed incoming snapshot declarations are still errors.
+
+When representable, the declaration is attached before the holder commits its
+existing CaptureRecord, so a lost reply or later background save cannot replace
+it with the host's current default. Re-exporting an existing unannotated source
+does not invent a declaration. There is no new runtime column,
 data-reading path, or declaration-versus-payload validator. Deliver the updated
 Accelerator, Sandboxer and Orchestrator readers before deploying this producer;
 old readers are not supported consumers of annotated output.

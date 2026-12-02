@@ -92,7 +92,7 @@ func openDiskV1Source(ctx context.Context, spec config.DiskV1, storage *artifact
 	}()
 	if spec.Base != "" {
 		for i, raw := range append([]string{spec.Base}, spec.BaseFromRefs...) {
-			r, _ := manifest.ParseRef(raw)
+			r, _ := manifest.ParseBaseRef(raw)
 			s, ref, err := openPureLayer(ctx, r, storage, locations, resolved != nil)
 			if err != nil {
 				return nil, 0, "", fmt.Errorf("disk layer %d: %w", i, err)
@@ -151,7 +151,7 @@ func openDiskV1Source(ctx context.Context, spec config.DiskV1, storage *artifact
 // only its immutable layer identity. Provisioning templates are one-time inputs.
 func diskRetryIdentity(ctx context.Context, spec config.DiskV1, storage *artifact.ProcessStorage, locations config.RefLocations) (string, error) {
 	pin := func(raw string) (string, error) {
-		ref, err := manifest.ParseRef(raw)
+		ref, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return "", err
 		}

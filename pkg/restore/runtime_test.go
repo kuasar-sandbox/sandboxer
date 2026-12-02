@@ -245,3 +245,31 @@ func TestResolveRuntimeBindingDoesNotHideInspectionErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveRuntimeBindingHistoricalNames(t *testing.T) {
+	good, bad := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, basename := range []string{
+		"sandbox-runtime.erofs", "sandbox-runtime.bundle-26.11.0.B002", "runtime", ".bundle",
+		"runtime@runtime-v1", "runtime@runtime:old.bundle:digest:" + strings.Repeat("c", 64),
+		"runtime\told", "runtime\xff",
+	} {
+		t.Run(basename, func(t *testing.T) {
+			dir := t.TempDir()
+			primary := filepath.Join(dir, "current.bundle")
+			legacy := filepath.Join(dir, basename)
+			writeRestoreRuntime(t, primary, bad)
+			writeRestoreRuntime(t, legacy, good)
+			required := "file://" + basename + "@digest:" + good
+			for _, host := range []string{primary, legacy} {
+				got, err := ResolveRuntimeBinding(context.Background(), "file://"+host, required)
+				if err != nil || got != legacy {
+					t.Fatalf("host %q selected %q, %v; want %q", host, got, err, legacy)
+				}
+			}
+			writeRestoreRuntime(t, legacy, bad)
+			if _, err := ResolveRuntimeBinding(context.Background(), "file://"+primary, required); !errors.Is(err, ErrRuntimeIncompatible) {
+				t.Fatalf("historical name bypassed digest matching: %v", err)
+			}
+		})
+	}
+}
