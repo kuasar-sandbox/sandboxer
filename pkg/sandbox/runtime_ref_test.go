@@ -60,3 +60,23 @@ func TestNonSnapshotSourcesRejectRuntimeDeclaration(t *testing.T) {
 		t.Fatal("image source accepted a snapshot runtime declaration")
 	}
 }
+
+func TestBaseOnlySourcesPreserveLiteralRuntimeMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source@runtime:old.bundle:digest:"+strings.Repeat("a", 64))
+	raw := "file://" + path
+	for _, resolve := range []func(string, config.RefLocations) (manifest.Ref, string, error){resolveRunSourceRef, resolveFlattenedImageRef} {
+		ref, got, err := resolve(raw, nil)
+		if err != nil || got != path || ref.Path != path || !ref.Runtime.IsZero() {
+			t.Fatalf("base-only source changed literal path: %+v %q %v", ref, got, err)
+		}
+		qualified := raw + "@digest:" + strings.Repeat("b", 64)
+		if _, _, err := resolve(qualified+"@runtime:other.bundle:digest:"+strings.Repeat("c", 64), nil); err == nil {
+			t.Fatal("base-only source accepted a distinguishable snapshot declaration")
+		}
+	}
+	logical := "manifest://" + strings.Repeat("b", 64)
+	known := bundleKnownRefPaths(RunOptions{MemoryBinding: &MemorySourceBinding{SnapshotRef: logical, RuntimeRef: raw}})
+	if known[logical] != path {
+		t.Fatalf("physical carrier binding lost literal path: %v", known)
+	}
+}

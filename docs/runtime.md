@@ -601,6 +601,41 @@ fallback exists. It also checks the selected pmem path, unchanged source artifac
 and host inputs, guest readiness and continued execution. Resolver unit tests
 cover sibling fallback with a different primary identity.
 
+Runtime lookup and capture do not require a filename extension. Cluster runtime
+inventory rules are owned by Orchestrator and do not constrain these single-node
+operations. Explicit host `boot.runtime` and `boot.kernel` bindings treat
+`@runtime` text as part of the local filename; snapshot metadata is parsed only
+in an artifact-reference context. A portable identity still requires its original
+basename and digest, and a trailing snapshot declaration is not allowed in C0.
+
+The prepared-workspace case
+[`snapshot.runtime-compat.sh`](../test/e2e/cases/snapshot.runtime-compat.sh) covers
+`.erofs`, a version after `.bundle`, and ordinary `.bundle` names through capture,
+restore, guest exec, another memory capture, and another restore. A random token
+held only in guest memory and a progressing counter distinguish resumed execution
+from a cold restart. Both restores keep the producer's Cloud Hypervisor and the
+captured guest Linux. To additionally run with an actual v0.1.9 producer, prepare
+`fixtures/runtime-v0.1.9-capture` under the E2E workspace with `sandbox-ctl`,
+`cloud-hypervisor`, `vmlinux`, `sandbox-runtime.erofs`, a `version` file containing
+`v0.1.9`, and `SHA256SUMS` covering those files. The case verifies that sealed
+fixture before use and explicitly reports when it is absent; a current-product
+roundtrip is not evidence of a cross-version run. For a manual test workspace,
+use verified v0.1.9 products for `V019_BIN` and `V019_RUNTIME`:
+
+```bash
+fixture="$E2E_WORKSPACE/fixtures/runtime-v0.1.9-capture"
+install -d "$fixture"
+install -m 0755 "$V019_BIN/sandbox-ctl" "$V019_BIN/cloud-hypervisor" "$fixture/"
+cp "$V019_BIN/vmlinux" "$fixture/vmlinux"
+cp "$V019_RUNTIME" "$fixture/sandbox-runtime.erofs"
+printf '%s\n' v0.1.9 > "$fixture/version"
+(cd "$fixture" && sha256sum sandbox-ctl cloud-hypervisor vmlinux sandbox-runtime.erofs version > SHA256SUMS)
+```
+
+The native case still requires the prepared workspace's matching architecture,
+image, KVM, TUN, and userfaultfd inputs. Creating the fixture does not execute or
+certify the cross-version test.
+
 After restoring S0:
 
 ```text

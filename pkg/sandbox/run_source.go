@@ -240,12 +240,9 @@ func resolveRunSourceRef(raw string, locations config.RefLocations) (manifest.Re
 		}
 		return manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path}, path, nil
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return manifest.Ref{}, "", err
-	}
-	if !ref.Runtime.IsZero() {
-		return manifest.Ref{}, "", errors.New("Sandbox source cannot carry a snapshot runtime declaration")
 	}
 	if ref.Scheme != manifest.RefSchemeFile {
 		return ref, "", nil

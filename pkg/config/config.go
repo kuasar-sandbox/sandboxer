@@ -1706,15 +1706,14 @@ func requireFileAbs(field, uri string) error {
 }
 
 func requireRuntimeFileAbs(field, uri string) error {
-	ref, err := manifest.ParseRef(uri)
+	// This field is a host file binding, so annotation-shaped text in its
+	// filename is literal. Snapshot declarations belong to SnapshotRef only.
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil || ref.Scheme != manifest.RefSchemeFile {
 		return fmt.Errorf("%s must be file://", field)
 	}
 	if ref.Location != "" {
 		return fmt.Errorf("%s does not support named ref locations", field)
-	}
-	if !ref.Runtime.IsZero() {
-		return fmt.Errorf("%s must not contain snapshot runtime metadata", field)
 	}
 	if !filepath.IsAbs(ref.Path) {
 		return fmt.Errorf("%s file:// must be absolute (got %q)", field, uri)
@@ -1726,7 +1725,7 @@ func requireRuntimeFileAbs(field, uri string) error {
 // absolute file:// path. Used for fields that accept both schemes
 // (root.base, overlay.base).
 func requireAbsIfFile(field, uri string) error {
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil {
 		return fmt.Errorf("%s must be file:// or manifest:// (got %q)", field, uri)
 	}

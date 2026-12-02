@@ -70,7 +70,7 @@ func (d DiskV1) validateNormalized() error {
 		return fmt.Errorf("disk: at most %d parent layers", MaxPortableLayerRefs)
 	}
 	check := func(raw string) error {
-		r, err := manifest.ParseRef(raw)
+		r, err := manifest.ParseBaseRef(raw)
 		if err != nil {
 			return err
 		}
@@ -107,7 +107,7 @@ func (d DiskV1) Identity() string {
 		d = normalized
 	}
 	layerID := func(raw string) string {
-		r, err := manifest.ParseRef(raw)
+		r, err := manifest.ParseBaseRef(raw)
 		if err == nil {
 			if r.Scheme == manifest.RefSchemeManifest {
 				return "manifest:" + r.Path

@@ -744,7 +744,7 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 				}
 				scope.rememberSelection(raw, selected)
 				if selected.Reader != nil && selected.Ref != "" {
-					carrier, err := manifest.ParseRef(selected.Ref)
+					carrier, err := manifest.ParseBaseRef(selected.Ref)
 					if err != nil {
 						return nil, err
 					}
