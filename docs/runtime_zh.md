@@ -513,6 +513,36 @@ disk graph、capacity identity、`deflate_on_oom` 和 network topology。
 runtime 仍会因 identity 相同而被选中。它还检查 pmem 选定路径、源制品与 host 输入不变，
 以及 Guest ready 和执行继续。Resolver 单元测试覆盖主候选 identity 不同时的同目录回退。
 
+Runtime 查找与捕获不要求文件扩展名。集群 runtime 列表发现规则由 Orchestrator 管理，
+不会约束这些单节点操作。显式 host `boot.runtime` 和 `boot.kernel` 绑定中的
+`@runtime` 按本机文件名的字面量处理；快照元数据只在制品引用上下文中解析。
+Portable identity 仍要求原始 basename 与 digest，C0 中不接受末尾附加的快照声明。
+
+Prepared workspace 的
+[`snapshot.runtime-compat.sh`](../test/e2e/cases/snapshot.runtime-compat.sh) 对 `.erofs`、
+`.bundle` 后继续追加版本、以及普通 `.bundle` 名称执行捕获、恢复、Guest exec、再次
+内存捕获、再次恢复。仅存于 Guest 内存的随机 token 与递增计数器共同验证原进程恢复，
+避免冷启动误通过。两次恢复均保持生产端 Cloud Hypervisor 和已捕获的 Guest Linux。
+若需同时验证真实 v0.1.9 生产端，在 E2E workspace 下准备
+`fixtures/runtime-v0.1.9-capture`，包含 `sandbox-ctl`、`cloud-hypervisor`、`vmlinux`、
+`sandbox-runtime.erofs`、内容为 `v0.1.9` 的 `version` 文件，以及覆盖这些文件的
+`SHA256SUMS`。用例先校验制品；缺少该目录时明确报告未执行跨版本场景，当前制品
+往返测试不能代替跨版本验证。手工测试 workspace 可用已经核验的 v0.1.9 制品
+设置 `V019_BIN` 和 `V019_RUNTIME` 后准备：
+
+```bash
+fixture="$E2E_WORKSPACE/fixtures/runtime-v0.1.9-capture"
+install -d "$fixture"
+install -m 0755 "$V019_BIN/sandbox-ctl" "$V019_BIN/cloud-hypervisor" "$fixture/"
+cp "$V019_BIN/vmlinux" "$fixture/vmlinux"
+cp "$V019_RUNTIME" "$fixture/sandbox-runtime.erofs"
+printf '%s\n' v0.1.9 > "$fixture/version"
+(cd "$fixture" && sha256sum sandbox-ctl cloud-hypervisor vmlinux sandbox-runtime.erofs version > SHA256SUMS)
+```
+
+用例仍需要 prepared workspace 中架构匹配的制品、image、KVM、TUN 和 userfaultfd。
+创建 fixture 不代表已执行或通过跨版本验证。
+
 从 S0 restore后:
 
 ```text

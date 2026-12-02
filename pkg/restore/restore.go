@@ -1221,7 +1221,11 @@ func openReferencedSandbox(ctx context.Context, raw string, opts Options) (*open
 						carrier = "file://" + opts.SnapshotPath
 					}
 				}
-				physical, parseErr := manifest.ParseRef(carrier)
+				parseCarrier := manifest.ParseBaseRef
+				if selected.Ref == "" && opts.SnapshotRef != "" {
+					parseCarrier = manifest.ParseRef
+				}
+				physical, parseErr := parseCarrier(carrier)
 				if parseErr != nil {
 					return nil, parseErr
 				}
@@ -1607,7 +1611,7 @@ func fileBundleRef(path, rawRef string, key store.ContentKey) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ref, err := manifest.ParseRef(source)
+	ref, err := manifest.ParseBaseRef(source)
 	if err != nil {
 		return "", err
 	}

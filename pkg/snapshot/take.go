@@ -187,9 +187,16 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	if err != nil || runtimeRef.Scheme != manifest.RefSchemeFile || runtimeRef.DigestScheme != "digest" || runtimeRef.Location != "" || !runtimeRef.Runtime.IsZero() {
 		return nil, errors.New("snapshot C0: boot.runtime must be a file basename with a content digest")
 	}
-	runtimeIdentity := manifest.RuntimeIdentity{Basename: runtimeRef.Path, Digest: runtimeRef.Digest}
-	if err := runtimeIdentity.Validate(); err != nil {
-		return nil, fmt.Errorf("snapshot C0 boot.runtime: %w", err)
+	var runtimeIdentity manifest.RuntimeIdentity
+	// Scheduling metadata has a narrower wire format than historical runtime
+	// filenames. Its representability must not become a prerequisite for
+	// capturing a valid C0. Keep the original identity in E in every case;
+	// names the annotation cannot represent retain the legacy unannotated S.
+	if manifest.ValidateRuntimeAnnotationBasename(runtimeRef.Path) == nil {
+		runtimeIdentity = manifest.RuntimeIdentity{Basename: runtimeRef.Path, Digest: runtimeRef.Digest}
+		if err := runtimeIdentity.Validate(); err != nil {
+			return nil, fmt.Errorf("snapshot C0 boot.runtime: %w", err)
+		}
 	}
 	if len(s.Diffs) != 1+len(s.PortableConfig.Boot.Disks) {
 		return nil, fmt.Errorf("snapshot: runtime disk count %d does not match C0 disk count %d", len(s.Diffs), 1+len(s.PortableConfig.Boot.Disks))

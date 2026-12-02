@@ -28,7 +28,7 @@ func preserveNamedCheckpointDependency(ctx context.Context, dep artifactDependen
 		if !found {
 			return dep.raw, nil
 		}
-		ref, err = manifest.ParseRef(physical)
+		ref, err = manifest.ParseBaseRef(physical)
 		if err != nil {
 			return "", err
 		}

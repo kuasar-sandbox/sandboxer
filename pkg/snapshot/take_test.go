@@ -220,6 +220,28 @@ func TestTakeSinkCloseFailureResumesBackendsAndCH(t *testing.T) {
 }
 
 func TestTakeBuildsSandboxAndMemorySnapshotAtOneFreezePoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, basename string
+		annotated      bool
+	}{
+		{"bundle", "runtime.bundle", true},
+		{"legacy-erofs", "sandbox-runtime.erofs", true},
+		{"version-after-bundle", "sandbox-runtime.bundle-26.11.0.B002", true},
+		{"no-extension", "runtime", true},
+		{"dot-bundle", ".bundle", true},
+		{"literal-runtime-marker", "runtime@runtime-v1", false},
+		{"literal-declaration", "runtime@runtime:old.bundle:digest:" + strings.Repeat("b", 64), false},
+		{"control-character", "runtime\told", false},
+		{"non-utf8", "runtime\xff", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTakeRuntimeName(t, tc.basename, tc.annotated)
+		})
+	}
+}
+
+func testTakeRuntimeName(t *testing.T, basename string, annotated bool) {
+	t.Helper()
 	dir := t.TempDir()
 	staging := filepath.Join(dir, "staging")
 	if err := os.Mkdir(staging, 0o700); err != nil {
@@ -269,6 +291,7 @@ func TestTakeBuildsSandboxAndMemorySnapshotAtOneFreezePoint(t *testing.T) {
 	})
 
 	portable := exportTestPortable(t)
+	portable.Boot.Runtime = "file://" + basename + "@digest:" + strings.Repeat("a", 64)
 	portable.Boot.Root = config.PortableRootConfig{Base: "self"}
 	portable.Boot.Disks = nil
 	portable.Mounts = nil
@@ -310,8 +333,12 @@ func TestTakeBuildsSandboxAndMemorySnapshotAtOneFreezePoint(t *testing.T) {
 	if got := events.snapshot(); !reflect.DeepEqual(got, wantOrder) {
 		t.Fatalf("snapshot E/S order = %v, want %v", got, wantOrder)
 	}
+	wantRuntime := manifest.RuntimeIdentity{}
+	if annotated {
+		wantRuntime = manifest.RuntimeIdentity{Basename: basename, Digest: strings.Repeat("a", 64)}
+	}
 	parsedSnapshot, err := manifest.ParseRef(out.SnapshotRef)
-	if err != nil || out.SandboxRef != sink.sandboxRef || parsedSnapshot.Base().String() != sink.snapshotRef || parsedSnapshot.Runtime != (manifest.RuntimeIdentity{Basename: "runtime.bundle", Digest: strings.Repeat("a", 64)}) {
+	if err != nil || out.SandboxRef != sink.sandboxRef || parsedSnapshot.Base().String() != sink.snapshotRef || parsedSnapshot.Runtime != wantRuntime {
 		t.Fatalf("Take refs = E:%q S:%q", out.SandboxRef, out.SnapshotRef)
 	}
 	if sink.closes != 1 {
@@ -328,6 +355,9 @@ func TestTakeBuildsSandboxAndMemorySnapshotAtOneFreezePoint(t *testing.T) {
 	}
 	if eRoot.Portable.Boot.Root.Base != "self" {
 		t.Fatalf("Sandbox E root = %+v", eRoot.Portable.Boot.Root)
+	}
+	if eRoot.Portable.Boot.Runtime != portable.Boot.Runtime {
+		t.Fatalf("capture changed C0 runtime: got %q, want %q", eRoot.Portable.Boot.Runtime, portable.Boot.Runtime)
 	}
 	if err := eRoot.Close(); err != nil {
 		t.Fatal(err)

@@ -115,7 +115,7 @@ func (p *Publisher) boundReportReference(ctx context.Context, raw string, scope 
 				}
 				if selected.Reader != nil {
 					carrier := selectedBundleCarrier(scope.carrier, selected.Ref)
-					parsed, err := manifest.ParseRef(carrier)
+					parsed, err := manifest.ParseBaseRef(carrier)
 					if err != nil || parsed.Scheme != manifest.RefSchemeFile {
 						return "", fmt.Errorf("publication report: final manifest alias %q has no known source carrier", raw)
 					}

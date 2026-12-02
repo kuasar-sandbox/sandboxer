@@ -175,7 +175,7 @@ func selectExactBundleSources(
 			exactDependencies = append(exactDependencies, manifestbundle.ExactManifest{Key: key, Reader: source.Reader})
 			selectedSources[key] = source.Ref
 			if source.Ref != "" {
-				ref, err := manifest.ParseRef(source.Ref)
+				ref, err := manifest.ParseBaseRef(source.Ref)
 				if err != nil {
 					return manifestbundle.ExactManifest{}, nil, nil, nil, 0, fmt.Errorf("publish Bundle dependency %s source %q: %w", manifest.HexKey(key), source.Ref, err)
 				}
@@ -334,7 +334,7 @@ func appendManifestDependency(raw, label string, seen map[store.ContentKey]struc
 }
 
 func bundleMemberRef(carrier string, key store.ContentKey) string {
-	ref, _ := manifest.ParseRef(carrier)
+	ref, _ := manifest.ParseBaseRef(carrier)
 	ref = ref.Base()
 	ref.DigestScheme, ref.Digest = "manifest", manifest.HexKey(key)
 	return ref.String()
@@ -367,11 +367,11 @@ func selectedBundleCarrier(current, selected string) string {
 	if selected == "" {
 		selected = current
 	}
-	ref, err := manifest.ParseRef(selected)
+	ref, err := manifest.ParseBaseRef(selected)
 	if err != nil {
 		return selected
 	}
-	parent, err := manifest.ParseRef(current)
+	parent, err := manifest.ParseBaseRef(current)
 	if err == nil && ref.Scheme == manifest.RefSchemeFile && ref.Location == "" && filepath.Base(ref.Path) == ref.Path {
 		ref.Location = parent.Location
 	}

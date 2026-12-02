@@ -54,7 +54,7 @@ func (r *bundleSourceResolver) ResolveBundle(ctx context.Context, raw string) (b
 	if cached, ok := r.cache[raw]; ok {
 		return cached.source, nil
 	}
-	ref, err := manifest.ParseRef(raw)
+	ref, err := manifest.ParseBaseRef(raw)
 	if err != nil {
 		return bundle.ManifestSource{}, fmt.Errorf("artifact: parse Bundle ref %q: %w", raw, err)
 	}

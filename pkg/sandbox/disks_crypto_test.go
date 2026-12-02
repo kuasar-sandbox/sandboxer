@@ -325,3 +325,36 @@ func mustDigestBytes(t *testing.T, value string) [32]byte {
 	}
 	return result
 }
+
+func TestCanonicalizeDiskWithLiteralRuntimeMarker(t *testing.T) {
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte{0x31}, 4096)
+	original, _, digest := writeDiskArtifact(t, dir, "image", payload, nil)
+	basename := "layer@runtime:old.bundle:digest:" + strings.Repeat("a", 64)
+	path := filepath.Join(dir, basename)
+	if err := os.Rename(original, path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.SandboxConfig{}
+	cfg.Boot.Root.Base = "file://" + path
+	if err := canonicalizeConfiguredTarRefs(cfg, nil, nil, false); err != nil {
+		t.Fatalf("canonicalize literal disk path: %v", err)
+	}
+	want := "file://" + path + "@digest:" + digest
+	if cfg.Boot.Root.Base != want {
+		t.Fatalf("disk identity = %q, want %q", cfg.Boot.Root.Base, want)
+	}
+	portable, err := buildDiskRef(cfg.Boot.Root.Base, nil, nil, false)
+	if err != nil || portable != "file://"+basename+"@digest:"+digest {
+		t.Fatalf("portable disk identity = %q, %v", portable, err)
+	}
+	stream, _, err := OpenDiskStream(context.Background(), cfg.Boot.Root.Base, nil, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	got := make([]byte, len(payload))
+	if n, err := stream.ReadAt(context.Background(), got, 0); err != nil || n != len(got) || !bytes.Equal(got, payload) {
+		t.Fatalf("literal disk payload = %d, %v", n, err)
+	}
+}
