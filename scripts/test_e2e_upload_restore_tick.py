@@ -108,6 +108,31 @@ wait_tick() { [[ "$2" == 25 ]]; }
                     self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
 
+
+class RuntimeCompatibilityIdentityTests(unittest.TestCase):
+    def test_restore_requires_same_memory_nonce_and_progress(self):
+        source = (CASES / "snapshot.runtime-compat.sh").read_text()
+        predicate = function(source, "wait_progress")
+        setup = 'seq() { printf "1\\n"; }; sleep() { :; }; e2e_fail() { exit 1; };\n'
+        for record, accepted in (
+            (f"TICK 25 NONCE={NONCE}\n", True),
+            (f"TICK 24 NONCE={NONCE}\n", False),
+            ("TICK 100000 NONCE=ffffffffffffffffffffffffffffffff\n", False),
+            ("TICK 25\n", False),
+            (f"TICK 25 NONCE={NONCE} extra\n", False),
+            ("", False),
+        ):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / "restore.log"
+                log.write_text(record)
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", setup + predicate +
+                     '\nwait_progress "$1" "$$" 25 "$TEST_NONCE"', "test", str(log)],
+                    env={**ENV, "TEST_NONCE": NONCE}, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
+
 class RestoreConfigIdentityTests(unittest.TestCase):
     def exercise(self, final_record, restored_log):
         source = (CASES / "snapshot.restore-config.sh").read_text()

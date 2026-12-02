@@ -62,7 +62,7 @@ func checkpointLayer(ctx context.Context, raw, relativeDir string, opts RunOptio
 		if err != nil || !found {
 			return "", false, err
 		}
-		ref, err = manifest.ParseRef(physical)
+		ref, err = manifest.ParseBaseRef(physical)
 		if err != nil {
 			return "", false, err
 		}
@@ -588,7 +588,7 @@ func retainedCheckpointDependency(ctx context.Context, dep artifactDependency, o
 	if err != nil || !local {
 		return "", false, err
 	}
-	ref, err := manifest.ParseRef(physical)
+	ref, err := manifest.ParseBaseRef(physical)
 	if err != nil {
 		return "", false, err
 	}

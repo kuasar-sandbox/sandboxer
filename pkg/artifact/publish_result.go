@@ -496,7 +496,7 @@ func knownScopedRef(raw string, scope publishScope) (string, bool) {
 	if scope.current != nil {
 		key, err := manifest.ParseKeyRef(ref.Path)
 		if err == nil && scope.current.HasManifest(key) {
-			carrier, err := manifest.ParseRef(scope.carrier)
+			carrier, err := manifest.ParseBaseRef(scope.carrier)
 			if err != nil || carrier.Scheme != manifest.RefSchemeFile {
 				return "", false
 			}
@@ -518,7 +518,7 @@ func (scope publishScope) rememberSelection(raw string, selected manifestbundle.
 	delete(scope.unbound, raw)
 	if selected.Reader != nil {
 		carrier := selectedBundleCarrier(scope.carrier, selected.Ref)
-		if ref, err := manifest.ParseRef(carrier); err == nil {
+		if ref, err := manifest.ParseBaseRef(carrier); err == nil {
 			key, _ := manifest.ParseRef(raw)
 			ref.DigestScheme, ref.Digest = "manifest", key.Path
 			bound = scopedRef(ref.String(), scope)

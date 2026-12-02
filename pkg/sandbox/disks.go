@@ -97,7 +97,7 @@ func OpenDiskStreamAt(ctx context.Context, uri string, fetcher fetch.Fetcher, lo
 // file opener. Manifest selection and Chunk source isolation stay inside that
 // opener; this function only resolves the trusted file location.
 func OpenDiskStreamAtWithOpener(ctx context.Context, uri string, fetcher fetch.Fetcher, locations config.RefLocations, relativeDir string, codec tarstream.Codec, required bool, opener FileStreamOpener) (fetch.Stream, int64, error) {
-	ref, err := manifest.ParseRef(uri)
+	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil {
 		return nil, 0, protectLocalArtifactError(codec, "parse local artifact ref", err)
 	}

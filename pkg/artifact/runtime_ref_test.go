@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
@@ -74,5 +76,21 @@ func TestAnnotatedSandboxRejectsBeforePublication(t *testing.T) {
 				t.Fatalf("rejected publication changed destination: %v, %v", files, err)
 			}
 		}
+	}
+}
+
+func TestPhysicalBundleReferencePreservesLiteralRuntimeMarker(t *testing.T) {
+	basename := "source@runtime:old.bundle"
+	carrier := selectedBundleCarrier("file://root.bundle@location:release", "file://"+basename)
+	if carrier != "file://"+basename+"@location:release" {
+		t.Fatalf("physical carrier changed: %q", carrier)
+	}
+	key, err := manifest.ParseHexKey(strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := manifest.ParseRef(bundleMemberRef(carrier, key))
+	if err != nil || ref.Path != basename || ref.Location != "release" || ref.Digest != strings.Repeat("a", 64) || !ref.Runtime.IsZero() {
+		t.Fatalf("selected Bundle member changed literal carrier: %+v %v", ref, err)
 	}
 }

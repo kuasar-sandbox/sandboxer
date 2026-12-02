@@ -71,9 +71,16 @@ Block backend、restore 和 publisher 先打开 carrier,再按逻辑角色解析
 因此从带声明的 S 再次捕获不会改变父层内容 key、引入额外层或新增读取链路。
 实际恢复仍使用被捕获的 portable config 校验 runtime。
 
-新的内存捕获从本次不可变 `PortableConfig.Boot.Runtime` 提取 basename 和内容摘要，
-在 holder 提交既有 CaptureRecord 前写入声明，因此回复丢失或后续后台保存都不会
-把它换成宿主当前默认 runtime。直接再导出没有声明的旧 source 不推测补齐声明。
+新的内存捕获从本次不可变 `PortableConfig.Boot.Runtime` 提取 basename 和内容摘要。
+Runtime 文件名没有 `.bundle` 后缀要求，`sandbox-runtime.erofs`、
+`sandbox-runtime.bundle-26.11.0.B002`、`runtime` 等已有名称均可使用。可选声明自身
+具有有界 UTF-8 basename 语法；如果合法历史 C0 的名称无法用该语法表示（例如含控制
+字符或字面量 `@runtime`），捕获仍在 E 中保留原始 identity，并生成不带声明的 S
+引用。调度元数据的表达限制不会阻止内存捕获，也不会放松 runtime 格式与 digest 校验。
+传入的快照声明格式错误时仍然报错。
+
+能够表示时，在 holder 提交既有 CaptureRecord 前写入声明，因此回复丢失或后续后台
+保存都不会把它换成宿主当前默认 runtime。直接再导出没有声明的旧 source 不推测补齐声明。
 不新增 runtime 存储列、数据读取链路或声明与制品内容的重复校验器。部署生产端前，
 必须先交付支持新引用的 Accelerator、Sandboxer 和 Orchestrator 读取器；旧读取器
 不属于新标注输出的支持组合。

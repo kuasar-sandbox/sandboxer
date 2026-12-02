@@ -336,3 +336,34 @@ func TestBundleResolverFailureAndCancellationAreNotSticky(t *testing.T) {
 		t.Fatal("closed resolver revived")
 	}
 }
+
+func TestBundleResolverPreservesLiteralRuntimeMarkerInCarrier(t *testing.T) {
+	keyFn := func() ([32]byte, error) { return [32]byte{42}, nil }
+	cfg := &manifest.Config{
+		Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}},
+		Crypto:  manifestcrypto.Config{Chunk: "aes", Manifest: "aes"},
+	}
+	dir := t.TempDir()
+	_, sourcePath, sourceKey := writeResolverBundle(t, dir, "source", cfg, keyFn, nil, true, 0x75)
+	basename := "source@runtime:old.bundle"
+	if err := os.Rename(sourcePath, filepath.Join(dir, basename)); err != nil {
+		t.Fatal(err)
+	}
+	carrier := "file://" + basename
+	_, rootPath, _ := writeResolverBundle(t, dir, "current", cfg, keyFn, []string{carrier}, false, 0x76)
+	opened := openResolverRoot(t, rootPath, cfg, keyFn, nil)
+	defer opened.Close()
+	selected, err := opened.ManifestFetcher().SelectManifest(context.Background(), sourceKey)
+	if err != nil || selected.Ref != carrier {
+		t.Fatalf("physical carrier = %q, %v; want %q", selected.Ref, err, carrier)
+	}
+	stream, err := selected.OpenManifest(context.Background(), sourceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	got := make([]byte, 4096)
+	if n, err := stream.ReadAt(context.Background(), got, 0); err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{0x75}, len(got))) {
+		t.Fatalf("selected carrier payload: bytes=%d error=%v", n, err)
+	}
+}
