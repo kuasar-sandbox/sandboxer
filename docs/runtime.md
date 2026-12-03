@@ -117,7 +117,7 @@ rules. Destroying a runtime does not authorize deleting shared artifacts.
 | --- | --- | --- |
 | Reuse application files and configuration with a fresh process | [Live `export`](#export), then `run --from` its E; use [offline assembly](artifacts.md#assemble) if the image is already prepared | Init and application startup run again; memory and external sessions are not retained. |
 | Resume the captured application in another instance | `snapshot --resume`, then `run --restore` its S with a new SandboxID | The source continues; the destination needs the captured runtime identity, compatible VMM/device inputs and its own host/network bindings. |
-| Keep frequent captures on the same node | Launch with `--enable-checkpoint`, then explicitly capture with `--checkpoint ID` | [Checkpoint storage](block-storage.md#checkpoints) retains local disk versions; enabling the backend alone does not change ordinary copy capture. |
+| Keep frequent captures on the same node | Launch with `--enable-checkpoint`, then use `checkpoint create --checkpoint ID` | [Checkpoint storage](block-storage.md#checkpoints) retains local disk versions; enabling the backend alone does not change ordinary copy capture. |
 | Move a retained capture to another node or shared storage | [Publish](artifacts.md#publish) the complete S/E graph and use the returned references | A local checkpoint or holder is not a portable backup; publication materializes its selected local versions. Retained published parents still need access and keys. |
 
 Capture already freezes managed processes, drains block I/O and syncs managed
@@ -174,7 +174,7 @@ Read commands with the state or capability they operate on:
 | `exec` | [runtime](runtime.md#exec) |
 | `snapshot` | [runtime](runtime.md#snapshot) |
 | `export (live)` | [runtime](runtime.md#export) |
-| `export --from` | [artifacts](artifacts.md#assemble) |
+| `publish --from` | [artifacts](artifacts.md#assemble) |
 | `reset` | [artifacts](artifacts.md#offline-reset) |
 | `checkpoint list/delete/gc` | [block-storage](block-storage.md#checkpoints) |
 | `usage` | [resources](resources.md#usage-cli) |
@@ -684,63 +684,25 @@ Before request admission succeeds, the caller must not dial the backend or trigg
 
 ## `sandbox-ctl snapshot`
 
-The following is ordinary disk-copy capture syntax, without `--checkpoint`; choose one output alternative and omit the square-bracket notation when executing:
+`snapshot` captures ordinary local E+S from a running sandbox and requires `--output`. Defaults are `--resume=false`, `--mode=local`, `--merge-ref=true`, `--drop-caches=false` and `--timeout=0`. Explicit `--resume=true` resumes the original run only after frozen-source reads finish. Ordinary capture creates no checkpoint versions, including on a versioned backend.
 
-```text
-sandbox-ctl snapshot \
-  --path-id a \
-  --run-root /run/sandbox/builds/build-01 \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle] \
-  [--resume] \
-  [--drop-caches=false] \
-  [--merge-ref=true]
+```bash
+sandbox-ctl snapshot --path-id a --output /artifacts/capture --json
+sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.yaml --json "$SNAPSHOT_REF"
 ```
 
-For named local capture with `--checkpoint ID`, output defaults to the running owner’s checkpoint directory; an explicit `--output` must select that same directory. See [checkpoint prerequisites and commands](block-storage.md#checkpoints).
+Read the frozen source from the first command's JSON `snapshotRef`; `sandboxRef` identifies the E from that same capture. Capture JSON is `{snapshotRef,sandboxRef,removedRefs:[]}`, or `{sandboxRef,removedRefs:[]}` for E-only capture. Local references retain basenames and identity selectors; callers retain the source directory separately. The CLI uses the complete runtime pair without reopening S to infer E. JSON-mode timing diagnostics go to stderr.
 
-A Snapshot always contains memory execution state. One operation produces E and S at the same freeze point, committing S last. On success, the default is to destroy the VM. `--resume` resumes the original VM without making the new E/S its live baseline.
+`--drop-caches` and `--merge-ref` apply only to memory capture. `merge-ref=false` keeps the current working set, necessary explicit Zero, and eligible history as a separate layer; the default true merges eligible history. Disk compaction is independent. PathID selects the control socket; providing SandboxID as well does not add an identity consistency check.
 
-Human-readable local output lists both `Snapshot S` and `Sandbox E`. Default upload stdout still contains only the S Manifest key for shell compatibility. `snapshot_done` returns both `snapshot_ref` and `sandbox_ref`; existing `memory_size`, `memory_resident`, pause/dump timing, and compatibility `overlay_*` response fields remain. `overlay_*` currently mirrors E's identity; only E contains the actual disk graph. The legacy field name `memory_resident` counts explicit logical memory coverage (Data plus Zero), including released pages retained as Zero; it is neither physical residency nor encoded payload size.
-
-`snapshot --json` emits exactly `{snapshotRef,sandboxRef,removedRefs}` and
-local E `export --output DIR --json` emits exactly `{sandboxRef,removedRefs}`, with `removedRefs:[]`
-for capture. These identities come from the completed runtime response (or the
-assembly producer for `export --from`). The CLI does not reopen S or infer E
-from a filename. A single-root Bundle binds both selectors to the actual final
-Bundle file; upload returns both actual Manifest identities for Snapshot. Local
-refs expose only basenames and preserve `@digest`, `@hmac`, `@manifest` and any
-location. The output directory stays in the caller's execution context. Invalid
-or incomplete responses produce an error and no successful JSON. `--resume`
-uses the same identity contract; existing default human output and upload-key
-stdout remain available without `--json`.
-
-`export --upload --json` returns the complete E publication report described in
-[publication results](artifacts.md#publication-report). This applies to live
-capture and `--from` assembly; it does not change any `snapshot` output. The
-live upload report uses a distinct control request so an older owner rejects
-it before capture. Its response is chunked within the existing 64 KiB control
-frame limit; references are neither truncated nor downgraded to unknown because
-the complete report exceeds one frame.
-
-For paired RFC-142 deployment, upgrade sandboxer together with orchestrator.
-Operators must clear the old orchestrator local database before upgrading and
-recreate records; neither component migrates/backfills it or automatically
-removes user data. Old migration tokens missing the required `resumeSandboxRef` field, including
-Snapshot tokens without E, must be discarded and reissued from complete S/E records. Portable Export uses that recorded pair even
-when artifacts are unavailable; it never reads S to discover E.
-
-
-`--drop-caches` belongs only to memory snapshot and defaults to false. `--merge-ref=false` captures the complete current working set plus necessary explicit Zero and retains eligible local history in a separate compacted layer H. The default `true` merges cumulative changes with that eligible history. Both stop at the current checkpoint ownership boundary; neither discards required historical memory. Disk compaction is independent. See [checkpoint memory changes](memory.md#checkpoint-changes) and [checkpoint history](artifacts.md#checkpoint-history).
-
-A local `snapshot` needs either `--sandbox-id` or `--path-id`. When both are supplied, PathID only selects `RunRoot/PathID/ctl.sock`; no identity consistency check is performed. `--output` may reside on the BaseRoot filesystem, for example `BuildBaseDir/checkpoint`. The running process cleans its own RunDir/owned diffs and does not treat output as a runtime directory to delete.
+Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the owner-derived directory. A memory checkpoint requires a retained frozen-memory holder and, when managed, a retirement permit. Unsupported instances fail before quiesce without synchronous fallback; memory checkpoints cannot resume. Temporary Builder phases use ordinary snapshot.
 
 <a id="checkpoint-memory-save"></a>
 
 ### Named checkpoint memory saving
 
 A runtime started with checkpoint support uses a frozen memory holder for
-`(snapshot --checkpoint ID)` with local output and without `--resume`. The ID
+`checkpoint create --checkpoint ID --snapshot=true` with local output and without `--resume`. The ID
 is shared with the disk checkpoint. Both `--mode local` (tarstream) and
 `--mode bundle` support this lifecycle; the mode selects the saving format.
 The operation commits a small local memory
@@ -804,13 +766,11 @@ clients. Preparation consumes the FD on success or failure. A failed precommit
 abort closes RAM and the service immediately; only the record writer and GC pin
 may remain until the abort metadata is durable.
 
-Ordinary captures, runtimes without checkpoint support, same-VM `--resume`,
-disk-only export, and portable output without a local checkpoint ID retain their existing
-capture behavior. A managed runtime requires its host's explicit retirement
-capability; old hosts or resource controllers continue synchronously. If a
-frozen top cannot fit the existing sparse carrier budget, capture restores the
-running VM and uses the existing synchronous path after rollback and resource
-confirmation have completed.
+Ordinary capture writes local artifacts synchronously and can resume the same VM.
+Memory checkpoint creation requires a holder and a matching host retirement
+permit for managed runs. Unsupported hosts/controllers or an insufficient frozen
+carrier budget cause an explicit error. Precommit failure rolls back and restores
+the run; it never switches a named memory checkpoint to ordinary capture.
 
 This changes the work performed before pause returns; it does not define a
 latency threshold or claim durable storage at the return boundary. Background
@@ -848,31 +808,19 @@ understand the local descriptor profile.
 
 ## `sandbox-ctl export`
 
-Live export produces a cold-start Sandbox E from a running workload. Ordinary disk-copy capture uses:
+Live export captures ordinary E without memory. `--disk NAME` captures only the matching bound data disk in `boot.disks[]`; `root` is not an implicit root-disk alias. The selected disk must have a supported block/non-overlay layout. Unbound slots fail explicitly.
 
-```text
-sandbox-ctl export \
-  --path-id a \
-  --run-root /run/sandbox/builds/build-01 \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle] \
-  [--resume]
+```bash
+sandbox-ctl export --path-id a --output /artifacts/e --resume=true --json
+sandbox-ctl export --path-id a --disk work --output /artifacts/disk --json
+sandbox-ctl export --state-dir /var/lib/sandbox/a/checkpoint --run-id RUN_ID --output /artifacts/ended --json
 ```
 
-Named local capture instead uses `--checkpoint ID` with the owner-derived output rules and prerequisites in [Local disk Checkpoints](block-storage.md#checkpoints); it cannot combine with `--upload` or `--from`.
+Defaults are `mode=local` and `resume=false`. Ordinary output requires a directory and creates no named versions. Single-disk JSON is the complete DiskV1, up to 1 MiB, returned through a result-file locator without enlarging ordinary control frames.
 
-Live mode rejects `--config` and reuses the running process's validated
-Manifest/ref-location/crypto bindings. Explicit `--manifest-config` and
-`--ref-location` belong to [offline assembly](artifacts.md#assemble).
-`--timeout` bounds the client's ctl-socket wait; zero disables that CLI limit.
-It does not add a server-side deadline. Export accepts neither `drop_caches`
-nor memory-merge parameters, does not call CH `/vm.snapshot`, does not read
-the memfd and produces no memory refs.
+Ended export reads the exact retained run after its owner releases the directory lock. Both `state-dir` and `run-id` are required; running-instance selectors, resume and wait options are invalid. Ordinary and versioned retained DIFFs are supported. It never starts a VM, calls Reset, creates versions, or substitutes a template or old checkpoint. Complete E preserves the disk table and empty slots; single-disk capture reads only its selected dependencies.
 
-Like local snapshot, live export may use PathID alone. If SandboxID and PathID
-are both supplied, PathID only locates the ctl socket. Default success destroys
-the runtime; `--resume` follows the common capture recovery sequence. For an
-image-to-E operation without a VM, follow the separate assembly workflow.
+Live capture uses the runtime's storage, key and reference bindings. Ended export accepts explicit `--manifest-config` and `--ref-location`. Live timeout bounds only the client wait. Frozen-source publication and image assembly use [publish](artifacts.md#assemble).
 
 <a id="capture-barrier"></a>
 
@@ -1137,11 +1085,13 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 
 ## CLI mutual exclusion
 
+- Ordinary snapshot/export requires `--output` and accepts no upload or checkpoint-creation options.
+- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and single-disk checkpoints accept no mode.
+- Publish accepts frozen sources only; `--output` and `--to-ref-location` are exclusive. Assembly uses `--from` and `--config`.
+- Irrelevant options are rejected before I/O even when explicitly false, empty or equal to their default.
+
 - `run --from` and `--restore` are mutually exclusive.
 - `run --replace-boot` is allowed only with `--from`, requires host configuration, and rejects `--restore`.
-- Ordinary export/snapshot without `--checkpoint` require exactly one of `--output` and `--upload`. Named checkpoint capture permits omitted output and rejects `--upload`; named export also rejects `--from`.
-- Explicit `--mode` and `--upload` are mutually exclusive.
-- Live export rejects `--config`; image-to-Sandbox-E assembly requires `--from` plus `--config` or `SANDBOX_CONFIG`, and rejects `--resume`.
 - Snapshot has no memory toggle.
 - For `exec`, use `--` to separate host flags from the guest command. `--proxy` selects remote mode, which ignores `--sandbox-id`, `--path-id` and `--run-root`; without it, `--sandbox-id` or `--path-id` is required. `--proxy-header` requires `--proxy`.
 

@@ -95,7 +95,7 @@ func TestFrozenResponseDetachesBeforeRuntimeCleanup(t *testing.T) {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-	if err = WriteMessage(c, Request{Type: TypeSnapshotRequest}); err != nil {
+	if err = WriteMessage(c, Request{Type: TypeSnapshotRequest, OutDir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
 	var resp Response

@@ -43,17 +43,19 @@ type CheckpointRef struct {
 type DiffCheckpointRef = CheckpointRef
 
 type CheckpointSource struct {
-	SnapshotRef string `json:"snapshot_ref,omitempty"`
-	SandboxRef  string `json:"sandbox_ref,omitempty"`
+	DiskCheckpoint string `json:"disk_checkpoint,omitempty"`
+	SnapshotRef    string `json:"snapshot_ref,omitempty"`
+	SandboxRef     string `json:"sandbox_ref,omitempty"`
 }
 
 // Sources is required for deletion. Retain must be explicit even when empty;
 // the caller keeps its registry fence until this operation returns.
 type CheckpointSources struct {
-	SnapshotRef  string             `json:"snapshot_ref,omitempty"`
-	SandboxRef   string             `json:"sandbox_ref,omitempty"`
-	Retain       []CheckpointSource `json:"retain"`
-	RefLocations map[string]string  `json:"ref_locations,omitempty"`
+	DiskCheckpoint string             `json:"disk_checkpoint,omitempty"`
+	SnapshotRef    string             `json:"snapshot_ref,omitempty"`
+	SandboxRef     string             `json:"sandbox_ref,omitempty"`
+	Retain         []CheckpointSource `json:"retain"`
+	RefLocations   map[string]string  `json:"ref_locations,omitempty"`
 }
 
 // WriteCheckpointList always terminates a complete list with an explicit count.

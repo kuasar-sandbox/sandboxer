@@ -47,7 +47,7 @@ func runCmd(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 
 	enableCheckpoint := fs.Bool("enable-checkpoint", false, "retain versioned writable disks in BaseRoot/PathID/checkpoint")
-	retainInstance := fs.String("retain-instance", "", "parent object instance owning the current disks (requires --run-id and --enable-checkpoint)")
+	retainInstance := fs.String("retain-instance", "", "parent object instance owning the current disks (requires --run-id)")
 	currentRunID := fs.String("run-id", "", "exact execution identity (generated when omitted)")
 	configPath := fs.String("config", "", "sandbox.yaml path(s), ':'-separated, merged front-to-back (or SANDBOX_CONFIG env)")
 	manifestPath := fs.String("manifest-config", "", "path to storage config YAML (overrides MANIFEST_CONFIG env; controls Manifest access and local/ref encryption policies)")
@@ -335,8 +335,8 @@ func runCmd(args []string) int {
 	var currentRun *artifact.CurrentRun
 	if *retainInstance != "" {
 		currentRun = &artifact.CurrentRun{SandboxID: *sandboxID, InstanceID: *retainInstance, RunID: *currentRunID}
-		if err := currentRun.Validate(); err != nil || !*enableCheckpoint {
-			fmt.Fprintln(diagnostics, "current disk retention requires --sandbox-id, --retain-instance, --run-id and --enable-checkpoint")
+		if err := currentRun.Validate(); err != nil {
+			fmt.Fprintln(diagnostics, "current disk retention requires --sandbox-id, --retain-instance and --run-id")
 			return 2
 		}
 	}

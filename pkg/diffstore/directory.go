@@ -255,6 +255,15 @@ func (it *directoryIterator) next(ctx context.Context) (string, error) {
 		// process leaves one behind. They are never DIFFs and are not ours to
 		// unlink while enumerating a retained parent directory.
 		if strings.HasSuffix(e.Name(), ".diff") && !strings.HasPrefix(e.Name(), ".claim-") {
+			path := filepath.Join(it.Name(), e.Name())
+			// Only positively identified ordinary files are skipped here.
+			// Everything else reaches per-file metadata handling so Sweep
+			// reports corrupt files independently and continues its traversal.
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				if ordinary, err := IsSingleLayer(path); err == nil && ordinary {
+					continue
+				}
+			}
 			return strings.TrimSuffix(e.Name(), ".diff"), nil
 		}
 	}

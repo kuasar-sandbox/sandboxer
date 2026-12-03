@@ -1191,7 +1191,7 @@ func TestHandleSnapshotRequestRejectsMissingLocalMemoryLowerBeforeQuiesce(t *tes
 		Client: &guestlink.HostClient{BasePath: filepath.Join(dir, "must-not-dial.sock")},
 	}
 
-	_, err = handleSnapshotRequest(context.Background(), ctl.Request{Upload: true}, RunOptions{
+	_, err = handleSnapshotRequest(context.Background(), ctl.Request{OutDir: t.TempDir()}, RunOptions{
 		Cfg:            cfg,
 		PortableConfig: snapshotTestLivePortable(t),
 		MemoryBinding: &MemorySourceBinding{
@@ -1297,14 +1297,8 @@ func TestHandleSnapshotRequestRejectsPredictableErrorsBeforeQuiesce(t *testing.T
 
 	_, err := handleSnapshotRequest(context.Background(), ctl.Request{}, baseOpts, nil, disks, nil,
 		"", t.TempDir(), "", nil, nil, pinger, nil, nil, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "--output and --upload") {
+	if err == nil || !strings.Contains(err.Error(), "requires an output directory") {
 		t.Fatalf("missing output error = %v", err)
-	}
-
-	_, err = handleSnapshotRequest(context.Background(), ctl.Request{Upload: true}, baseOpts, nil, disks, nil,
-		"", t.TempDir(), "", nil, nil, pinger, nil, nil, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "manifest") {
-		t.Fatalf("missing manifest config error = %v", err)
 	}
 
 	validRequest := ctl.Request{OutDir: filepath.Join(t.TempDir(), "out")}
@@ -1360,11 +1354,11 @@ func TestSnapshotHandlerRejectsCaptureBeforeCloudHypervisorStarts(t *testing.T) 
 		call func() error
 	}{
 		{name: "export", call: func() error {
-			_, err := handler.HandleExport(ctl.Request{ResumeAfter: true})
+			_, err := handler.HandleExport(ctl.Request{ResumeAfter: true, OutDir: t.TempDir()})
 			return err
 		}},
 		{name: "snapshot", call: func() error {
-			_, err := handler.Handle(ctl.Request{ResumeAfter: true})
+			_, err := handler.Handle(ctl.Request{ResumeAfter: true, OutDir: t.TempDir()})
 			return err
 		}},
 	} {
@@ -1652,7 +1646,7 @@ func TestHandleExportRequestRejectsPredictableErrorsBeforeQuiesce(t *testing.T) 
 	_, err := handleExportRequest(context.Background(), ctl.Request{}, opts, disks, nil,
 		filepath.Join(dir, "must-not-call-ch.sock"), filepath.Join(dir, "run"), "", nil,
 		nil, pinger, nil, nil, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "--output and --upload") {
+	if err == nil || !strings.Contains(err.Error(), "requires an output directory") {
 		t.Fatalf("missing output error = %v", err)
 	}
 	if viewCalled {
@@ -1945,44 +1939,6 @@ func TestHandleSnapshotRequestValidatesDiskMergeBaseBeforeQuiesce(t *testing.T) 
 	}
 	if viewCalled {
 		t.Fatal("snapshot view provider called during size preflight")
-	}
-}
-
-func TestHandleSnapshotRequestResolvesUploadKeyBeforeSnapshotView(t *testing.T) {
-	dir := t.TempDir()
-	cfg := &config.SandboxConfig{}
-	viewCalled := false
-	keyCalls := 0
-	mfd, err := memory.Create("upload-key-preflight", 4096)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mfd.Close()
-	_, err = handleSnapshotRequest(context.Background(), ctl.Request{Upload: true}, RunOptions{
-		Cfg:            cfg,
-		PortableConfig: snapshotTestLivePortable(t),
-		SandboxID:      "test",
-		ManifestCfg:    &config.ManifestConfig{Store: manifest.StoreConfig{Endpoint: "unused"}},
-		CustomerKeyFn: func() ([32]byte, error) {
-			keyCalls++
-			return [32]byte{}, errors.New("invalid customer key")
-		},
-	}, mfd, []SnapDiskRef{{
-		DiffPath: filepath.Join(dir, "diff"),
-		Size:     4096,
-		SnapshotView: func() (io.ReadSeeker, []sparse.Extent, error) {
-			viewCalled = true
-			return bytes.NewReader(make([]byte, 4096)), nil, nil
-		},
-	}}, nil, filepath.Join(dir, "must-not-call-ch.sock"), filepath.Join(dir, "run"), "", nil, nil, nil, nil, func() error { return nil }, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "customer key") {
-		t.Fatalf("upload key error = %v", err)
-	}
-	if keyCalls != 1 {
-		t.Fatalf("customer key calls=%d, want 1", keyCalls)
-	}
-	if viewCalled {
-		t.Fatal("snapshot view was opened before customer-key validation")
 	}
 }
 

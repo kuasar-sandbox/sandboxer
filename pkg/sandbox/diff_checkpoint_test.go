@@ -146,9 +146,10 @@ func TestExplicitCheckpointOutputAndUnsupportedArePreflight(t *testing.T) {
 	if _, err := prepareNamedCapture(ctl.Request{CheckpointID: "safe", OutDir: t.TempDir()}, opts, disks); err == nil {
 		t.Fatal("cross-directory output accepted")
 	}
-	if _, err := prepareNamedCapture(ctl.Request{CheckpointID: "safe", Upload: true}, opts, disks); err == nil {
-		t.Fatal("upload accepted")
+	if err := ctl.ValidateCaptureRequest(ctl.Request{Type: ctl.TypeCheckpointExportRequest, CheckpointID: "safe", OutDir: dir}); err == nil {
+		t.Fatal("explicit checkpoint output accepted")
 	}
+
 	opts.EnableCheckpoint = false
 	if _, err := prepareNamedCapture(ctl.Request{CheckpointID: "safe"}, opts, disks); !errors.Is(err, ctl.ErrCheckpointUnsupported) {
 		t.Fatalf("unsupported=%v", err)

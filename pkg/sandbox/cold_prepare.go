@@ -170,7 +170,7 @@ func preflightColdArtifacts(
 		plan = checkpointPlans[0]
 	}
 	binding := func(i int) *CheckpointDiskBinding {
-		if plan == nil || i >= len(plan.Disks) {
+		if plan == nil || plan.Ordinary || i >= len(plan.Disks) {
 			return nil
 		}
 		return &plan.Disks[i]

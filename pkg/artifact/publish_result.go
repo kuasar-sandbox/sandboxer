@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 )
 
 // PublishReport is the public S/E publication contract. Refs distinguishes a
@@ -160,6 +161,10 @@ func (r PublishResult) CaptureReport() (CaptureReport, error) {
 // It does not open roots or verify payloads a second time.
 func (r PublishReport) Validate(role LogicalRole) error { return r.validate(role, false) }
 
+// ValidateDirectory accepts anonymous directory roots while enforcing the
+// same graph and removed-reference contract as a remote publication.
+func (r PublishReport) ValidateDirectory(role LogicalRole) error { return r.validate(role, true) }
+
 // ValidateCapture validates the unchanged roots-only capture contract.
 func (r PublishReport) ValidateCapture(role LogicalRole) error {
 	if r.Refs || r.SnapshotRefs != nil || r.SandboxRefs != nil {
@@ -259,6 +264,9 @@ func (r PublishReport) validate(role LogicalRole, local bool) error {
 		return err
 	}
 	for _, raw := range r.RemovedRefs {
+		if ref, err := manifest.ParseRef(raw); err != nil || !removableReference(ref) {
+			return errors.New("publication report: removedRefs must contain only named or Manifest Store references")
+		}
 		if containsReference(r.SnapshotRefs, raw) || containsReference(r.SandboxRefs, raw) {
 			return errors.New("publication report: removed reference is still in the final graph")
 		}
@@ -284,12 +292,21 @@ func (r PublishReport) validateLegacy(role LogicalRole, local bool) error {
 // DecodePublishReport accepts an exact new report or the exact legacy S/E
 // shape. Legacy roots are retained, but its incomplete delta is discarded.
 func DecodePublishReport(data []byte, role LogicalRole) (PublishReport, error) {
+	return decodePublishReport(data, role, false)
+}
+
+// DecodeDirectoryPublishReport accepts basename roots in an anonymous directory.
+func DecodeDirectoryPublishReport(data []byte, role LogicalRole) (PublishReport, error) {
+	return decodePublishReport(data, role, true)
+}
+
+func decodePublishReport(data []byte, role LogicalRole, local bool) (PublishReport, error) {
 	fields, err := decodeReportFields(data)
 	if err != nil {
 		return PublishReport{}, err
 	}
 	if _, exists := fields["refs"]; !exists {
-		out, err := decodeLegacyReport(fields, role, false)
+		out, err := decodeLegacyReport(fields, role, local)
 		out.RemovedRefs = nil
 		return out, err
 	}
@@ -316,7 +333,7 @@ func DecodePublishReport(data []byte, role LogicalRole) (PublishReport, error) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return out, err
 	}
-	if err := out.Validate(role); err != nil {
+	if err := out.validate(role, local); err != nil {
 		return PublishReport{}, err
 	}
 	return out, nil
@@ -418,7 +435,6 @@ type publicationReport struct {
 	before                    []publicationRef
 	snapshotRefs, sandboxRefs []string
 	retainedSandbox           bool
-	checkpoints               []checkpointPublication
 }
 
 func (p *Publisher) operation() *Publisher {
@@ -436,6 +452,8 @@ func (p *Publisher) operation() *Publisher {
 	}
 	op.visiting = make(map[string]struct{})
 	op.report = &publicationReport{}
+	op.frozenSources = make(map[string]fetch.Stream)
+	op.transientLocations = make(map[string]bool)
 	return &op
 }
 func (p *Publisher) original(raw string, scope publishScope) {
@@ -558,6 +576,5 @@ func (p *Publisher) result(role LogicalRole, ref, sandboxRef string) (PublishRes
 		return PublishResult{}, err
 	}
 	return PublishResult{Role: role, Ref: ref, SandboxRef: sandboxRef, Refs: true,
-		SnapshotRefs: snapshotRefs, SandboxRefs: sandboxRefs, RemovedRefs: removed,
-		checkpointSources: append([]checkpointPublication(nil), p.report.checkpoints...), completion: p.completion}, nil
+		SnapshotRefs: snapshotRefs, SandboxRefs: sandboxRefs, RemovedRefs: removed}, nil
 }

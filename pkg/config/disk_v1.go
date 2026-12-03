@@ -163,48 +163,107 @@ func (d *DiskV1) UnmarshalYAML(node *yaml.Node) error {
 // UnmarshalJSON rejects ambiguous fields, including duplicates, nulls, and
 // alternative capitalization in requests nested inside a control message.
 func (d *DiskV1) UnmarshalJSON(raw []byte) error {
+	out, err := decodeDiskV1(raw)
+	if err != nil {
+		return err
+	}
+	out, err = out.NormalizeCreate()
+	if err == nil {
+		*d = out
+	}
+	return err
+}
+
+// ParseCapturedDisk decodes a frozen disk without accepting creation requests.
+// The directory is the trusted source context, never the publication target.
+func ParseCapturedDisk(raw []byte, directory string) (DiskV1, error) {
+	out, err := decodeDiskV1(raw)
+	if err != nil {
+		return DiskV1{}, err
+	}
+	return out.ResolveCaptured(directory)
+}
+
+// ResolveCaptured returns a private loading copy. Public publication results
+// retain basename refs; resolving a source must never rewrite those results.
+func (d DiskV1) ResolveCaptured(directory string) (DiskV1, error) {
+	if d.Base == "" || d.DiffTemplate != "" {
+		return DiskV1{}, errors.New("captured disk requires an immutable base; creation templates are not sources")
+	}
+	d.BaseFromRefs = append([]string(nil), d.BaseFromRefs...)
+	resolve := func(raw string) (string, error) {
+		r, err := manifest.ParseBaseRef(raw)
+		if err != nil {
+			return "", err
+		}
+		if r.Scheme == manifest.RefSchemeFile {
+			if r.Digest == "" {
+				return "", errors.New("captured disk file requires a content identity")
+			}
+			if r.Location == "" && !filepath.IsAbs(r.Path) {
+				if !filepath.IsAbs(directory) {
+					return "", errors.New("captured disk basename requires a trusted absolute source directory")
+				}
+				r.Path = filepath.Join(directory, r.Path)
+			}
+		}
+		return r.String(), nil
+	}
+	var err error
+	d.Base, err = resolve(d.Base)
+	if err != nil {
+		return DiskV1{}, err
+	}
+	for i, raw := range d.BaseFromRefs {
+		d.BaseFromRefs[i], err = resolve(raw)
+		if err != nil {
+			return DiskV1{}, err
+		}
+	}
+	if err := d.validateNormalized(); err != nil {
+		return DiskV1{}, err
+	}
+	return d, nil
+}
+
+func decodeDiskV1(raw []byte) (DiskV1, error) {
 	if len(raw) > MaxPortableConfigBytes || !utf8.Valid(raw) {
-		return errors.New("disk: invalid UTF-8 or excessive request size")
+		return DiskV1{}, errors.New("disk: invalid UTF-8 or excessive request size")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	first, err := dec.Token()
 	if err != nil || first != json.Delim('{') {
-		return errors.New("disk: expected an object")
+		return DiskV1{}, errors.New("disk: expected an object")
 	}
 	var out DiskV1
 	fields := map[string]any{"kind": &out.Kind, "version": &out.Version, "size": &out.Size, "base": &out.Base, "base_from_refs": &out.BaseFromRefs, "diff_template": &out.DiffTemplate}
 	for dec.More() {
 		k, err := dec.Token()
 		if err != nil {
-			return err
+			return DiskV1{}, err
 		}
 		name, _ := k.(string)
 		dst, ok := fields[name]
 		if !ok {
-			return fmt.Errorf("disk: unknown or duplicate field %q", name)
+			return DiskV1{}, fmt.Errorf("disk: unknown or duplicate field %q", name)
 		}
 		delete(fields, name)
 		var v json.RawMessage
 		if err = dec.Decode(&v); err != nil {
-			return err
+			return DiskV1{}, err
 		}
 		if bytes.Equal(v, []byte("null")) {
-			return fmt.Errorf("disk: %s may not be null", name)
+			return DiskV1{}, fmt.Errorf("disk: %s may not be null", name)
 		}
 		if err = json.Unmarshal(v, dst); err != nil {
-			return fmt.Errorf("disk %s: %w", name, err)
+			return DiskV1{}, fmt.Errorf("disk %s: %w", name, err)
 		}
 	}
 	if _, err = dec.Token(); err != nil {
-		return err
+		return DiskV1{}, err
 	}
 	if _, err = dec.Token(); err != io.EOF {
-		return errors.New("disk: trailing JSON")
+		return DiskV1{}, errors.New("disk: trailing JSON")
 	}
-	normalized, err := out.NormalizeCreate()
-	if err != nil {
-		return err
-	}
-	*d = normalized
-	return nil
+	return out, nil
 }

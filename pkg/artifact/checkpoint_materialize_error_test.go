@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
-func TestCheckpointMaterializationFailurePreservesErrorAndCleansScratch(t *testing.T) {
+func TestCheckpointMaterializationFailurePreservesErrorAndCommittedDependencies(t *testing.T) {
 	ctx := context.Background()
 	f := newDiffCheckpointFixture(t)
 	scratch, output := t.TempDir(), t.TempDir()
@@ -23,7 +24,7 @@ func TestCheckpointMaterializationFailurePreservesErrorAndCleansScratch(t *testi
 	}
 	t.Cleanup(func() { _ = pins.Close() })
 	// Root export follows the data disks, so this read failure also exercises
-	// removal of ordinary data artifacts already written to scratch.
+	// preserving already committed, verified dependencies in the target.
 	if err := pins.Root.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +35,16 @@ func TestCheckpointMaterializationFailurePreservesErrorAndCleansScratch(t *testi
 	if result.Ref != "" || result.SandboxRef != "" {
 		t.Fatalf("failed materialization returned a published reference: %+v", result)
 	}
-	for _, directory := range []string{scratch, output} {
+	entries, readErr := os.ReadDir(output)
+	if readErr != nil || len(entries) == 0 {
+		t.Fatalf("missing completed dependencies: %v %v", entries, readErr)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".overlay" {
+			t.Fatalf("unexpected partial carrier: %s", entry.Name())
+		}
+	}
+	for _, directory := range []string{scratch} {
 		entries, err := os.ReadDir(directory)
 		if err != nil {
 			t.Fatal(err)

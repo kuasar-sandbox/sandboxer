@@ -49,10 +49,18 @@ EOF
 
 ASSEMBLY_OUT="$OUT/assembly"
 mkdir -p "$ASSEMBLY_OUT"
-"$BIN/sandbox-ctl" export --from "$ROOT_IMAGE" --config "$WORK/assembly.yaml" --sandbox-id assembly --output "$ASSEMBLY_OUT" \
-    >"$OUT/assembly-export.log"
-ASSEMBLY_E="$ASSEMBLY_OUT/assembly.sandbox"
-[ -L "$ASSEMBLY_E" ] || e2e_fail "assembled Sandbox E alias was not committed"
+"$BIN/sandbox-ctl" publish --from "$ROOT_IMAGE" --config "$WORK/assembly.yaml" --output "$ASSEMBLY_OUT" --json \
+    >"$OUT/assembly-publish.json"
+ASSEMBLY_E=$(python3 - "$OUT/assembly-publish.json" "$ASSEMBLY_OUT" <<'PY'
+import json, os, sys
+raw = json.load(open(sys.argv[1]))["sandboxRef"]
+assert raw.startswith("file://"), raw
+name = raw.removeprefix("file://")
+assert "/" not in name and chr(92) not in name, name
+print("file://" + os.path.join(sys.argv[2], name))
+PY
+)
+[ -z "$(find "$ASSEMBLY_OUT" -type l -print -quit)" ] || e2e_fail "publication created an alias"
 "$BIN/sandbox-ctl" info --json "$ASSEMBLY_E" >"$WORK/assembly.json"
 python3 - "$WORK/assembly.json" <<'PY'
 import json, sys

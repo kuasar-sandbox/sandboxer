@@ -65,9 +65,6 @@ func NewSingleRootBundlePublisher(
 	if err := ValidateSingleRootBundlePublication(cfg, keyFn, admission); err != nil {
 		return nil, err
 	}
-	if location == "" {
-		return nil, errors.New("single-root Bundle location name is required")
-	}
 	probe := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: "probe.bundle", Location: location}
 	if err := probe.Validate(); err != nil {
 		return nil, fmt.Errorf("single-root Bundle location: %w", err)
@@ -76,9 +73,9 @@ func NewSingleRootBundlePublisher(
 		return nil, fmt.Errorf("single-root Bundle directory must be absolute: %q", directory)
 	}
 	directory = filepath.Clean(directory)
-	locations := config.RefLocations{location: directory}
-	if err := ensurePublishDirectory(directory); err != nil {
-		return nil, err
+	locations := config.RefLocations{}
+	if location != "" {
+		locations[location] = directory
 	}
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -124,34 +121,52 @@ func (t *singleRootBundleTarget) Put(ctx context.Context, role LogicalRole, sour
 // Each logical object gets one fully verified, single-root Bundle. A graph
 // publisher can reuse the writer for dependencies and finally the root.
 func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
+	refs, err := t.putSources(ctx, role, []sparse.Source{source}, false)
+	if err != nil {
+		return "", err
+	}
+	return refs[0], nil
+}
+
+// PutDisk uses the established ordered layer-key identity for a disk Bundle.
+// Only selected new layers enter the carrier; retained parents remain refs.
+func (t *bundleSourceWriter) PutDisk(ctx context.Context, sources []sparse.Source) ([]string, error) {
+	return t.putSources(ctx, RoleOverlay, sources, true)
+}
+
+func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, sources []sparse.Source, disk bool) ([]string, error) {
 	switch role {
 	case RoleImage, RoleOverlay, RoleSandbox, RoleSnapshot:
 	default:
-		return "", fmt.Errorf("single-root Bundle: unsupported root role %q", role)
+		return nil, fmt.Errorf("source Bundle: unsupported role %q", role)
 	}
-	if source == nil {
-		return "", fmt.Errorf("single-root Bundle %s source is nil", role)
+	if len(sources) == 0 {
+		return nil, errors.New("source Bundle: empty sources")
+	}
+	for _, source := range sources {
+		if source == nil {
+			return nil, errors.New("source Bundle: nil source")
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
-
-	// Resolve the key once for both deterministic encoding passes and validation.
+	// Both passes and final verification use one fixed key and admission.
 	key, err := t.keyFn()
 	if err != nil {
-		return "", fmt.Errorf("single-root Bundle customer key: %w", err)
+		return nil, fmt.Errorf("source Bundle customer key: %w", err)
 	}
 	defer clear(key[:])
 	keyFn := func() ([32]byte, error) { return key, nil }
 	cfg := *t.cfg
 	_, decryptor, err := manifestcrypto.New(cfg.Crypto)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	encode := func(dst io.Writer) (*ingest.Result, error) {
+	encode := func(dst io.Writer) ([]store.ContentKey, error) {
 		writer, err := manifestbundle.NewWriter(dst, t.admission, manifestbundle.WriterOptions{})
 		if err != nil {
 			return nil, err
@@ -160,25 +175,42 @@ func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source s
 		if err != nil {
 			return nil, err
 		}
-		result, err := ingester.Ingest(ctx, source, ingest.IngestOption{})
-		if err != nil {
+		keys := make([]store.ContentKey, 0, len(sources))
+		for _, source := range sources {
+			result, err := ingester.Ingest(ctx, source, ingest.IngestOption{})
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, result.ManifestKey)
+		}
+		if err := writer.Finalize(keys[0]); err != nil {
 			return nil, err
 		}
-		if err := writer.Finalize(result.ManifestKey); err != nil {
-			return nil, err
-		}
-		return result, nil
+		return keys, nil
 	}
-	// Discard physical bytes as they are encoded; only bounded active chunks
-	// and the Bundle's format metadata survive this identity pass.
 	physicalIdentity := sha256.New()
-	planned, err := encode(physicalIdentity)
+	keys, err := encode(physicalIdentity)
 	if err != nil {
-		return "", fmt.Errorf("single-root Bundle identify %s: %w", role, err)
+		return nil, fmt.Errorf("source Bundle identify %s: %w", role, err)
 	}
 	expectedPhysical := physicalIdentity.Sum(nil)
-	root := planned.ManifestKey
+	root := keys[0]
 	basename := manifest.HexKey(root) + ".bundle"
+	if disk {
+		graph := sha256.New()
+		for _, key := range keys {
+			_, _ = graph.Write(key[:])
+		}
+		basename = fmt.Sprintf("disk-%x.bundle", graph.Sum(nil))
+	}
+	expected := make([]store.ContentKey, 0, len(keys))
+	seen := make(map[store.ContentKey]bool)
+	for _, key := range keys {
+		if !seen[key] {
+			expected = append(expected, key)
+			seen[key] = true
+		}
+	}
 	destination := filepath.Join(t.directory, basename)
 	commit := newLocationPublishTarget(t.location, t.directory, nil, false, t.logf)
 	commit.retry = t.retry
@@ -195,14 +227,12 @@ func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source s
 		}
 		defer func() { retErr = errors.Join(retErr, reader.Close()) }()
 		if len(reader.Refs()) != 0 {
-			return fmt.Errorf("%w: single-root Bundle contains external refs", errLocationFinalMismatch)
+			return fmt.Errorf("%w: source Bundle contains external refs", errLocationFinalMismatch)
 		}
 		if reader.Admission() != t.admission {
 			return fmt.Errorf("%w: recorded Bundle admission differs", errLocationFinalMismatch)
 		}
-		if err := reader.FullVerify(ctx, root, key, decryptor, manifestbundle.VerifyOptions{
-			ExpectedManifests: []store.ContentKey{root},
-		}); err != nil {
+		if err := reader.FullVerify(ctx, root, key, decryptor, manifestbundle.VerifyOptions{ExpectedManifests: expected}); err != nil {
 			return classifyLocationContentError(err)
 		}
 		actual := sha256.New()
@@ -214,9 +244,12 @@ func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source s
 		}
 		return nil
 	}
+	if err := ensurePublishDirectory(t.directory); err != nil {
+		return nil, err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return nil, err
 		}
 		created, err := commit.fs.createExclusive(destination)
 		if os.IsExist(err) {
@@ -225,20 +258,25 @@ func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source s
 				continue
 			}
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			break
 		}
 		if err != nil {
-			return "", fmt.Errorf("single-root Bundle create final: %w", err)
+			return nil, fmt.Errorf("source Bundle create final: %w", err)
 		}
 		err = commit.commitFreshLocationFile(created, destination, func(dst locationWriteFile) error {
 			written, err := encode(dst)
 			if err != nil {
-				return fmt.Errorf("single-root Bundle write final: %w", err)
+				return fmt.Errorf("source Bundle write final: %w", err)
 			}
-			if written.ManifestKey != root {
-				return errors.New("single-root Bundle source changed between identity and publication")
+			if len(written) != len(keys) {
+				return errors.New("source Bundle layer count changed")
+			}
+			for i := range keys {
+				if keys[i] != written[i] {
+					return errors.New("source Bundle changed between identity and publication")
+				}
 			}
 			if t.beforeCommit != nil {
 				t.beforeCommit(destination)
@@ -246,19 +284,20 @@ func (t *bundleSourceWriter) Put(ctx context.Context, role LogicalRole, source s
 			return ctx.Err()
 		}, validate)
 		if err != nil {
-			return "", fmt.Errorf("single-root Bundle commit %s: %w", role, err)
+			return nil, fmt.Errorf("source Bundle commit %s: %w", role, err)
 		}
 		break
 	}
-	ref := manifest.Ref{
-		Scheme: manifest.RefSchemeFile, Path: basename,
-		DigestScheme: "manifest", Digest: manifest.HexKey(root), Location: t.location,
+	refs := make([]string, len(keys))
+	for i, key := range keys {
+		ref := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: basename, DigestScheme: "manifest", Digest: manifest.HexKey(key), Location: t.location}
+		if err := ref.Validate(); err != nil {
+			return nil, err
+		}
+		refs[i] = ref.String()
 	}
-	if err := ref.Validate(); err != nil {
-		return "", err
-	}
-	t.logf("publish: %s -> %s (Bundle stored=%d dedup=%d)", role, ref.String(), planned.StoredChunks, planned.DedupChunks)
-	return ref.String(), nil
+	t.logf("publish: %s -> %s (%d selected Bundle layers)", role, basename, len(keys))
+	return refs, nil
 }
 
 // reuseFinal waits for a concurrent direct writer to finish. Every read pins
@@ -325,3 +364,13 @@ func (t *bundleSourceWriter) reuseFinal(
 }
 
 func (*bundleSourceWriter) Close() error { return nil }
+
+// NewBundleGraphPublisher streams each newly selected graph component into a
+// final Bundle. Dependencies are rewritten bottom-up; no graph carrier is staged.
+func NewBundleGraphPublisher(storage *ProcessStorage, cfg *config.ManifestConfig, keyFn ingest.CustomerKeyFunc, admission store.WriteAdmission, location, directory string, locations config.RefLocations, logf func(string, ...any)) (*Publisher, error) {
+	single, err := NewSingleRootBundlePublisher(cfg, keyFn, admission, location, directory, logf)
+	if err != nil {
+		return nil, err
+	}
+	return newPublisher(storage, locations, single.target.(*singleRootBundleTarget).bundleSourceWriter, logf), nil
+}

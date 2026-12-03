@@ -20,8 +20,8 @@
 ```bash
 sandbox-ctl run --config sandbox.yaml --sandbox-id demo --path-id worker \
   --base-root /var/lib/sandbox --enable-checkpoint
-sandbox-ctl snapshot --path-id worker --checkpoint cp-001 --json
-# 只需磁盘和配置时改用 export；捕获后继续运行时添加 --resume。
+sandbox-ctl checkpoint create --path-id worker --checkpoint cp-001 --snapshot=true --json
+# 只需磁盘和配置时使用 --snapshot=false；继续运行时添加 --resume。
 ```
 
 `PathID` 默认等于 `SandboxID`。`--config`、`--from` 和 `--restore` 都沿用
@@ -31,12 +31,7 @@ sandbox-ctl snapshot --path-id worker --checkpoint cp-001 --json
 再把便携制品恢复到新文件。显式指定派生目录之外的可写路径，或文件系统不支持所需锁
 操作，会在启动前失败。
 
-启用后端不会改变默认捕获：不带 `--checkpoint` 的 snapshot/export 仍复制磁盘内容。
-非空 `--checkpoint` 在同一捕获屏障内为全部可写磁盘创建这个 ID。允许
-`--mode local|bundle`，不允许与 `--upload` 或 `export --from` 组合。省略
-`--output` 时由运行 owner 提供目录；显式输出必须是同一派生目录。普通捕获仍必须
-指定 `--output` 或 `--upload`。默认结束 VM；`--resume` 继续原运行基线。
-运行实例不支持该能力时，CLI 返回专用状态码 **78**。
+普通 snapshot/export 始终要求 `--output`，读取冻结状态并生成普通制品，不新增后端版本。`checkpoint create` 要求 owner 内唯一的非空 `--checkpoint ID`；默认 `snapshot=false`，可 `resume=true`。`snapshot=true` 必须使用 holder 并停止原运行，不允许 resume。`--disk NAME` 仅固定所选数据盘，返回受管理的 `.disk-checkpoint` 描述，不接受载体 mode。整机支持 local/bundle；创建位置由 owner 派生，不接受 output 或远端目标。不支持的后端返回 CLI 状态 78。
 
 返回的 `sandboxRef` 用于 `run --from`，`snapshotRef` 用于 `run --restore`。
 报告中只有文件名的引用必须相对真实输出目录解析。恢复先 pin 全部来源版本，再取得
@@ -89,28 +84,13 @@ GC 不截短文件，也不复用已使用的 Checkpoint ID。
 ```bash
 cd /var/lib/sandbox/worker/checkpoint
 sandbox-ctl publish --to-ref-location archive=file:///var/lib/sandbox/published \
-  --delete-checkpoint --checkpoint-sources "$(cat source-directories.json)" --json '<snapshotRef>'
+  --json '<snapshotRef>'
 ```
 
-全部 publish 分支（包括引用替换/归并及 Bundle 输入）都会物化所选磁盘版本；普通输出
-不含 `checkpoint.json`，输入产物保持不变。默认保留本地版本。`--delete-checkpoint`
-只在发布及 publisher 关闭成功、自身导出 view 已释放后，删除已选定的精确磁盘/版本
-集合，并核对原目录身份。存在运行 owner 时，通过本地 owner 身份路由转发。清理不重新
-解析输入别名，也不从 `removedRefs` 推断权限。发布成功但清理失败时，CLI 返回 **79**，
-同时保留有效的普通结果或 JSON；应重试清理，不应丢弃发布结果。
-
-`source-directories.json` 是 `artifact.Checkpoint` 对象数组，每个所选目录提供
-`Directory`、`SandboxID`、当前 S/E 与完整 `Retain`。发布成功不等于源已无引用，
-缺少集合或依赖仍存在时后续删除失败。`OpenCheckpoint` 返回强类型磁盘 View 或内存
+发布只物化所选本地版本，源制品及版本始终保留。需要删除时独立调用 `checkpoint delete` 并提供完整保留集合；`checkpoint gc` 负责回收。发布报告不授权删除，也没有私有清理台账。单盘描述可用 `disk_checkpoint` 作为保留根。`OpenCheckpoint` 返回强类型磁盘 View 或内存
 Root，保留 Top/History/HistoryFull/Dirty 语义。
 
-SDK 使用同一契约：`RuntimeSpec.EnableCheckpoint`、`RunOptions.EnableCheckpoint`、
-`restore.Options.EnableCheckpoint`、`ctl.Request.CheckpointID`、
-`Runtime.ListCheckpoints/DeleteCheckpoint` 和
-`ProcessStorage.ListCheckpoints/OpenCheckpoint/DeleteCheckpoints`。在
-`Publisher.PublishWithOptions` 与 `Publisher.Close` 均成功后，可调用
-`ProcessStorage.DeletePublishedDiffCheckpoints(ctx, result, sources...)`，独立处理其错误，最后
-关闭 storage。离线元数据管理及固定版本发布都无需打开 Disk。
+SDK 使用 `Runtime.CheckpointCreate` 创建版本，`ProcessStorage.PublishDisk` 或 `Publisher.PublishFrozen` 发布冻结来源。`ListCheckpoints/OpenCheckpoint/DeleteCheckpoints` 与独立 GC 继续管理本地版本；关闭 publisher 与 storage 不删除来源。
 
 嵌入调用方可在 `LaunchSpec` 中提供不透明的 `ProcessStorage`；Checkpoint 物化会
 保留它的 manifest fetcher 与本地加密策略。`NewProcessStorageWithLocalAccess`

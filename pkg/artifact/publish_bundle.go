@@ -382,7 +382,7 @@ func (p *Publisher) publishCheckpointBundle(ctx context.Context, raw string, sco
 	// Materializing pinned DIFF versions changes E's logical contents. The
 	// snapshot must then reference that new E. Re-encode the graph in the
 	// input Bundle format when publishing to a named directory.
-	if location, ok := p.target.(*locationPublishTarget); ok && location.location != "" {
+	if location, ok := p.target.(*locationPublishTarget); ok {
 		if p.storage.cfg == nil {
 			return PublishResult{}, errors.New("publish checkpoint Bundle: manifest configuration is required")
 		}

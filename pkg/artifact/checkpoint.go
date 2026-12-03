@@ -38,6 +38,7 @@ var ErrCheckpointMemoryReadersBusy = errors.New("checkpoint has active memory re
 // ErrCheckpointMemoryReadersBusy after logical revocation; that result does not permit
 // removing Directory. Arbitrary FileSink outputs grant no cleanup rights.
 type Checkpoint struct {
+	DiskCheckpoint  string
 	Directory       string
 	SandboxID       string // producer identity, not PathID or a migration stable identity
 	SnapshotRef     string // empty for E-only
@@ -156,6 +157,9 @@ func (k *checkpointKeep) retainRoot(ctx context.Context, raw string, scope publi
 }
 
 func (k *checkpointKeep) plan(ctx context.Context, c Checkpoint) (retErr error) {
+	if c.DiskCheckpoint != "" {
+		return k.planDiskCheckpoint(ctx, c)
+	}
 	if c.SandboxRef == "" {
 		return nil
 	}
@@ -289,6 +293,9 @@ func normalizeCheckpoint(c Checkpoint) (Checkpoint, string, error) {
 // Parent validation may precede creation of an unused destination directory.
 // Management of existing versions still requires the directory to exist.
 func normalizeCheckpointSource(c Checkpoint, requireDirectory bool) (Checkpoint, string, error) {
+	if c.DiskCheckpoint != "" && (c.SandboxRef != "" || c.SnapshotRef != "") {
+		return c, "", errors.New("checkpoint source selects either E/S or one disk descriptor")
+	}
 	if (c.SandboxID == "" || c.SandboxID == "." || c.SandboxID == "..") || filepath.Base(c.SandboxID) != c.SandboxID || strings.ContainsAny(c.SandboxID, `/\\`) {
 		return c, "", errors.New("checkpoint cleanup requires producer identity")
 	}
@@ -375,7 +382,7 @@ func (s *ProcessStorage) checkpointKeepPlan(ctx context.Context, c Checkpoint) (
 	k := &checkpointKeep{p: newPublisher(s, c.RefLocations, nil, nil), directory: c.Directory, files: map[string]bool{}, aliases: map[string]string{}, resolveLocation: c.ResolveLocation}
 	for _, source := range c.Retain {
 		keep := c
-		keep.SnapshotRef, keep.SandboxRef = source.SnapshotRef, source.SandboxRef
+		keep.SnapshotRef, keep.SandboxRef, keep.DiskCheckpoint = source.SnapshotRef, source.SandboxRef, source.DiskCheckpoint
 		keep, _, err := normalizeCheckpoint(keep)
 		if err != nil {
 			return nil, fmt.Errorf("retained checkpoint: %w", err)
@@ -512,7 +519,9 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 			}
 		}
 		for _, disk := range currentSet.Disks {
-			if disk.DiffID != "" {
+			if disk.Format == "single" {
+				active["file:"+filepath.Base(disk.File)] = true
+			} else if disk.DiffID != "" {
 				active[disk.DiffID] = true
 			}
 		}
@@ -597,7 +606,15 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 				}
 				target = string(buf[:n])
 			}
-			if !snapshot.CheckpointCandidate(name, c.SandboxID, mode, target) {
+			if mode.IsRegular() && managedDiskCheckpointName(name) {
+				descriptor, err := ReadDiskCheckpoint(filepath.Join(dir, name))
+				if err != nil {
+					return err
+				}
+				if descriptor.SandboxID != c.SandboxID {
+					return errors.New("disk checkpoint differs from cleanup owner")
+				}
+			} else if !snapshot.CheckpointCandidate(name, c.SandboxID, mode, target) {
 				continue
 			}
 			if name == c.SandboxID+".snapshot" || name == c.SandboxID+".sandbox" {

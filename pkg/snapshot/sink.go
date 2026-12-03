@@ -283,7 +283,7 @@ func consumeSource(ctx context.Context, source sparse.Source) error {
 }
 
 // ---------------------------------------------------------------------------
-// IngestSink — manifest store via ingest.Ingester (--upload).
+// IngestSink — manifest store via ingest.Ingester (offline publication).
 // ---------------------------------------------------------------------------
 
 type IngestSink struct {

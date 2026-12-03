@@ -116,24 +116,14 @@ The ordinary data plane must not treat Sandbox E as memory state that can wake a
 
 ## Image-to-Sandbox-E assembly
 
-Use `export --from` to assemble E without starting a VM:
+Use `publish --from` to assemble E directly from a frozen image without a VM:
 
-```text
-sandbox-ctl export \
-  --from ./flattened.img \
-  --config sandbox.yaml \
-  --sandbox-id base \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle]
+```bash
+sandbox-ctl publish --from ./flattened.img --config sandbox.yaml --output /artifacts --json
+# Or --to-ref-location archive=file:///srv/artifacts; no directory target selects Store.
 ```
 
-Assembly requires `--config` or `SANDBOX_CONFIG` and rejects `--resume` and
-PathID. `--sandbox-id` supplies only the output alias. Explicit
-`--manifest-config` and `--ref-location` are allowed here. `--timeout` bounds
-this operation's own context, with zero disabling the limit; this differs from
-the client-only wait of [live export](runtime.md#export). Neither mode accepts
-`drop_caches` or memory-merge parameters, invokes CH snapshot, reads memfd or
-produces memory refs.
+Assembly requires explicit configuration and uses the shared directory publisher or Store without a complete intermediate .sandbox. Output has no semantic aliases; running-instance selectors, resume, checkpoint creation and memory options are invalid.
 
 Input must be a flattened `EROFS + ZIP(config.json)`, not an already wrapped `.sandbox`:
 
@@ -161,8 +151,7 @@ OpenFlattenedImage
 
 A managed parent opts into current-disk retention with `RuntimeSpec.CurrentRun`
 (or `RunOptions.CurrentRun` / `restore.Options.CurrentRun`): its `SandboxID`, unique
-parent `InstanceID`, and exact `RunID`. Checkpoint mode and a matching SandboxID
-are required. The CLI exposes the same contract:
+parent `InstanceID`, and exact `RunID`. A matching SandboxID is required; retention is independent of the checkpoint backend. The CLI exposes the same contract:
 
 ```bash
 sandbox-ctl run --config sandbox.yaml --sandbox-id demo --enable-checkpoint \
@@ -182,6 +171,8 @@ same DIFFs. Local materialized lowers and Bundle carriers retain their immutable
 identities; same-filesystem collection uses hard links. Close and failure cleanup
 may release their temporary paths. Callers without `CurrentRun` retain the
 previous temporary-data semantics.
+
+Ordinary backends use a new local description version binding actual initialized files, physical identity, capacity and parents without invented DiffID/BaseID values. Cold start, restore and BindDisk update that binding; nil CurrentRun keeps temporary semantics. After exit, use `export --state-dir DIR --run-id ID --output OUT`. It acquires the existing owner lock, rereads the exact run and exports read-only without Reset or version creation. Reset below still requires a versioned backend.
 
 `artifact.ProcessStorage.ResetCurrentDisks` is the single offline implementation;
 the CLI is a thin adapter. It acquires directory ownership, checks the exact
@@ -245,6 +236,8 @@ sandbox-ctl publish \
   --ref-location source=file:///srv/source \
   ./s1.sandbox
 ```
+
+Anonymous directories use `publish --output DIR` and keep basenames in public references and reports. They share the named-location protocol: O_EXCL creation at the final content path, Close followed by reopened validation, and bounded verification of an existing concurrent target. Failure removes only an incomplete file still owned by that call. No target link/rename/semantic aliases or complete payload/memory-carrier staging is used. Committed dependencies may remain after later failure; this is not an fsync-level graph transaction. Generated directory sources may need an identity pass; Store publication adds no tarstream identity prepass.
 
 <a id="reference-rewriting"></a>
 
@@ -334,13 +327,13 @@ newline. An output write failure is a command failure.
 Sandbox E:
 
 ```json
-{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
+{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":[]}
 ```
 
 Snapshot S:
 
 ```json
-{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
+{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":[]}
 ```
 
 `refs:true` supplies every applicable complete reference set. `sandboxRefs`
@@ -366,24 +359,12 @@ without `refs`, validates it under the old rules, then normalizes it to
 compatibility branch. Null/wrong-type `refs`, duplicate or unknown fields,
 role mismatches and trailing output remain errors.
 
-The same report contract applies to `export --upload --json`, including live E,
-assembled E and selected-disk upload. Local `export --output` and every
-`snapshot` command retain their existing JSON and default output. Publish's
-default full root ref, E upload's default bare Manifest key and selected-disk
-upload's default bare DiskV1 remain unchanged.
+`publish --disk NAME --json SOURCE` returns `disk: DiskV1` plus `refs`, `diskRefs` and `removedRefs`, including anonymous `--output` targets. Local Disk refs retain basenames and identity selectors. Descriptor loading resolves them relative to the descriptor directory for internal reads without rewriting public output. Fully retained graphs need no Store connection or directory creation. Selecting a disk from S reads configuration and selected disk layers only, excluding memory and other disk payloads.
 
-Selected-disk `export --source-ref REF --disk NAME --upload --json` returns
-`disk: DiskV1` together with `refs:true`, `diskRefs` and `removedRefs`, including
-the `--to-ref-location` variant. `diskRefs` contains the final `disk.base` and
-all `disk.base_from_refs`, sorted and deduplicated. There is no `diskRef` field;
-capacity and layer order remain in `disk`. Only the selected disk participates
-in its difference: lookup S/E roots, unrelated disks and memory are excluded.
-`--output`, with or without `--json`, still returns a bare DiskV1. Consumers of
-the former bare single-disk `--upload --json` must read the new `disk` field.
+Ordinary single-disk export returns bare DiskV1, up to 1 MiB; single-disk publish returns the report envelope. Extract `disk` and save the descriptor in the output directory for bind. Anonymous E/S reports use `DecodeDirectoryPublishReport`; remote/token validation retains its original domain constraints.
 
 `removedRefs` is the original topology minus the retained final topology within
-the operation's existing parsing boundary. It includes old roots and known local
-or remote disk/memory refs that leave that topology. Original config fields and
+the operation's existing parsing boundary. It includes only genuinely bound named-location or Manifest Store sources that leave the final topology. Private local file refs, local Bundle selectors, checkpoint IDs and unknown lookup bindings are excluded. Original config fields and
 native lower lists are recorded before mutation. Final adopted and reused refs
 count even when no object is written; a ref still used by another device or
 output chain is excluded. Ordinary publication, replacement, all three reduction
@@ -422,8 +403,7 @@ retention and garbage collection remain their owners' responsibilities.
 
 The library retains `PublishResult.Role`/`Ref`, the paired `SandboxRef`, complete
 scoped reference sets and the known difference; `result.Report()` produces the
-safe public `PublishReport`. `ExportDisk(ctx, req)` still returns DiskV1;
-`ExportDiskWithReport(ctx, req)` returns the same final DiskV1 and its report
+safe public `PublishReport`. `ProcessStorage.PublishDisk(ctx, PublishDiskRequest)` returns the final DiskV1 and its report
 metadata from one export, with `Report()` providing the public disk report.
 Image-only `PublishSource(ctx, RoleImage, source)` callers are unchanged. For an
 already assembled Snapshot, the caller supplies its known final E:

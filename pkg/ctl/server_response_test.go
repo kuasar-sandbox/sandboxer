@@ -49,7 +49,7 @@ func TestSnapshotAfterWriteRunsAfterFramedResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := WriteMessage(conn, Request{Type: TypeSnapshotRequest}); err != nil {
+	if err := WriteMessage(conn, Request{Type: TypeSnapshotRequest, OutDir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -218,7 +218,7 @@ func TestCaptureServerContinuesExportAfterDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := WriteMessage(conn, Request{Type: TypeExportRequest}); err != nil {
+	if err := WriteMessage(conn, Request{Type: TypeExportRequest, OutDir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -262,7 +262,7 @@ func TestCaptureServerPreservesErrorAndTerminalContinuation(t *testing.T) {
 			}
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(time.Second))
-			if err := WriteMessage(conn, Request{Type: kind}); err != nil {
+			if err := WriteMessage(conn, Request{Type: kind, OutDir: t.TempDir()}); err != nil {
 				t.Fatal(err)
 			}
 			var response Response

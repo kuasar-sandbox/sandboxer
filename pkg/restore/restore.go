@@ -68,7 +68,7 @@ type Options struct {
 	SnapshotRef         string                 // canonical portable root ref; empty for a node-local file
 	HostCfg             *config.SandboxConfig  // host yaml: TAP, blk1.diff, etc.
 	HostPresence        config.FieldPresence   // explicit host YAML fields for restore ownership checks
-	ManifestCfg         *config.ManifestConfig // for snapshot --upload from a restored sandbox
+	ManifestCfg         *config.ManifestConfig // storage settings for capture from a restored sandbox
 	Fetcher             fetch.Fetcher          // required when any URI is manifest://; caller owns lifecycle
 	CustomerKeyFn       ingest.CustomerKeyFunc // process-fixed key used by later snapshot upload
 	LocalCodec          tarstream.Codec        // nil when crypto.local=off
@@ -269,12 +269,15 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		return -1, fmt.Errorf("Sandbox source binding: %w", err)
 	}
 
-	if opts.EnableCheckpoint {
+	if opts.EnableCheckpoint || opts.CurrentRun != nil {
 		bases, err := c0.Checkpointed(sandboxSource.PortableRef)
 		if err != nil {
 			return -1, err
 		}
 		opts.checkpointPlan, err = sandbox.PrepareCheckpointDiskPlan(&snapCfg, bases, filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), opts.checkpointReopen)
+		if opts.checkpointPlan != nil {
+			opts.checkpointPlan.Ordinary = !opts.EnableCheckpoint
+		}
 		if err != nil {
 			return -1, err
 		}
@@ -579,8 +582,8 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		}
 	}()
 	if opts.CurrentRun != nil {
-		if !opts.EnableCheckpoint || opts.CurrentRun.SandboxID != opts.SandboxID {
-			return -1, errors.New("current disk retention requires checkpoint mode and matching sandbox identity")
+		if opts.CurrentRun.SandboxID != opts.SandboxID {
+			return -1, errors.New("current disk retention requires matching sandbox identity")
 		}
 		storage, err := opts.borrowStorage()
 		if err != nil {
@@ -599,6 +602,18 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		}
 		provenance := sandbox.RunOptions{SourceBinding: &sandbox.RunSourceBinding{SandboxRef: sandboxSource.PortableRef, RuntimeRef: sandboxSource.RuntimeRef, RelativeDir: sandboxSource.RelativeDir, BundleSource: firstBundleSource(sandboxSource.bundleSource, bundleSource)}, BundleReader: firstBundleReader(sandboxSource.bundleReader, root.bundleReader), BundleFetcher: firstBundleFetcher(sandboxSource.bundleFetcher, root.bundleFetcher), Fetcher: opts.Fetcher}
 		err = sandbox.RetainCurrentDiskPlan(ctx, storage, opts.checkpointOwner, opts.CurrentRun, &snapCfg, c0, sandboxSource.PortableRef, opts.checkpointPlan, capacities, opts.RefLocations, provenance)
+		if err == nil && !opts.EnableCheckpoint {
+			for _, d := range disks {
+				if d.Cow != nil {
+					if e := d.Cow.WaitMaterialized(ctx); e != nil {
+						err = errors.Join(err, e)
+					}
+				}
+			}
+			if err == nil {
+				err = storage.SealCurrentDisks(opts.checkpointOwner, *opts.CurrentRun)
+			}
+		}
 		err = errors.Join(err, storage.Close())
 		if err != nil {
 			return -1, err
@@ -943,7 +958,9 @@ func reconstructDisk(ctx context.Context, opts Options, diffCustomerKey [32]byte
 		found := false
 		for _, binding := range opts.checkpointPlan.Disks {
 			if binding.Path == diffPath {
-				cowOptions = append(cowOptions, diffstore.WithCheckpoint(binding.DiffID, binding.BaseID))
+				if !opts.checkpointPlan.Ordinary {
+					cowOptions = append(cowOptions, diffstore.WithCheckpoint(binding.DiffID, binding.BaseID))
+				}
 				found = true
 				break
 			}
@@ -1461,7 +1478,9 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 			found := false
 			for _, binding := range opts.checkpointPlan.Disks {
 				if binding.Path == diffPath {
-					cowOptions = append(cowOptions, diffstore.WithCheckpoint(binding.DiffID, binding.BaseID))
+					if !opts.checkpointPlan.Ordinary {
+						cowOptions = append(cowOptions, diffstore.WithCheckpoint(binding.DiffID, binding.BaseID))
+					}
 					found = true
 					break
 				}

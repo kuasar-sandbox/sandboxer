@@ -115,8 +115,8 @@ type DiskDiff struct {
 }
 
 // Outputs describes what was produced. Refs are scheme-tagged
-// (scheme-qualified file ref | manifest://<key>); Path is the local file (file mode
-// only, "" for upload). The handler maps these into the ctl.Response.
+// (scheme-qualified file reference). Path is the local carrier. The handler
+// maps these into ctl.Response.
 type Outputs struct {
 	SnapshotRef  string
 	SnapshotPath string
@@ -126,9 +126,10 @@ type Outputs struct {
 	MemorySize uint64
 	// MemoryResident is explicit logical memory coverage (Data plus Zero),
 	// not physical residency or encoded payload bytes.
-	MemoryResident   uint64
-	WallclockPauseMs int64
-	WallclockDumpMs  int64
+	MemoryResident    uint64
+	WallclockFrozenMs int64 // VM pause completion through resume or capture completion.
+	WallclockPauseMs  int64
+	WallclockDumpMs   int64
 }
 
 // Take runs the snapshot sequence and streams Sandbox E plus Snapshot S through
@@ -138,7 +139,7 @@ type Outputs struct {
 // pointing to E.
 //
 // Caller responsibility: create/remove StagingDir and transfer ownership of a
-// sink (FileSink for --output, IngestSink for --upload, or BundleSink). Take
+// sink (FileSink or BundleSink for ordinary capture). Take
 // closes it on every return path.
 func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr error) {
 	frozenCommitted := false
@@ -466,6 +467,7 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 		resumed = true
 	}
 
+	out.WallclockFrozenMs = time.Since(pausedAt).Milliseconds()
 	out.WallclockPauseMs = pausedAt.Sub(pauseStart).Milliseconds()
 	out.WallclockDumpMs = dumpEnd.Sub(dumpStart).Milliseconds()
 	logf("snapshot: sandbox=%s snapshot=%s memory_resident=%d", out.SandboxRef, out.SnapshotRef, out.MemoryResident)

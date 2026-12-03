@@ -46,16 +46,22 @@ const memoryRetirementResponseTimeout = 5 * time.Second
 // frozen-RAM obligation. Admission and preparation share it; file encoding does
 // not select a different lifecycle.
 func checkpointMemoryRetention(req ctl.Request, opts RunOptions) (bool, error) {
-	if !checkpointMemoryRetentionSupported(opts) || req.CheckpointID == "" || req.ResumeAfter {
+	if req.CheckpointID == "" {
 		return false, nil
+	}
+	if req.ResumeAfter {
+		return false, errors.New("memory checkpoint cannot resume")
+	}
+	if !checkpointMemoryRetentionSupported(opts) {
+		return false, errors.New("memory checkpoint requires retained memory holder capability")
 	}
 	if _, err := req.SnapshotMode(); err != nil {
 		return false, err
 	}
 	if opts.CurrentRun != nil {
 		if req.HostRetirement == nil {
-			return false, nil
-		} // older host: preserve synchronous capture
+			return false, errors.New("managed memory checkpoint requires a host retirement permit")
+		}
 		p := req.HostRetirement
 		if err := p.Validate(); err != nil {
 			return false, err

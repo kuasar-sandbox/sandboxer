@@ -17,6 +17,9 @@ import (
 )
 
 func checkpointCmd(args []string) int {
+	if len(args) > 0 && args[0] == "create" {
+		return captureCommand("checkpoint create", args[1:])
+	}
 	if len(args) > 0 && args[0] == "gc" {
 		return checkpointGCCmd(args[1:])
 	}
@@ -130,7 +133,7 @@ func checkpointCmd(args []string) int {
 		if socket != "" {
 			err = ctl.DeleteCheckpoints(ctx, socket, "", refs, sources)
 		} else {
-			c := artifact.Checkpoint{Directory: *directory, SandboxID: *producer, SnapshotRef: sources.SnapshotRef, SandboxRef: sources.SandboxRef, Retain: sources.Retain, RefLocations: sources.RefLocations}
+			c := artifact.Checkpoint{Directory: *directory, SandboxID: *producer, DiskCheckpoint: sources.DiskCheckpoint, SnapshotRef: sources.SnapshotRef, SandboxRef: sources.SandboxRef, Retain: sources.Retain, RefLocations: sources.RefLocations}
 			err = storage.DeleteCheckpoints(ctx, c, refs, nil)
 		}
 		if err != nil {

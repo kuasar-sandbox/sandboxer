@@ -32,7 +32,7 @@ class SnapshotTickTests(unittest.TestCase):
             end = re.search(r"(?m)" + sample, source[begin:])
             self.assertIsNotNone(end)
             sequence = source[begin:begin + end.end()]
-            helpers = function(source, "last_tick")
+            helpers = (ROOT / "test/e2e/lib/capture_publish.sh").read_text() + "\n" + function(source, "last_tick")
             if "snapshot_upload" in sequence:
                 helpers += "\n" + function(source, "snapshot_upload")
                 use = next(line for line in source.splitlines() if "wait_tick " in line and f"{counter} + 3" in line)
@@ -42,7 +42,18 @@ class SnapshotTickTests(unittest.TestCase):
             with self.subTest(case=name, snapshot=ordinal), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 binary = work / "sandbox-ctl"
-                binary.write_text('#!/bin/bash\nprintf "TICK 17 DISK blk0=TICK00000000 NONCE=%s\\n" "$TEST_NONCE" >> "$TEST_LOG"\nprintf "%064d\\n" 1\n')
+                binary.write_text('''#!/bin/bash
+case "$1" in
+ snapshot)
+   printf "TICK 17 DISK blk0=TICK00000000 NONCE=%s\\n" "$TEST_NONCE" >> "$TEST_LOG"
+   printf '{"snapshotRef":"file://capture.snapshot","sandboxRef":"file://capture.sandbox"}\\n'
+   ;;
+ publish)
+   printf '{"snapshotRef":"manifest://%064d@runtime:runtime.bundle:digest:%064d","sandboxRef":"manifest://%064d"}\\n' 1 2 3
+   ;;
+ *) exit 1 ;;
+esac
+''')
                 binary.chmod(0o755)
                 setup = r'''
 WORK=$TEST_WORK; BIN=$WORK; OUT=$WORK; RUN_ROOT=$WORK/run

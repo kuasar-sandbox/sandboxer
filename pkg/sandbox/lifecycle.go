@@ -264,8 +264,11 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		}
 	}
 	baseDir := DefaultBaseDir(opts.BaseRoot, pathID)
-	if opts.EnableCheckpoint && opts.checkpointPlan == nil {
+	if (opts.EnableCheckpoint || opts.CurrentRun != nil) && opts.checkpointPlan == nil {
 		opts.checkpointPlan, err = PrepareCheckpointDiskPlan(opts.Cfg, nil, filepath.Join(baseDir, "checkpoint"), nil)
+		if opts.checkpointPlan != nil {
+			opts.checkpointPlan.Ordinary = !opts.EnableCheckpoint
+		}
 		if err != nil {
 			return -1, err
 		}
@@ -1073,7 +1076,7 @@ type SnapshotHandler struct {
 	PortableConfig        *config.PortableSandboxConfig
 	SourceBinding         *RunSourceBinding
 	MemoryBinding         *MemorySourceBinding
-	ManifestCfg           *config.ManifestConfig // required for --upload; the Ingester is built lazily per snapshot
+	ManifestCfg           *config.ManifestConfig // storage settings for local/bundle capture
 	Fetcher               fetch.Fetcher
 	BundleReader          *manifestbundle.Reader
 	BundleFetcher         *manifestbundle.ManifestFetcher
@@ -1171,6 +1174,12 @@ func (h *SnapshotHandler) handle(req ctl.Request, cgroupPath string, chExited <-
 	return h.handleContext(h.Context, req, cgroupPath, chExited)
 }
 func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cgroupPath string, chExited <-chan struct{}) (resp ctl.Response, err error) {
+	if req.Type == "" {
+		req.Type = ctl.TypeSnapshotRequest
+	}
+	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return resp, err
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1206,10 +1215,7 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 		}
 	}
 	resp, err = handleSnapshotRequest(ctx, req, opts, h.Memfd, h.Disks, h.Servers, h.CHSock, h.RunDir, cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
-	if errors.Is(err, snapshot.ErrFrozenMemoryGeometry) && !errors.Is(err, errMemorySaveAbortPending) && !isTerminalCaptureError(err) {
-		opts.memoryAsyncDisabled = true
-		return handleSnapshotRequest(ctx, req, opts, h.Memfd, h.Disks, h.Servers, h.CHSock, h.RunDir, cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
-	}
+
 	return resp, err
 }
 
@@ -1222,6 +1228,12 @@ func (h *SnapshotHandler) handleExport(req ctl.Request, cgroupPath string, chExi
 	return h.handleExportContext(h.Context, req, cgroupPath, chExited)
 }
 func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Request, cgroupPath string, chExited <-chan struct{}) (resp ctl.Response, err error) {
+	if req.Type == "" {
+		req.Type = ctl.TypeExportRequest
+	}
+	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return resp, err
+	}
 	if err := h.capture.begin(); err != nil {
 		return ctl.Response{}, err
 	}
@@ -1229,7 +1241,7 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 		h.capture.finish(resp.AfterWrite != nil || resp.BeforeWrite != nil || (err == nil && !req.ResumeAfter) || isTerminalCaptureError(err))
 	}()
 	opts := RunOptions{
-		runtime:      h.runtime,
+		runtime: h.runtime, CurrentRun: h.CurrentRun,
 		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint,
 		memoryLayout: h.MemoryLayout,
 		Cfg:          h.Cfg, PortableConfig: h.PortableConfig, SourceBinding: h.SourceBinding, MemoryBinding: h.MemoryBinding,
@@ -1266,9 +1278,18 @@ func handleExportRequest(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	wantReferences := req.Type == ctl.TypeExportReportRequest
-	if wantReferences && (!req.Upload || req.OutDir != "" || req.CheckpointID != "") {
-		return ctl.Response{}, errors.New("export reference report requires upload without a local checkpoint")
+	wantReferences := false
+
+	if req.Type == "" {
+		req.Type = ctl.TypeExportRequest
+	}
+	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return resp, err
+	}
+	if req.DiskName != "" {
+		if _, err := selectedCaptureDisk(opts, disks, req.DiskName); err != nil {
+			return resp, err
+		}
 	}
 	req, err = prepareNamedCapture(req, opts, disks)
 	if err != nil {
@@ -1300,18 +1321,11 @@ func handleExportRequest(
 	if len(disks) != 1+len(opts.PortableConfig.Boot.Disks) {
 		return ctl.Response{}, fmt.Errorf("export: runtime disk count %d does not match C0 disk count %d", len(disks), 1+len(opts.PortableConfig.Boot.Disks))
 	}
-	if req.Upload && req.OutDir != "" {
-		return ctl.Response{}, errors.New("--output and --upload are mutually exclusive")
+
+	if req.OutDir == "" {
+		return ctl.Response{}, errors.New("capture requires an output directory")
 	}
-	if !req.Upload && req.OutDir == "" {
-		return ctl.Response{}, errors.New("--output and --upload are mutually exclusive; one is required")
-	}
-	if req.Upload && req.Mode != "" {
-		return ctl.Response{}, errors.New("--upload and explicit --mode are mutually exclusive")
-	}
-	if req.Upload && (opts.ManifestCfg == nil || opts.ManifestCfg.Store.Endpoint == "") {
-		return ctl.Response{}, errors.New("export upload requires manifest store configuration")
-	}
+
 	if mode == ctl.SnapshotModeBundle && opts.ManifestCfg == nil {
 		return ctl.Response{}, errors.New("export Bundle mode requires manifest configuration")
 	}
@@ -1324,12 +1338,15 @@ func handleExportRequest(
 	if reattachMUX == nil && (req.ResumeAfter || chProcess == nil) {
 		return ctl.Response{}, errors.New("export: stdio MUX re-attach is unavailable and capture recovery cannot be guaranteed")
 	}
-	if !req.Upload {
-		if err := ensureSnapshotDir(req.OutDir); err != nil {
-			return ctl.Response{}, fmt.Errorf("export output directory: %w", err)
-		}
+
+	if err := ensureSnapshotDir(req.OutDir); err != nil {
+		return ctl.Response{}, fmt.Errorf("export output directory: %w", err)
 	}
+
 	for i := range disks {
+		if req.DiskName != "" && (i == 0 || opts.PortableConfig.Boot.Disks[i-1].Name != req.DiskName) {
+			continue
+		}
 		if i > 0 && opts.PortableConfig != nil && i <= len(opts.PortableConfig.Boot.Disks) && opts.PortableConfig.Boot.Disks[i-1].Unbound() && disks[i].Slot && disks[i].SnapshotView == nil {
 			continue
 		}
@@ -1338,30 +1355,12 @@ func handleExportRequest(
 		}
 	}
 
-	sourceGuard, err := protectCaptureParents(ctx, opts, false)
-	if err != nil {
-		return ctl.Response{}, err
-	}
-	if sourceGuard != nil {
-		defer func() { err = errors.Join(err, sourceGuard.Close()) }()
-	}
+	var diffs []snapshot.DiskDiff
+	var captureC0 *config.PortableSandboxConfig
+	var parentRef string
 	var beforeRefs []string
-	var recordOriginal func(string)
-	if wantReferences {
-		recordOriginal = func(raw string) { beforeRefs = append(beforeRefs, raw) }
-	}
-	opts, diffs, diskMerged, mergeBaseOpener, err := prepareCheckpointDisks(ctx, opts, disks, recordOriginal)
-	if err != nil {
-		return ctl.Response{}, fmt.Errorf("export: checkpoint disks: %w", err)
-	}
-	prospectiveParentRef := ""
-	if opts.SourceBinding != nil {
-		prospectiveParentRef = opts.SourceBinding.SandboxRef
-	}
-	if err := validateNamedCaptureGraph(req.CheckpointID, opts.PortableConfig, prospectiveParentRef, diskMerged); err != nil {
-		return ctl.Response{}, fmt.Errorf("export: prospective C1: %w", err)
-	}
-
+	var mergeBaseOpener snapshot.MergeBaseOpener
+	var frozenCapture func(context.Context) (*snapshot.SandboxOutput, error)
 	var (
 		sink                  snapshot.ArtifactSink
 		bundleSink            *snapshot.BundleSink
@@ -1370,89 +1369,110 @@ func handleExportRequest(
 		sinkOpen              bool
 		dependencyPlanOpen    bool
 	)
-	defer func() {
-		if sinkOpen {
-			err = errors.Join(err, sink.Close())
-		}
-	}()
-	defer func() {
-		if dependencyPlanOpen {
-			err = errors.Join(err, dependencyPlan.Close())
-		}
-	}()
-	if mode == ctl.SnapshotModeBundle {
-		admission, admissionErr := opts.ManifestCfg.WriteAdmission(ctx)
-		if admissionErr != nil {
-			return ctl.Response{}, fmt.Errorf("export Bundle admission: %w", admissionErr)
-		}
-		plan, planErr := prepareSnapshotBundlePlan(ctx, opts, nil, diskMerged, req.OutDir, admission)
-		if planErr != nil {
-			return ctl.Response{}, planErr
-		}
-		dependencyPlan = plan
-		dependencyPlanOpen = true
-		bundleSink, err = snapshot.NewPlannedBundleSink(req.OutDir, opts.SandboxID,
-			opts.ManifestCfg, opts.CustomerKeyFn, admission, plan.Refs(), logf)
+
+	if req.DiskName == "" {
+		sourceGuard, err := protectCaptureParents(ctx, opts, false)
 		if err != nil {
 			return ctl.Response{}, err
 		}
-		sink = bundleSink
-		sinkOpen = true
-	} else {
-		if req.Upload {
-			if opts.CustomerKeyFn == nil {
-				return ctl.Response{}, errors.New("export ingester customer key resolver is unavailable")
+		if sourceGuard != nil {
+			defer func() { err = errors.Join(err, sourceGuard.Close()) }()
+		}
+		var recordOriginal func(string)
+		if wantReferences {
+			recordOriginal = func(raw string) { beforeRefs = append(beforeRefs, raw) }
+		}
+		var diskMerged []bool
+		opts, diffs, diskMerged, mergeBaseOpener, err = prepareCheckpointDisks(ctx, opts, disks, recordOriginal)
+		if err != nil {
+			return ctl.Response{}, fmt.Errorf("export: checkpoint disks: %w", err)
+		}
+		prospectiveParentRef := ""
+		if opts.SourceBinding != nil {
+			prospectiveParentRef = opts.SourceBinding.SandboxRef
+		}
+		if err := validateNamedCaptureGraph(req.CheckpointID, opts.PortableConfig, prospectiveParentRef, diskMerged); err != nil {
+			return ctl.Response{}, fmt.Errorf("export: prospective C1: %w", err)
+		}
+
+		defer func() {
+			if sinkOpen {
+				err = errors.Join(err, sink.Close())
 			}
-			if _, err := opts.CustomerKeyFn(); err != nil {
-				return ctl.Response{}, fmt.Errorf("export ingester customer key: %w", err)
+		}()
+		defer func() {
+			if dependencyPlanOpen {
+				err = errors.Join(err, dependencyPlan.Close())
 			}
-			ing, ingestErr := opts.ManifestCfg.NewIngester(opts.CustomerKeyFn, nil)
-			if ingestErr != nil {
-				return ctl.Response{}, fmt.Errorf("export ingester: %w", ingestErr)
+		}()
+		if mode == ctl.SnapshotModeBundle {
+			admission, admissionErr := opts.ManifestCfg.WriteAdmission(ctx)
+			if admissionErr != nil {
+				return ctl.Response{}, fmt.Errorf("export Bundle admission: %w", admissionErr)
 			}
-			sink = snapshot.NewIngestSink(ing, logf)
+			plan, planErr := prepareSnapshotBundlePlan(ctx, opts, nil, diskMerged, req.OutDir, admission)
+			if planErr != nil {
+				return ctl.Response{}, planErr
+			}
+			dependencyPlan = plan
+			dependencyPlanOpen = true
+			bundleSink, err = snapshot.NewPlannedBundleSink(req.OutDir, opts.SandboxID,
+				opts.ManifestCfg, opts.CustomerKeyFn, admission, plan.Refs(), logf)
+			if err != nil {
+				return ctl.Response{}, err
+			}
+			sink = bundleSink
+			sinkOpen = true
 		} else {
+
 			sink = snapshot.NewFileSink(req.OutDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, logf)
+
+			sinkOpen = true
+			dependencyPlan, err = prepareSnapshotDependencyPlan(ctx, opts, nil, diskMerged, req.OutDir, store.WriteAdmission{}, false, wantReferences)
+			if err != nil {
+				return ctl.Response{}, err
+			}
+			dependencyPlanOpen = true
 		}
-		sinkOpen = true
-		dependencyPlan, err = prepareSnapshotDependencyPlan(ctx, opts, nil, diskMerged, req.OutDir, store.WriteAdmission{}, false, wantReferences)
-		if err != nil {
-			return ctl.Response{}, err
+		if wantReferences {
+			beforeRefs = append(beforeRefs, dependencyPlan.beforeRefs...)
 		}
-		dependencyPlanOpen = true
-	}
-	if wantReferences {
-		beforeRefs = append(beforeRefs, dependencyPlan.beforeRefs...)
-	}
-	if bundleSink != nil {
-		bundleRefReplacements, err = dependencyPlan.Ingest(ctx, bundleSink, logf)
+		if bundleSink != nil {
+			bundleRefReplacements, err = dependencyPlan.Ingest(ctx, bundleSink, logf)
+		} else {
+			bundleRefReplacements, err = dependencyPlan.Emit(ctx, sink, logf)
+		}
+		planCloseErr := dependencyPlan.Close()
+		dependencyPlanOpen = false
+		if err != nil || planCloseErr != nil {
+			return ctl.Response{}, fmt.Errorf("export dependencies: %w", errors.Join(err, planCloseErr))
+		}
+		parentRef = ""
+		if opts.SourceBinding != nil {
+			parentRef = opts.SourceBinding.SandboxRef
+		}
+		captureC0 = opts.PortableConfig
+		if len(bundleRefReplacements) != 0 {
+			captureC0, err = captureC0.RewriteDiskArtifactRefs(bundleRefReplacements)
+			if err != nil {
+				return ctl.Response{}, fmt.Errorf("export dependency ref rewrite: %w", err)
+			}
+			if replacement := bundleRefReplacements[parentRef]; replacement != "" {
+				parentRef = replacement
+			}
+		}
+		if wantReferences {
+			// Validate known report identities before quiescing the guest. The final
+			// Store root has the same canonical fixed-size identity as this preview.
+			if _, err := exportReferenceMetadata("manifest://"+strings.Repeat("0", 64), captureC0, beforeRefs); err != nil {
+				return ctl.Response{}, fmt.Errorf("export reference preflight: %w", err)
+			}
+		}
+
 	} else {
-		bundleRefReplacements, err = dependencyPlan.Emit(ctx, sink, logf)
-	}
-	planCloseErr := dependencyPlan.Close()
-	dependencyPlanOpen = false
-	if err != nil || planCloseErr != nil {
-		return ctl.Response{}, fmt.Errorf("export dependencies: %w", errors.Join(err, planCloseErr))
-	}
-	parentRef := ""
-	if opts.SourceBinding != nil {
-		parentRef = opts.SourceBinding.SandboxRef
-	}
-	captureC0 := opts.PortableConfig
-	if len(bundleRefReplacements) != 0 {
-		captureC0, err = captureC0.RewriteDiskArtifactRefs(bundleRefReplacements)
+		frozenCapture, diffs, err = prepareSelectedCapture(ctx, req, opts, disks)
 		if err != nil {
-			return ctl.Response{}, fmt.Errorf("export dependency ref rewrite: %w", err)
-		}
-		if replacement := bundleRefReplacements[parentRef]; replacement != "" {
-			parentRef = replacement
-		}
-	}
-	if wantReferences {
-		// Validate known report identities before quiescing the guest. The final
-		// Store root has the same canonical fixed-size identity as this preview.
-		if _, err := exportReferenceMetadata("manifest://"+strings.Repeat("0", 64), captureC0, beforeRefs); err != nil {
-			return ctl.Response{}, fmt.Errorf("export reference preflight: %w", err)
+			return resp, err
 		}
 	}
 
@@ -1476,7 +1496,7 @@ func handleExportRequest(
 		}
 	}
 	defer func() {
-		if err == nil && !req.ResumeAfter {
+		if (err == nil || resp.AfterWrite != nil) && !req.ResumeAfter {
 			return
 		}
 		releaseMemoryBarrier()
@@ -1486,7 +1506,7 @@ func handleExportRequest(
 		return ctl.Response{}, fmt.Errorf("export: lift VMM memory.high: %w", err)
 	}
 	defer func() {
-		if err == nil && !req.ResumeAfter {
+		if (err == nil || resp.AfterWrite != nil) && !req.ResumeAfter {
 			return
 		}
 		_, restoreErr := restoreVMMMemoryHigh(cgroupPath, previousMemoryHigh)
@@ -1511,7 +1531,7 @@ func handleExportRequest(
 			if forwarderNeedsAbort {
 				forwarder.AbortAndDrain()
 			}
-			if !recoveryTerminated && (err != nil || req.ResumeAfter) {
+			if !recoveryTerminated && !isTerminalCaptureError(err) && (err != nil || req.ResumeAfter) {
 				forwarder.Resume()
 			}
 		}()
@@ -1522,7 +1542,7 @@ func handleExportRequest(
 			return ctl.Response{}, fmt.Errorf("export: drain pinger before quiesce: %w", pauseErr)
 		}
 		defer func() {
-			if !recoveryTerminated && (err != nil || req.ResumeAfter) {
+			if !recoveryTerminated && !isTerminalCaptureError(err) && (err != nil || req.ResumeAfter) {
 				pinger.Resume()
 			}
 		}()
@@ -1574,27 +1594,34 @@ func handleExportRequest(
 	}
 	sinkOpen = false // snapshot.Export owns and closes the sink on every path.
 	out, err := snapshot.Export(ctx, snapshot.ExportSources{
-		CheckpointID: req.CheckpointID,
-		SandboxID:    opts.SandboxID, APISock: chSock, CHApiDeadline: opts.Cfg.CHApiDeadline(),
+		CheckpointID: req.CheckpointID, FrozenCapture: frozenCapture,
+		SandboxID: opts.SandboxID, APISock: chSock, CHApiDeadline: opts.Cfg.CHApiDeadline(),
 		PortableConfig: captureC0, ParentSandboxRef: parentRef,
 		Diffs: diffs, Quiescer: &allQuiescer{servers: servers}, Logf: logf,
 		LocalCodec: opts.LocalCodec, LocalRequired: opts.LocalRequired, MergeBaseOpener: mergeBaseOpener,
 	}, sink, req.ResumeAfter)
 	if err != nil {
+		if errors.Is(err, snapshot.ErrCaptureCommitted) && !req.ResumeAfter {
+			resp.AfterWrite = sync.OnceFunc(func() {
+				opts.runtime.markPhysicalRetirement()
+				go destroyAfterSnapshot(chSock, chProcess, memoryHighLock, releaseMemoryBarrier, chExited, opts.Cfg.CHApiDeadline(), logf)
+			})
+			return resp, &terminalCaptureError{err: err}
+		}
 		return ctl.Response{}, errors.Join(err, failRecovery(reattach("failed export")))
 	}
+
 	if req.ResumeAfter {
 		if reattachErr := reattach("resumed export"); reattachErr != nil {
 			return ctl.Response{}, failRecovery(reattachErr)
 		}
 	}
-	if err := context.Cause(ctx); err != nil {
-		return ctl.Response{}, err
-	}
 	resp = ctl.Response{
 		SandboxRef: out.SandboxRef, SandboxPath: out.SandboxPath,
+		DiskPath: out.DiskPath, DiskCheckpointPath: out.DiskCheckpointPath,
 		DiskRefs: out.DataRefs, DiskPaths: out.DataPaths,
-		WallclockPauseMs: out.WallclockPauseMs, WallclockDumpMs: out.WallclockDumpMs,
+		WallclockFrozenMs: out.WallclockFrozenMs,
+		WallclockPauseMs:  out.WallclockPauseMs, WallclockDumpMs: out.WallclockDumpMs,
 	}
 	if parsed, parseErr := manifest.ParseRef(out.SandboxRef); parseErr == nil && parsed.Scheme == manifest.RefSchemeManifest {
 		resp.SandboxManifestKey = parsed.Path
@@ -1610,6 +1637,9 @@ func handleExportRequest(
 		if err != nil {
 			return resp, fmt.Errorf("export reference report: %w", err)
 		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return resp, err
 	}
 	return resp, nil
 }
@@ -1631,9 +1661,8 @@ func exportReferenceMetadata(root string, cfg *config.PortableSandboxConfig, bef
 
 // handleSnapshotRequest executes one snapshot_request received via
 // ctl.sock. Wraps pkg/snapshot.Take with the runtime state
-// owned by Run. Upload mode opens a fresh manifest.IngesterCloser
-// here (per request) so the snapshot write path never shares a
-// connection pool with the long-lived disk read path.
+// owned by Run. Ordinary capture and explicit checkpoint creation share the
+// freeze barrier while retaining separate output and retirement contracts.
 func handleSnapshotRequest(
 	ctx context.Context,
 	req ctl.Request,
@@ -1654,6 +1683,12 @@ func handleSnapshotRequest(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if req.Type == "" {
+		req.Type = ctl.TypeSnapshotRequest
+	}
+	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return resp, err
+	}
 	req, err = prepareNamedCapture(req, opts, disks)
 	if err != nil {
 		return ctl.Response{}, err
@@ -1673,20 +1708,12 @@ func handleSnapshotRequest(
 	if opts.PortableConfig == nil {
 		return ctl.Response{}, fmt.Errorf("snapshot: immutable C0 is unavailable")
 	}
-	if req.Upload && (opts.ManifestCfg == nil || opts.ManifestCfg.Store.Endpoint == "") {
-		return ctl.Response{}, fmt.Errorf("upload mode requires --manifest-config or MANIFEST_CONFIG (manifest store endpoints)")
-	}
-	if req.Upload && req.OutDir != "" {
-		return ctl.Response{}, fmt.Errorf("--output and --upload are mutually exclusive")
-	}
-	if req.Upload && req.Mode != "" {
-		return ctl.Response{}, fmt.Errorf("--upload and explicit --mode are mutually exclusive")
-	}
+
 	if snapshotMode == ctl.SnapshotModeBundle && opts.ManifestCfg == nil {
 		return ctl.Response{}, fmt.Errorf("bundle mode requires --manifest-config or MANIFEST_CONFIG")
 	}
-	if !req.Upload && req.OutDir == "" {
-		return ctl.Response{}, fmt.Errorf("--output and --upload are mutually exclusive; one is required")
+	if req.OutDir == "" {
+		return ctl.Response{}, fmt.Errorf("capture requires an output directory")
 	}
 	if opts.Cfg == nil {
 		return ctl.Response{}, errors.New("snapshot: runtime host configuration is unavailable")
@@ -1718,11 +1745,11 @@ func handleSnapshotRequest(
 		return ctl.Response{}, fmt.Errorf("snapshot staging directory: %w", err)
 	}
 	defer os.RemoveAll(stagingDir)
-	if !req.Upload {
-		if err := ensureSnapshotDir(req.OutDir); err != nil {
-			return ctl.Response{}, fmt.Errorf("snapshot output directory: %w", err)
-		}
+
+	if err := ensureSnapshotDir(req.OutDir); err != nil {
+		return ctl.Response{}, fmt.Errorf("snapshot output directory: %w", err)
 	}
+
 	sourceGuard, err := protectCaptureParents(ctx, opts, true)
 	if err != nil {
 		return ctl.Response{}, err
@@ -1809,21 +1836,7 @@ func handleSnapshotRequest(
 	// Construct the sink before quiesce as well: malformed manifest/store
 	// configuration must not be discovered only after the guest is frozen.
 	var sink snapshot.ArtifactSink
-	var ingestSink *snapshot.IngestSink
-	if req.Upload {
-		if opts.CustomerKeyFn == nil {
-			return ctl.Response{}, fmt.Errorf("snapshot ingester: customer key resolver is unavailable")
-		}
-		if _, keyErr := opts.CustomerKeyFn(); keyErr != nil {
-			return ctl.Response{}, fmt.Errorf("snapshot ingester: customer key: %w", keyErr)
-		}
-		ing, ierr := opts.ManifestCfg.NewIngester(opts.CustomerKeyFn, nil)
-		if ierr != nil {
-			return ctl.Response{}, fmt.Errorf("snapshot ingester: %w", ierr)
-		}
-		ingestSink = snapshot.NewIngestSink(ing, logf)
-		sink = ingestSink
-	} else if save != nil && snapshotMode == ctl.SnapshotModeBundle {
+	if save != nil && snapshotMode == ctl.SnapshotModeBundle {
 		sink, err = save.newSink()
 		if err != nil {
 			return ctl.Response{}, err
@@ -2081,13 +2094,12 @@ func handleSnapshotRequest(
 	}
 
 	// Pick the sink. --output writes sparse, content-addressed local files;
-	// --upload streams to a fresh Ingester (its own store client, never shared
-	// with the long-lived read-side fetcher). Either way Take streams the
+	// bundle mode writes a local Bundle. Take streams the
 	// multi-GiB memory + overlay straight to the sink — only CH's tiny
 	// config.json/state.json transit the /run tmpfs staging dir.
 	// Per-disk diff list (root, then data disks) for Take. Restored from a LOCAL
 	// artifact ⇒ MERGE this run's resident delta onto the parent local layer
-	// (replace the next-newest layer, not stack) for BOTH --output and --upload;
+	// (replace the next-newest layer, not stack) for either local carrier;
 	// E/C1 drops that direct parent to match. Cold/manifest parents stack.
 	src := snapshot.Sources{
 		CaptureMemory:         opts.captureMemory,
@@ -2151,14 +2163,15 @@ func handleSnapshotRequest(
 	}
 
 	resp = ctl.Response{
-		MemorySize:       out.MemorySize,
-		MemoryResident:   out.MemoryResident,
-		WallclockPauseMs: out.WallclockPauseMs,
-		WallclockDumpMs:  out.WallclockDumpMs,
-		DropCachesResult: dropCachesResult,
-		SnapshotRef:      out.SnapshotRef,
-		SandboxRef:       out.SandboxRef,
-		SandboxPath:      out.SandboxPath,
+		MemorySize:        out.MemorySize,
+		MemoryResident:    out.MemoryResident,
+		WallclockFrozenMs: out.WallclockFrozenMs,
+		WallclockPauseMs:  out.WallclockPauseMs,
+		WallclockDumpMs:   out.WallclockDumpMs,
+		DropCachesResult:  dropCachesResult,
+		SnapshotRef:       out.SnapshotRef,
+		SandboxRef:        out.SandboxRef,
+		SandboxPath:       out.SandboxPath,
 	}
 	if !req.ResumeAfter {
 		if save != nil {
@@ -2176,32 +2189,12 @@ func handleSnapshotRequest(
 	// Keep the established overlay_* response fields populated for current
 	// callers. Their value is now the committed Sandbox E; the disk graph is
 	// carried exclusively by E.sandbox.runtime.cfg.
-	if !req.Upload {
-		resp.SnapshotPath = out.SnapshotPath
-		resp.OverlayPath = out.SandboxPath
-		resp.OverlayRef = out.SandboxRef
-		return resp, nil
-	}
 
-	// Upload mode: the IngestSink already streamed the overlays + bundle to the
-	// store during Take (resident pages only). Report the manifest keys it
-	// produced (out.*Ref are manifest://<key>) plus per-artifact dedup stats.
-	// OverlayRef stays scheme-tagged as a compatibility mirror of SandboxRef.
-	_, bundleRes := ingestSink.Results()
-	sandboxRes := ingestSink.SandboxResult()
-	if ref, err := manifest.ParseRef(out.SnapshotRef); err == nil && ref.Scheme == manifest.RefSchemeManifest {
-		resp.SnapshotManifestKey = ref.Path
-	}
-	if ref, err := manifest.ParseRef(out.SandboxRef); err == nil && ref.Scheme == manifest.RefSchemeManifest {
-		resp.SandboxManifestKey = ref.Path
-	}
-	resp.OverlayManifestKey = resp.SandboxManifestKey
+	resp.SnapshotPath = out.SnapshotPath
+	resp.OverlayPath = out.SandboxPath
 	resp.OverlayRef = out.SandboxRef
-	if sandboxRes != nil && bundleRes != nil {
-		resp.Msg = fmt.Sprintf("upload OK; Sandbox E stored=%d dedup=%d, Snapshot S stored=%d dedup=%d",
-			sandboxRes.StoredChunks, sandboxRes.DedupChunks, bundleRes.StoredChunks, bundleRes.DedupChunks)
-	}
 	return resp, nil
+
 }
 
 // terminateAfterCaptureRecoveryFailure is the fail-safe for a resumed

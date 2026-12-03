@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -26,16 +27,12 @@ var (
 	ErrDiskLayout   = errors.New("disk export requires a single writable filesystem")
 )
 
-type ExportDiskRequest struct {
-	SourceRef    string
-	SourceDir    string
-	DiskName     string
-	RefLocations config.RefLocations
-	OutputDir    string
-	Upload       bool
-	// ToRefLocation selects one named Bundle destination instead of the
-	// Manifest Store when Upload is true. Values are absolute directories.
-	ToRefLocation config.RefLocations
+type diskPublishInput struct {
+	checkpointPath                 string
+	disk                           *DiskV1
+	SourceRef, SourceDir, DiskName string
+	RefLocations                   config.RefLocations
+	Target                         PublicationTarget
 }
 
 type savedDiskLayer struct {
@@ -46,18 +43,7 @@ type savedDiskLayer struct {
 	size     uint64
 }
 
-// ExportDisk publishes one named data disk at a committed E or paired S/E
-// point. It never takes an online checkpoint or consumes an existing one.
-func (s *ProcessStorage) ExportDisk(ctx context.Context, req ExportDiskRequest) (DiskV1, error) {
-	return s.exportDisk(ctx, req, nil)
-}
-
-// ExportDiskWithReport uploads the selected disk once and returns its complete
-// layer set and known old-layer delta. Local --output keeps ExportDisk's contract.
-func (s *ProcessStorage) ExportDiskWithReport(ctx context.Context, req ExportDiskRequest) (DiskExportResult, error) {
-	if !req.Upload {
-		return DiskExportResult{}, errors.New("disk reference report requires upload")
-	}
+func (s *ProcessStorage) publishDiskWithReport(ctx context.Context, req diskPublishInput) (DiskExportResult, error) {
 	var before []string
 	disk, err := s.exportDisk(ctx, req, &before)
 	if err != nil {
@@ -74,44 +60,38 @@ func (s *ProcessStorage) ExportDiskWithReport(ctx context.Context, req ExportDis
 	return DiskExportResult{Disk: disk, DiskRefs: refs, RemovedRefs: removed}, nil
 }
 
-func (s *ProcessStorage) exportDisk(ctx context.Context, req ExportDiskRequest, before *[]string) (out DiskV1, retErr error) {
-	if req.SourceRef == "" || req.DiskName == "" || req.Upload == (req.OutputDir != "") {
-		return out, errors.New("disk export requires source, disk name and exactly one destination")
+func (s *ProcessStorage) exportDisk(ctx context.Context, req diskPublishInput, before *[]string) (out DiskV1, retErr error) {
+	if req.disk == nil && req.checkpointPath == "" && (req.SourceRef == "" || req.DiskName == "") {
+		return out, errors.New("disk publication requires a frozen source and selected disk")
 	}
-	if len(req.ToRefLocation) > 1 || len(req.ToRefLocation) != 0 && !req.Upload {
-		return out, errors.New("disk export accepts one target ref location with upload")
+	if req.disk != nil && (req.SourceRef != "" || req.DiskName != "") {
+		return out, errors.New("DiskV1 cannot be combined with another source")
 	}
-	for name, directory := range req.ToRefLocation {
-		if name == "" {
-			return out, errors.New("disk export target ref location name is required")
+	if err := req.Target.validate(); err != nil {
+		return out, err
+	}
+	if name := req.Target.Location; name != "" {
+		directory := req.Target.Directory
+		if previous, ok := req.RefLocations[name]; ok && previous != directory {
+			return out, fmt.Errorf("publish target ref location %q conflicts with input", name)
 		}
-		probe := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: "probe.bundle", Location: name}
-		if err := probe.Validate(); err != nil {
-			return out, err
-		}
-		if !filepath.IsAbs(directory) {
-			return out, fmt.Errorf("publish location directory must be absolute: %q", directory)
-		}
-		directory = filepath.Clean(directory)
-		if previous, exists := req.RefLocations[name]; exists && previous != directory {
-			return out, fmt.Errorf("publish target ref location %q conflicts with input ref location: %q != %q", name, directory, previous)
-		}
-		// The target can also resolve source refs, as in publish. Keep the
-		// caller's input mappings unchanged and defer all destination I/O.
 		req.RefLocations = maps.Clone(req.RefLocations)
 		if req.RefLocations == nil {
-			req.RefLocations = make(config.RefLocations)
+			req.RefLocations = config.RefLocations{}
 		}
 		req.RefLocations[name] = directory
 	}
 	if req.SourceDir != "" && !filepath.IsAbs(req.SourceDir) {
 		return out, errors.New("source directory must be absolute")
 	}
+	if req.checkpointPath != "" {
+		return s.publishDiskCheckpoint(ctx, req.checkpointPath, req, before)
+	}
 	p := newPublisher(s, req.RefLocations, nil, nil)
 	if before != nil {
 		p.report = &publicationReport{}
 	}
-	err := p.withDiskTable(ctx, req, func(cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope) error {
+	read := func(cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope) error {
 		layers, e := p.openSavedDisk(ctx, cfg, cp, scope, req.DiskName)
 		if e != nil {
 			return e
@@ -125,14 +105,32 @@ func (s *ProcessStorage) exportDisk(ctx context.Context, req ExportDiskRequest, 
 			}
 		}
 		return e
-	})
+	}
+	var err error
+	if req.disk != nil {
+		disk, e := req.disk.ResolveCaptured(req.SourceDir)
+		if e != nil {
+			return out, e
+		}
+		name := "disk"
+		cfg := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{{
+			Name: name, PureBlock: true, PortableRootConfig: config.PortableRootConfig{Base: disk.Base, BaseFromRefs: disk.BaseFromRefs},
+		}}}}
+		if disk.Size != nil {
+			cfg.Boot.Disks[0].Binding = &config.SlotBinding{SizeBytes: *disk.Size}
+		}
+		req.DiskName = name
+		err = read(cfg, nil, publishScope{fetcher: s.Fetcher(), relativeDir: req.SourceDir, bindings: make(map[string]string), unbound: make(map[string]bool)})
+	} else {
+		err = p.withDiskTable(ctx, req, read)
+	}
 	if err != nil {
 		return DiskV1{}, err
 	}
 	return out, nil
 }
 
-func (p *Publisher) withDiskTable(ctx context.Context, req ExportDiskRequest, read func(*config.PortableSandboxConfig, *sandboxfile.Checkpoint, publishScope) error) (retErr error) {
+func (p *Publisher) withDiskTable(ctx context.Context, req diskPublishInput, read func(*config.PortableSandboxConfig, *sandboxfile.Checkpoint, publishScope) error) (retErr error) {
 	if !strings.Contains(req.SourceRef, "://") && !filepath.IsAbs(req.SourceRef) {
 		return errors.New("source path must be absolute; use a file reference with source directory for relative artifacts")
 	}
@@ -200,7 +198,7 @@ func closeDiskLayers(layers []savedDiskLayer) error {
 	return err
 }
 
-func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope, name string) (layers []savedDiskLayer, retErr error) {
+func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope, name string, upperCapacity ...uint64) (layers []savedDiskLayer, retErr error) {
 	index := slices.IndexFunc(cfg.Boot.Disks, func(d config.PortableDiskConfig) bool { return d.Name == name })
 	if index < 0 {
 		return layers, fmt.Errorf("%w: %s", ErrDiskNotFound, name)
@@ -251,10 +249,14 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 			if e != nil {
 				return layers, e
 			}
-			if keep && disk.PureBlock && !compact && (len(layers) != 0 || disk.Binding != nil) {
+			if keep && disk.PureBlock && !compact && (len(layers) != 0 || disk.Binding != nil || len(upperCapacity) != 0) {
 				layer := savedDiskLayer{portable: portable}
 				if len(layers) == 0 {
-					layer.size = uint64(disk.Binding.SizeBytes)
+					if len(upperCapacity) != 0 {
+						layer.size = upperCapacity[0]
+					} else {
+						layer.size = uint64(disk.Binding.SizeBytes)
+					}
 				}
 				layers = append(layers, layer)
 				continue
@@ -279,6 +281,10 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				}
 			}
 			layer.size = layer.Size()
+			if len(upperCapacity) != 0 && layer.size > upperCapacity[0] {
+				_ = layer.Close()
+				return layers, errors.New("saved parent exceeds captured disk capacity")
+			}
 			layers = append(layers, layer)
 		}
 	}
@@ -321,7 +327,7 @@ func (p *Publisher) keepSavedDiskLayer(ctx context.Context, raw string, scope pu
 	return portable, true, nil
 }
 
-func (s *ProcessStorage) publishSavedDisk(ctx context.Context, req ExportDiskRequest, layers []savedDiskLayer) (out DiskV1, retErr error) {
+func (s *ProcessStorage) publishSavedDisk(ctx context.Context, req diskPublishInput, layers []savedDiskLayer) (out DiskV1, retErr error) {
 	defer func() { retErr = errors.Join(retErr, closeDiskLayers(layers)) }()
 	size := int64(layers[0].size)
 	if err := diffstore.ValidateWritableSize(size); err != nil {
@@ -349,9 +355,9 @@ func (s *ProcessStorage) publishSavedDisk(ctx context.Context, req ExportDiskReq
 	return DiskV1{Kind: "disk", Version: 1, Size: &size, Base: refs[0], BaseFromRefs: refs[1:]}, nil
 }
 
-func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRequest, layers []savedDiskLayer) (refs []string, retErr error) {
+func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishInput, layers []savedDiskLayer) (refs []string, retErr error) {
 	refs = make([]string, 0, len(layers))
-	if req.Upload && len(req.ToRefLocation) == 0 {
+	if req.Target.Kind == PublicationStore {
 		var pub *Publisher
 		defer func() { retErr = errors.Join(retErr, pub.Close()) }()
 		for _, l := range layers {
@@ -373,60 +379,47 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 		}
 		return refs, nil
 	}
-	// A local or named Bundle contains only newly materialized layers. Ingest
-	// each stream once so sequential checkpoint sources remain usable.
-	// DiskV1 retains the complete ordered graph, including unchanged parents.
-	var materialized []string
-	var materializedIndexes []int
-	var bundle *snapshot.BundleSink
-	defer func() {
-		if bundle != nil {
-			retErr = errors.Join(retErr, bundle.Close())
+	// Directory publication always uses the shared writer, including anonymous
+	// output. Only new selected layers are encoded; parents remain unchanged.
+	var sources []sparse.Source
+	var indexes []int
+	for i, layer := range layers {
+		refs = append(refs, layer.portable)
+		if layer.portable == "" {
+			sources = append(sources, layer.Stream)
+			indexes = append(indexes, i)
 		}
-	}()
-	directory, location := req.OutputDir, ""
-	for name, target := range req.ToRefLocation {
-		directory, location = target, name
 	}
+	if len(sources) == 0 {
+		return refs, nil
+	}
+	directory, location := req.Target.Directory, req.Target.Location
 	dir, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
 	}
-	for i, l := range layers {
-		if l.portable != "" {
-			refs = append(refs, l.portable)
-			continue
-		}
-		if bundle == nil {
-			if err = ensurePublishDirectory(dir); err != nil {
-				return nil, err
-			}
-			bundle, err = snapshot.NewBundleSink(ctx, dir, "disk", s.ManifestConfig(), s.CustomerKeyFunc(), nil)
-			if err != nil {
-				return nil, err
-			}
-		}
-		r, _, e := bundle.AbsorbOverlaySource(ctx, l.Stream)
-		if e != nil {
-			return nil, e
-		}
-		refs = append(refs, r)
-		materialized = append(materialized, r)
-		materializedIndexes = append(materializedIndexes, i)
+	cfg := s.ManifestConfig()
+	if cfg == nil {
+		return nil, errors.New("disk Bundle publication requires manifest configuration")
 	}
-	if bundle == nil {
-		return refs, nil
-	}
-	path, err := bundle.CommitDisk(ctx, materialized)
+	admission, err := cfg.WriteAdmission(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if location != "" {
-		path = filepath.Base(path)
+	if err := ValidateSingleRootBundlePublication(cfg, s.CustomerKeyFunc(), admission); err != nil {
+		return nil, err
 	}
-	for _, i := range materializedIndexes {
-		sel, _ := manifest.ParseRef(refs[i])
-		refs[i] = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path, DigestScheme: "manifest", Digest: sel.Path, Location: location}).String()
+	writer := &bundleSourceWriter{
+		cfg: cfg, keyFn: s.CustomerKeyFunc(), admission: admission,
+		location: location, directory: dir, logf: func(string, ...any) {},
+		retry: defaultLocationRetryPolicy, fs: osLocationFileSystem{},
+	}
+	published, err := writer.PutDisk(ctx, sources)
+	if err != nil {
+		return nil, err
+	}
+	for i, position := range indexes {
+		refs[position] = published[i]
 	}
 	return refs, nil
 }

@@ -198,7 +198,7 @@ func TestCheckpointMemoryFormatsAllowMultipleHolders(t *testing.T) {
 				h := &SnapshotHandler{SandboxID: "sid", CheckpointDir: directory, EnableCheckpoint: true, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
 				for _, noWait := range []bool{false, true} {
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-					_, err := h.handleContext(ctx, ctl.Request{CheckpointID: "next", Mode: next, NoWaitForPreviousMemorySave: noWait}, "", nil)
+					_, err := h.handleContext(ctx, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", Mode: next, NoWaitForPreviousMemorySave: noWait}, "", nil)
 					cancel()
 					if err == nil || !strings.Contains(err.Error(), "process is not started") {
 						t.Fatalf("format gated new capture: %v", err)
@@ -212,27 +212,27 @@ func TestCheckpointMemoryFormatsAllowMultipleHolders(t *testing.T) {
 	}
 }
 
-func TestCheckpointMemoryWaitOnlyForNewRetention(t *testing.T) {
+func TestCheckpointMemoryRejectsUnsupportedRetentionBeforeCapture(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		adjust func(*SnapshotHandler, *ctl.Request)
+		want   string
 	}{
-		{"unnamed", func(_ *SnapshotHandler, r *ctl.Request) { r.CheckpointID = "" }},
-		{"resume-after", func(_ *SnapshotHandler, r *ctl.Request) { r.ResumeAfter = true }},
-		{"checkpoint-disabled", func(h *SnapshotHandler, _ *ctl.Request) { h.EnableCheckpoint = false }},
-		{"no-runtime-owner", func(h *SnapshotHandler, _ *ctl.Request) { h.runtime = nil }},
-		{"legacy-managed-host", func(h *SnapshotHandler, _ *ctl.Request) {
+		{"resume-after", func(_ *SnapshotHandler, r *ctl.Request) { r.ResumeAfter = true }, "does not support resume"},
+		{"checkpoint-disabled", func(h *SnapshotHandler, _ *ctl.Request) { h.EnableCheckpoint = false }, "holder capability"},
+		{"no-runtime-owner", func(h *SnapshotHandler, _ *ctl.Request) { h.runtime = nil }, "holder capability"},
+		{"managed-without-permit", func(h *SnapshotHandler, _ *ctl.Request) {
 			h.CurrentRun = &artifact.CurrentRun{SandboxID: "sid", InstanceID: "instance", RunID: "run"}
-		}},
+		}, "retirement permit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			directory := t.TempDir()
 			_ = memorySaveRecord(t, directory)
-			h := &SnapshotHandler{EnableCheckpoint: true, CheckpointDir: directory, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
-			req := ctl.Request{CheckpointID: "next", Mode: ctl.SnapshotModeBundle, NoWaitForPreviousMemorySave: true}
+			h := &SnapshotHandler{EnableCheckpoint: true, CheckpointDir: directory, runtime: &Runtime{}, CHProcess: func() processSignaler { t.Error("rejected request reached runtime"); return nil }}
+			req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", Mode: ctl.SnapshotModeBundle, NoWaitForPreviousMemorySave: true}
 			tc.adjust(h, &req)
-			if _, err := h.handleContext(context.Background(), req, "", nil); err == nil || !strings.Contains(err.Error(), "process is not started") {
-				t.Fatalf("synchronous request waited for previous RAM: %v", err)
+			if _, err := h.handleContext(context.Background(), req, "", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err=%v want %s", err, tc.want)
 			}
 		})
 	}

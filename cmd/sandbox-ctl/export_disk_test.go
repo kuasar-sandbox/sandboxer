@@ -19,7 +19,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
-func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
+func TestPublishDiskCLIProducesBindableJSON(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv(config.ManifestConfigEnv, "")
 	t.Setenv("MANIFEST_KEY", strings.Repeat("2d", 32))
@@ -46,37 +46,45 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 	if err = sink.CommitSandbox(ctx, e, path); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"--source-ref", e, "--source-dir", dir, "--disk", "work", "--output", out, "--manifest-config", manifestFile}
-	rc, stdout, stderr := captureInfoOutput(t, func() int { return exportCmd(args) })
+	args := []string{"--source-dir", dir, "--disk", "work", "--output", out, "--manifest-config", manifestFile}
+	rc, stdout, stderr := captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(args), e)) })
 	if rc != 0 {
 		t.Fatalf("export rc %d stderr %s", rc, stderr)
 	}
-	var spec artifact.DiskV1
-	if err = json.Unmarshal([]byte(stdout), &spec); err != nil {
+	var localResult struct {
+		Disk json.RawMessage `json:"disk"`
+	}
+	if err = json.Unmarshal([]byte(stdout), &localResult); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := config.ParseCapturedDisk(localResult.Disk, out)
+	if err != nil {
 		t.Fatal(err)
 	}
 	r, err := manifest.ParseRef(spec.Base)
-	if err != nil || !filepath.IsAbs(r.Path) || r.DigestScheme != "manifest" || *spec.Size != int64(len(body)) {
+	if err != nil || !filepath.IsAbs(r.Path) || strings.Contains(stdout, out) || r.DigestScheme != "manifest" || *spec.Size != int64(len(body)) {
 		t.Fatalf("output %q: %v", stdout, err)
 	}
 	namedDir := filepath.Join(t.TempDir(), "named")
-	namedArgs := []string{"--source-ref", e, "--source-dir", dir, "--disk", "work", "--upload", "--to-ref-location", "named=file://" + namedDir}
-	rc, stdout, stderr = captureInfoOutput(t, func() int { return exportCmd(namedArgs) })
+	namedArgs := []string{"--manifest-config", manifestFile, "--source-dir", dir, "--disk", "work", "--to-ref-location", "named=file://" + namedDir}
+	rc, stdout, stderr = captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(namedArgs), e)) })
 	if rc != 0 {
 		t.Fatalf("named export rc %d stderr %s", rc, stderr)
 	}
-	var namedSpec artifact.DiskV1
-	if err = json.Unmarshal([]byte(stdout), &namedSpec); err != nil {
+	var namedEnvelope struct {
+		Disk artifact.DiskV1 `json:"disk"`
+	}
+	if err = json.Unmarshal([]byte(stdout), &namedEnvelope); err != nil {
 		t.Fatal(err)
 	}
-	namedRef, err := manifest.ParseRef(namedSpec.Base)
+	namedRef, err := manifest.ParseRef(namedEnvelope.Disk.Base)
 	if err != nil || namedRef.Location != "named" || namedRef.DigestScheme != "manifest" || namedRef.Scheme != manifest.RefSchemeFile || filepath.IsAbs(namedRef.Path) || !strings.HasSuffix(namedRef.Path, ".bundle") {
 		t.Fatalf("named output %q: %v", stdout, err)
 	}
 	if _, err := os.Stat(filepath.Join(namedDir, namedRef.Path)); err != nil {
 		t.Fatalf("named output file missing: %v", err)
 	}
-	rc, stdout, stderr = captureInfoOutput(t, func() int { return exportCmd(append(slices.Clone(namedArgs), "--json")) })
+	rc, stdout, stderr = captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(namedArgs), "--json", e)) })
 	if rc != 0 {
 		t.Fatalf("named JSON export rc=%d stderr=%s", rc, stderr)
 	}
@@ -90,11 +98,10 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 	if err := namedResult.DiskReport.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	oldLayer, _ := artifact.PublicRef(layer)
-	if !slices.Equal(namedResult.DiskRefs, []string{namedResult.Disk.Base}) || !slices.Equal(namedResult.RemovedRefs, []string{oldLayer}) {
+	if !slices.Equal(namedResult.DiskRefs, []string{namedResult.Disk.Base}) || len(namedResult.RemovedRefs) != 0 {
 		t.Fatalf("named upload report lost the selected disk delta: %s", stdout)
 	}
-	rc, stdout, _ = captureInfoOutput(t, func() int { return exportCmd(append(args, "--resume")) })
+	rc, stdout, _ = captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(args), "--resume=false", e)) })
 	if rc != 2 || stdout != "" {
 		t.Fatalf("accepted live option: rc=%d stdout=%q", rc, stdout)
 	}
@@ -126,7 +133,7 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 	}
 }
 
-func TestExportDiskCLIRetainsPublishedGraphWithoutManifestConfig(t *testing.T) {
+func TestPublishDiskCLIRetainsPublishedGraphWithoutManifestConfig(t *testing.T) {
 	t.Setenv(config.ManifestConfigEnv, "")
 	t.Setenv("MANIFEST_KEY", "")
 	dir := t.TempDir()
@@ -153,31 +160,33 @@ func TestExportDiskCLIRetainsPublishedGraphWithoutManifestConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"local", "store", "named"} {
-		args := []string{"--source-ref", ref, "--source-dir", dir, "--disk", "work"}
+		args := []string{"--source-dir", dir, "--disk", "work"}
 		output := filepath.Join(t.TempDir(), "unused")
 		switch mode {
 		case "store":
-			args = append(args, "--upload")
 		case "named":
-			args = append(args, "--upload", "--to-ref-location", "target=file://"+output)
+			args = append(args, "--to-ref-location", "target=file://"+output)
 		default:
 			args = append(args, "--output", output)
 		}
-		rc, stdout, stderr := captureInfoOutput(t, func() int { return exportCmd(args) })
+		rc, stdout, stderr := captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(args), ref)) })
 		if rc != 0 {
 			t.Fatalf("mode=%s: export rc %d stderr %s", mode, rc, stderr)
 		}
-		var spec artifact.DiskV1
-		if err = json.Unmarshal([]byte(stdout), &spec); err != nil {
+		var envelope struct {
+			Disk artifact.DiskV1 `json:"disk"`
+		}
+		if err = json.Unmarshal([]byte(stdout), &envelope); err != nil {
 			t.Fatal(err)
 		}
+		spec := envelope.Disk
 		if spec.Base != base || !slices.Equal(spec.BaseFromRefs, parents) || spec.Size == nil || *spec.Size != 4096 {
 			t.Fatalf("published graph changed: %s", stdout)
 		}
 		if _, err := os.Stat(output); !os.IsNotExist(err) {
 			t.Fatalf("all-retained graph created output: %v", err)
 		}
-		rc, stdout, stderr = captureInfoOutput(t, func() int { return exportCmd(append(slices.Clone(args), "--json")) })
+		rc, stdout, stderr = captureInfoOutput(t, func() int { return publishCmd(append(slices.Clone(args), "--json", ref)) })
 		if rc != 0 {
 			t.Fatalf("mode=%s JSON: rc=%d stderr=%s", mode, rc, stderr)
 		}
@@ -185,12 +194,7 @@ func TestExportDiskCLIRetainsPublishedGraphWithoutManifestConfig(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &fields); err != nil {
 			t.Fatal(err)
 		}
-		if mode == "local" {
-			if fields["refs"] != nil || fields["disk"] != nil || fields["base"] == nil {
-				t.Fatalf("local disk JSON changed: %s", stdout)
-			}
-			continue
-		}
+
 		var reported struct {
 			Disk artifact.DiskV1 `json:"disk"`
 			artifact.DiskReport
@@ -212,41 +216,39 @@ func TestExportDiskCLIRetainsPublishedGraphWithoutManifestConfig(t *testing.T) {
 	}
 }
 
-func TestExportDiskCLIRejectsInvalidNamedDestinationBeforeIO(t *testing.T) {
+func TestPublishDiskCLIRejectsInvalidNamedDestinationBeforeIO(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	output := filepath.Join(dir, "output")
 	input := filepath.Join(dir, "input")
-	offline := []string{"--source-ref", "file:///missing.sandbox", "--disk", "work", "--manifest-config", filepath.Join(dir, "missing.yaml")}
+	offline := []string{"--disk", "work", "--manifest-config", filepath.Join(dir, "missing.yaml")}
 	for _, tc := range []struct {
-		name   string
-		args   []string
-		target string
-		want   string
+		name         string
+		args         []string
+		target, want string
 	}{
-		{"without-upload", append(slices.Clone(offline), "--output", output), "result=file://" + target, "requires --upload"},
-		{"with-output", append(slices.Clone(offline), "--output", output, "--upload"), "result=file://" + target, "one of --output DIR or --upload"},
-		{"live", []string{"--sandbox-id", "live", "--upload"}, "result=file://" + target, "only for offline disk export"},
-		{"checkpoint", []string{"--sandbox-id", "live", "--checkpoint", "saved"}, "result=file://" + target, "only for offline disk export"},
-		{"image-assembly", []string{"--from", "file:///missing.erofs", "--config", "missing.yaml", "--upload"}, "result=file://" + target, "only for offline disk export"},
-		{"offline-checkpoint", append(slices.Clone(offline), "--upload", "--checkpoint", "saved"), "result=file://" + target, "incompatible option: checkpoint"},
-		{"offline-mode", append(slices.Clone(offline), "--upload", "--mode", "bundle"), "result=file://" + target, "incompatible option: mode"},
-		{"offline-resume", append(slices.Clone(offline), "--upload", "--resume"), "result=file://" + target, "incompatible option: resume"},
-		{"empty", append(slices.Clone(offline), "--upload"), "", "want name=file:///absolute/path"},
-		{"invalid-name", append(slices.Clone(offline), "--upload"), "bad/name=file://" + target, "ref location"},
-		{"relative-path", append(slices.Clone(offline), "--upload"), "result=file:relative", "URI must be file:///absolute/path"},
-		{"remote-host", append(slices.Clone(offline), "--upload"), "result=file://host/dir", "URI must be file:///absolute/path"},
-		{"input-conflict", append(slices.Clone(offline), "--upload", "--ref-location", "result=file://"+input), "result=file://" + target, "conflicts with input ref location"},
+		{"with-output", append(slices.Clone(offline), "--output", output), "result=file://" + target, "one target"},
+		{"live", []string{"--sandbox-id", "live"}, "result=file://" + target, "flag provided but not defined"},
+		{"checkpoint", append(slices.Clone(offline), "--checkpoint", "saved"), "result=file://" + target, "flag provided but not defined"},
+		{"upload", append(slices.Clone(offline), "--upload=false"), "result=file://" + target, "flag provided but not defined"},
+		{"mode", append(slices.Clone(offline), "--mode", "bundle"), "result=file://" + target, "flag provided but not defined"},
+		{"resume", append(slices.Clone(offline), "--resume=false"), "result=file://" + target, "flag provided but not defined"},
+		{"rewrite", append(slices.Clone(offline), "--skip-verify-ref=false"), "result=file://" + target, "do not accept rewrite"},
+		{"empty", offline, "", "target cannot be empty"},
+		{"invalid-name", offline, "bad/name=file://" + target, "ref location"},
+		{"relative-path", offline, "result=file:relative", "URI must be file:///absolute/path"},
+		{"remote-host", offline, "result=file://host/dir", "URI must be file:///absolute/path"},
+		{"input-conflict", append(slices.Clone(offline), "--ref-location", "result=file://"+input), "result=file://" + target, "conflicts with input ref location"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args := append(slices.Clone(tc.args), "--to-ref-location", tc.target)
-			rc, stdout, stderr := captureInfoOutput(t, func() int { return exportCmd(args) })
+			args := append(slices.Clone(tc.args), "--to-ref-location", tc.target, "file:///missing.sandbox")
+			rc, stdout, stderr := captureInfoOutput(t, func() int { return publishCmd(args) })
 			if rc != 2 || stdout != "" || !strings.Contains(stderr, tc.want) {
-				t.Fatalf("export rc=%d stdout=%q stderr=%q, want argument error %q", rc, stdout, stderr, tc.want)
+				t.Fatalf("rc=%d stdout=%q stderr=%q want %q", rc, stdout, stderr, tc.want)
 			}
 			for _, path := range []string{target, output, input} {
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
-					t.Fatalf("invalid export touched %q: %v", path, err)
+					t.Fatalf("invalid publication touched %s: %v", path, err)
 				}
 			}
 		})

@@ -27,6 +27,13 @@ func assertRemoved(t *testing.T, result PublishResult, want ...string) {
 	}
 	expected := make([]string, 0, len(want))
 	for _, raw := range want {
+		parsed, e := manifest.ParseRef(raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if !removableReference(parsed) {
+			continue
+		}
 		ref, err := PublicRef(raw)
 		if err != nil {
 			t.Fatal(err)
@@ -61,7 +68,7 @@ func assertRemoved(t *testing.T, result PublishResult, want ...string) {
 	if len(shape) != count || shape["refs"] == nil || shape["sandboxRef"] == nil || (shape["removedRefs"] != nil) != result.Refs {
 		t.Fatalf("shape=%s", body)
 	}
-	if _, err := DecodePublishReport(body, result.Role); err != nil {
+	if _, err := DecodeDirectoryPublishReport(body, result.Role); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -79,7 +86,7 @@ func TestReportScopesBeforeProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"file:///source/one/same.bundle", "file:///source/one/same.bundle@digest:" + publishTestSHA, "file:///source/one/same.bundle@hmac:" + publishTestSHA, "file:///source/one/same.bundle@manifest:" + publishTestSHA}
+	want := []string{} // Unlocated files never enter the removal report, even with an immutable selector.
 	if !reflect.DeepEqual(result.RemovedRefs, want) {
 		t.Fatalf("internal removed=%v want=%v", result.RemovedRefs, want)
 	}
@@ -90,11 +97,9 @@ func TestReportScopesBeforeProjection(t *testing.T) {
 	if strings.Contains(strings.Join(public, ","), "/source") {
 		t.Fatalf("private path: %v", public)
 	}
-	// This synthetic graph has two private files with the same public name.
-	// Public reports reject that ambiguity rather than presenting a final ref
-	// as simultaneously removed. Real publication binds final refs to a target.
-	if _, err := result.Report(); err == nil {
-		t.Fatal("ambiguous public reference sets accepted")
+	// Local aliases may share a basename without becoming cleanup candidates.
+	if _, err := result.Report(); err != nil {
+		t.Fatal(err)
 	}
 }
 

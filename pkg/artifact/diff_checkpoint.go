@@ -21,17 +21,6 @@ import (
 type CheckpointRef = ctl.CheckpointRef
 type DiffCheckpointRef = CheckpointRef
 
-type checkpointPublication struct {
-	directory string
-	identity  os.FileInfo
-	refs      []DiffCheckpointRef
-}
-
-type publishCompletion struct {
-	mu     sync.Mutex
-	closed bool
-}
-
 // PinnedDiffCheckpoints holds all source versions before a restore acquires a
 // target writer. Views are sequential sparse sources, not active BlockCOWs.
 type PinnedDiffCheckpoints struct {
@@ -185,6 +174,13 @@ func listDirectoryDiffCheckpoints(ctx context.Context, directory string) ([]Diff
 		if err != nil {
 			return nil, err
 		}
+		ordinary, err := diffstore.IsSingleLayer(path)
+		if err != nil {
+			return nil, err
+		}
+		if ordinary {
+			continue
+		}
 		store, err := diffstore.OpenMetadata(path)
 		if err != nil {
 			return nil, err
@@ -258,96 +254,6 @@ func deleteDirectoryDiffCheckpoints(ctx context.Context, directory string, refs 
 		result = errors.Join(result, err, store.Close())
 	}
 	return result
-}
-
-// DeletePublishedDiffCheckpoints is opt-in cleanup of the exact pinned sources.
-// It requires both successful publication and a successful Publisher.Close.
-// A busy directory is routed to its live owner and is never mutated directly.
-func (s *ProcessStorage) DeletePublishedDiffCheckpoints(ctx context.Context, result PublishResult, roots ...Checkpoint) error {
-	if len(result.checkpointSources) == 0 {
-		return nil
-	}
-	if result.Ref == "" || result.completion == nil {
-		return errors.New("checkpoint cleanup requires completed publication")
-	}
-	result.completion.mu.Lock()
-	closed := result.completion.closed
-	result.completion.mu.Unlock()
-	if !closed {
-		return errors.New("checkpoint cleanup requires successful Publisher.Close")
-	}
-	plans := make(map[string]Checkpoint, len(roots))
-	for _, c := range roots {
-		if c.Retain == nil {
-			return errors.New("publication cleanup requires an explicit complete retention set")
-		}
-		dir, err := filepath.Abs(c.Directory)
-		if err != nil {
-			return err
-		}
-		if _, exists := plans[dir]; exists {
-			return errors.New("duplicate publication cleanup directory")
-		}
-		plans[dir] = c
-	}
-	// Validate completeness before the first selected directory is mutated.
-	for _, source := range result.checkpointSources {
-		if _, ok := plans[source.directory]; !ok {
-			return errors.New("publication cleanup requires sources for every selected directory")
-		}
-	}
-	var errs error
-	for _, source := range result.checkpointSources {
-		err := s.deletePublishedDiffSource(ctx, source, plans[source.directory])
-		if err != nil {
-			errs = errors.Join(errs, fmt.Errorf("checkpoint cleanup directory %s references %+v: %w", source.directory, source.refs, err))
-		}
-	}
-	return errs
-}
-
-// Retain the actual directory across ownership acquisition and routing retries.
-// Resolving the original name again could select a replacement after rename.
-func (s *ProcessStorage) deletePublishedDiffSource(ctx context.Context, source checkpointPublication, c Checkpoint) (retErr error) {
-	directory, err := os.Open(source.directory)
-	if err != nil {
-		return err
-	}
-	defer func() { retErr = errors.Join(retErr, directory.Close()) }()
-	current, err := directory.Stat()
-	if err != nil || !os.SameFile(source.identity, current) {
-		return errors.Join(errors.New("checkpoint source directory identity changed"), err)
-	}
-	pinnedPath := fmt.Sprintf("/proc/self/fd/%d", directory.Fd())
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	owner, err := diffstore.LockDirectory(pinnedPath)
-	if errors.Is(err, diffstore.ErrBusy) {
-		refs := make([]ctl.DiffCheckpointRef, len(source.refs))
-		for i, ref := range source.refs {
-			refs[i] = ctl.DiffCheckpointRef{DiffID: ref.DiffID, ID: ref.ID}
-		}
-		return ctl.DeleteOwnedDiffCheckpoints(ctx, pinnedPath, refs, ctl.CheckpointSources{SnapshotRef: c.SnapshotRef, SandboxRef: c.SandboxRef, Retain: c.Retain, RefLocations: c.RefLocations})
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { retErr = errors.Join(retErr, owner.Close()) }()
-	current, err = os.Stat(owner.Directory)
-	if err != nil || !os.SameFile(source.identity, current) {
-		return errors.Join(errors.New("checkpoint source directory identity changed"), err)
-	}
-	c.Directory = owner.Directory
-	// Use the same source graph as maintenance deletion. The already acquired
-	// owner is passed as the disk adapter; exact refs never get rediscovered.
-	return s.DeleteCheckpoints(ctx, c, source.refs, func(ctx context.Context, refs []DiffCheckpointRef) error {
-		current, err := os.Stat(c.Directory)
-		if err != nil || !os.SameFile(source.identity, current) {
-			return errors.Join(errors.New("checkpoint source directory identity changed"), err)
-		}
-		return deleteDirectoryDiffCheckpoints(ctx, pinnedPath, refs)
-	})
 }
 
 // ReopenIDs checks which pinned source writers still match the live epoch.
@@ -440,10 +346,26 @@ func cleanupDiffVersionSet(ctx context.Context, directory string, keep map[strin
 		if !strings.HasSuffix(entry.Name(), ".diff") {
 			continue
 		}
+		if len(active) != 0 && active[0]["file:"+entry.Name()] {
+			found["file:"+entry.Name()] = true
+			continue
+		}
 		id := strings.TrimSuffix(entry.Name(), ".diff")
 		path, err := checkpointDiffPath(directory, id)
 		if err != nil {
 			return err
+		}
+		ordinary, err := diffstore.IsSingleLayer(path)
+		if err != nil {
+			return err
+		}
+		if ordinary {
+			if len(keep[id]) != 0 {
+				return errors.New("checkpoint retention refers to ordinary DIFF")
+			}
+			// Ordinary retained writers have no version names. Their lifetime
+			// belongs to current-state/BaseDir management, not version GC.
+			continue
 		}
 		meta, err := diffstore.OpenMetadata(path)
 		if err != nil {

@@ -257,7 +257,7 @@ capture() {
     local id=$1 mode=$2
     shift 2
     python3 - "$OUT/$id.json" "$OUT/$id.timing.json" "$OUT/$id.stderr" \
-        "$BIN/sandbox-ctl" snapshot --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
+        "$BIN/sandbox-ctl" checkpoint create --snapshot=true --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
         --checkpoint "$id" --mode "$mode" --json "$@" <<'PY'
 import json, subprocess, sys, time
 start = time.monotonic()

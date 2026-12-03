@@ -257,3 +257,21 @@ func checkHostDiskSelection(host *DiskConfig, saved *PortableDiskConfig) error {
 func ProjectDiskGraph(root RootConfig) (PortableRootConfig, error) {
 	return projectColdRoot(&root, false)
 }
+
+// ValidateCheckpointDataDisk validates one named frozen parent graph. The
+// mutable top lives in the checkpoint backend and is not a portable base.
+func ValidateCheckpointDataDisk(d PortableDiskConfig) error {
+	if d.Name == "" || strings.ContainsAny(d.Name, "/\\\\") {
+		return errors.New("invalid checkpoint data disk name")
+	}
+	if d.Unbound() || d.Overlay != nil {
+		return errors.New("checkpoint data disk must be bound with a single block graph")
+	}
+	if err := validatePortableRoot("disk", &d.PortableRootConfig, false); err != nil {
+		return err
+	}
+	if d.Slot != nil {
+		return validateSlotArtifact(d)
+	}
+	return nil
+}

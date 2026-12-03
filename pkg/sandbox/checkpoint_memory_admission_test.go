@@ -59,10 +59,10 @@ func TestCheckpointMemorySocketAdmission(t *testing.T) {
 		}{
 			{name: "standalone-retained", message: "process is not started", captures: 1},
 			{name: "managed-retained", current: current, permit: permit, code: ctl.CaptureRejectedCode, message: "process is not started", captures: 1},
-			{name: "managed-without-permit", current: current, message: "process is not started", captures: 1},
-			{name: "managed-without-permit-default-wait", current: current, message: "process is not started", captures: 1, wait: true},
-			{name: "unsupported-controller", current: current, permit: permit, hooks: hooks, code: ctl.CaptureRejectedCode, message: "process is not started", captures: 1},
-			{name: "unsupported-controller-default-wait", current: current, permit: permit, hooks: hooks, code: ctl.CaptureRejectedCode, message: "process is not started", captures: 1, wait: true},
+			{name: "managed-without-permit", current: current, message: "retirement permit"},
+			{name: "managed-without-permit-default-wait", current: current, message: "retirement permit", wait: true},
+			{name: "unsupported-controller", current: current, permit: permit, hooks: hooks, code: ctl.CaptureRejectedCode, message: "holder capability"},
+			{name: "unsupported-controller-default-wait", current: current, permit: permit, hooks: hooks, code: ctl.CaptureRejectedCode, message: "holder capability", wait: true},
 			{name: "wrong-permit", current: current, permit: &wrongPermit, code: ctl.CaptureRejectedCode, message: "identity mismatch"},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {

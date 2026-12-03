@@ -45,9 +45,7 @@ type PublishResult struct {
 	SnapshotRefs []string
 	SandboxRefs  []string
 	// RemovedRefs retain full internal source scope. Use Report for public output.
-	RemovedRefs       []string
-	checkpointSources []checkpointPublication
-	completion        *publishCompletion
+	RemovedRefs []string
 }
 
 // Publisher publishes logical image/E/S roots and their selected graphs. Input
@@ -64,9 +62,13 @@ type Publisher struct {
 	memoryMemo         map[string]string
 	visiting           map[string]struct{}
 	report             *publicationReport
-	completion         *publishCompletion
 	transientLocations map[string]bool
 	checkpointPins     *PinnedDiffCheckpoints
+	// frozenSources holds logical views, never payload copies. Their owners
+	// remain pinned until the operation's cleanup completes.
+	frozenSources   map[string]fetch.Stream
+	sourceDirectory string
+	sourcePaths     map[string]string
 }
 
 type publishTarget interface {
@@ -280,6 +282,19 @@ func NewManifestPublisher(storage *ProcessStorage, cfg *config.ManifestConfig, l
 // NewLocationPublisher writes content-addressed tarstreams into one trusted
 // named location using the configured ref crypto policy.
 func NewLocationPublisher(storage *ProcessStorage, location, directory string, locations config.RefLocations, logf func(string, ...any)) (*Publisher, error) {
+	if location == "" {
+		return nil, errors.New("publish: named location is required")
+	}
+	return newDirectoryPublisher(storage, location, directory, locations, logf)
+}
+
+// NewDirectoryPublisher publishes anonymous basename references using the
+// shared directory commit protocol and the local reference crypto policy.
+func NewDirectoryPublisher(storage *ProcessStorage, directory string, locations config.RefLocations, logf func(string, ...any)) (*Publisher, error) {
+	return newDirectoryPublisher(storage, "", directory, locations, logf)
+}
+
+func newDirectoryPublisher(storage *ProcessStorage, location, directory string, locations config.RefLocations, logf func(string, ...any)) (*Publisher, error) {
 	if storage == nil {
 		return nil, errors.New("publish: process storage is required")
 	}
@@ -290,8 +305,16 @@ func NewLocationPublisher(storage *ProcessStorage, location, directory string, l
 	if !filepath.IsAbs(directory) {
 		return nil, fmt.Errorf("publish location directory must be absolute: %q", directory)
 	}
-	if err := ensurePublishDirectory(directory); err != nil {
+	// Validate an existing target without creating it before source preflight.
+	if info, err := os.Lstat(directory); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, errors.New("publish directory must be a directory, not a symlink")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if location == "" {
+		return newPublisher(storage, locations, newLocationPublishTarget("", filepath.Clean(directory), storage.LocalCodec(), storage.LocalRequired(), logf), logf), nil
 	}
 	ref, err := storage.refAccess()
 	if err != nil {
@@ -316,7 +339,7 @@ func newPublisher(storage *ProcessStorage, locations config.RefLocations, target
 		logf = func(string, ...any) {}
 	}
 	return &Publisher{
-		storage: storage, locations: locations, target: target, logf: logf, completion: &publishCompletion{},
+		storage: storage, locations: locations, target: target, logf: logf,
 		memoMu: &sync.Mutex{}, diskMemo: make(map[string]string), memoryMemo: make(map[string]string), visiting: make(map[string]struct{}),
 	}
 }
@@ -326,11 +349,7 @@ func (p *Publisher) Close() error {
 		return nil
 	}
 	err := p.target.Close()
-	if err == nil && p.completion != nil {
-		p.completion.mu.Lock()
-		p.completion.closed = true
-		p.completion.mu.Unlock()
-	}
+
 	return err
 }
 
@@ -718,6 +737,17 @@ func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope pu
 }
 
 func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (fetch.Stream, publishScope, error) {
+	if path := p.sourcePaths[raw]; path != "" {
+		ref, err := manifest.ParseRef(raw)
+		if err != nil {
+			return nil, scope, err
+		}
+		ref.Path = path
+		raw = ref.String()
+	}
+	if source := p.frozenSources[raw]; source != nil {
+		return source, scope, nil
+	}
 	ref, err := manifest.ParseRef(raw)
 	if err != nil {
 		return nil, scope, err
@@ -801,7 +831,10 @@ func (p *Publisher) normalizeRoot(input string) (string, publishScope, error) {
 	}
 	if strings.HasPrefix(input, "file://") || strings.HasPrefix(input, "manifest://") {
 		ref, err := manifest.ParseRef(input)
-		return ref.String(), publishScope{fetcher: p.storage.Fetcher(), bindings: make(map[string]string), unbound: make(map[string]bool)}, err
+		return ref.String(), publishScope{fetcher: p.storage.Fetcher(), relativeDir: p.sourceDirectory, bindings: make(map[string]string), unbound: make(map[string]bool)}, err
+	}
+	if p.sourceDirectory != "" && !filepath.IsAbs(input) {
+		input = filepath.Join(p.sourceDirectory, input)
 	}
 	path, err := filepath.Abs(input)
 	if err != nil {

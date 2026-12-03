@@ -62,16 +62,16 @@ func TestExportDiskRetainsPublishedGraphWithoutStorageAccess(t *testing.T) {
 				PortableRootConfig: config.PortableRootConfig{Base: base, BaseFromRefs: parents},
 			})
 			output := filepath.Join(t.TempDir(), "unused")
-			req := ExportDiskRequest{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", OutputDir: output}
+			req := diskPublishInput{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", Target: PublicationTarget{Kind: PublicationDirectory, Directory: output}}
 			if destination != "local" {
-				req.OutputDir, req.Upload = "", true
+				req.Target = PublicationTarget{Kind: PublicationStore}
 			}
 			if destination == "named" {
-				req.ToRefLocation = config.RefLocations{"output": output}
+				req.Target = PublicationTarget{Kind: PublicationDirectory, Directory: output, Location: "output"}
 			}
 			var disk DiskV1
-			if req.Upload {
-				result, e := reader.ExportDiskWithReport(ctx, req)
+			if destination != "local" {
+				result, e := reader.publishTestDiskReport(ctx, req)
 				requireDiskIO(t, e)
 				disk = result.Disk
 				report, e := result.Report()
@@ -81,7 +81,7 @@ func TestExportDiskRetainsPublishedGraphWithoutStorageAccess(t *testing.T) {
 					t.Fatalf("all-retained report: %+v", report)
 				}
 			} else {
-				disk, err = reader.ExportDisk(ctx, req)
+				disk, err = reader.publishTestDisk(ctx, req)
 				requireDiskIO(t, err)
 			}
 			requireDiskIO(t, disk.Validate())
@@ -125,21 +125,21 @@ func testExportDiskMaterializesOnlyPrivateLayers(t *testing.T, named bool) {
 	ref, _ := exportDiskSource(t, sink, config.PortableDiskConfig{Name: "work", PureBlock: true, PortableRootConfig: config.PortableRootConfig{Base: top, BaseFromRefs: []string{parent}}})
 	// The exporter has no mapping for the immutable parent. Only the private
 	// top can be opened; its metadata provides capacity for this ordinary disk.
-	req := ExportDiskRequest{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", OutputDir: output}
+	req := diskPublishInput{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", Target: PublicationTarget{Kind: PublicationDirectory, Directory: output}}
 	locations := config.RefLocations{"parents": parentDir}
 	if named {
-		req.OutputDir, req.Upload = "", true
-		req.ToRefLocation = config.RefLocations{"output": output}
+		req.Target = PublicationTarget{Kind: PublicationStore}
+		req.Target = PublicationTarget{Kind: PublicationDirectory, Directory: output, Location: "output"}
 		locations["output"] = output
 	}
-	disk, err := storage.ExportDisk(ctx, req)
+	disk, err := storage.publishTestDisk(ctx, req)
 	requireDiskIO(t, err)
 	if !slices.Equal(disk.BaseFromRefs, []string{parent}) {
 		t.Fatalf("retained parent changed: %+v", disk)
 	}
 	base, err := manifest.ParseRef(disk.Base)
 	requireDiskIO(t, err)
-	path, err := locations.ResolveFile(base, "")
+	path, err := locations.ResolveFile(base, output)
 	requireDiskIO(t, err)
 	if filepath.Dir(path) != output || base.DigestScheme != "manifest" || named && base.Location != "output" {
 		t.Fatalf("new top was not published to the selected output: %s", disk.Base)
@@ -150,7 +150,7 @@ func testExportDiskMaterializesOnlyPrivateLayers(t *testing.T, named bool) {
 		t.Fatalf("materialized %d files, want only the private top Bundle", len(files))
 	}
 	requireDiskIO(t, os.RemoveAll(sourceDir))
-	got := readExportedDisk(t, storage, disk, locations)
+	got := readExportedDisk(t, storage, disk, output, locations)
 	want := bytes.Clone(data)
 	copy(want, bytes.Repeat([]byte{'P'}, page))
 	if !bytes.Equal(got, want) {
@@ -210,26 +210,23 @@ func testExportDiskRetainsSelectedNamedBundle(t *testing.T, borrowed, withReport
 		reader, sourceRef = storage.BorrowWithFetcher(bundle.ScopedFetcher()), root
 		defer reader.Close()
 	}
-	req := ExportDiskRequest{SourceRef: sourceRef, DiskName: "work", OutputDir: output, RefLocations: locations}
+	req := diskPublishInput{SourceRef: sourceRef, DiskName: "work", RefLocations: locations, Target: PublicationTarget{Kind: PublicationDirectory, Directory: output}}
 	var disk DiskV1
 	if withReport {
-		req.Upload, req.OutputDir, req.ToRefLocation = true, "", config.RefLocations{"output": output}
-		result, e := reader.ExportDiskWithReport(ctx, req)
+		req.Target = PublicationTarget{Kind: PublicationDirectory, Directory: output, Location: "output"}
+		result, e := reader.publishTestDiskReport(ctx, req)
 		requireDiskIO(t, e)
 		disk = result.Disk
 		report, e := result.Report()
 		requireDiskIO(t, e)
 		requireReferenceSet(t, report.DiskRefs, append([]string{disk.Base}, disk.BaseFromRefs...)...)
-		wantRemoved := 1
-		if borrowed {
-			wantRemoved = 0
-		} // borrowed private carrier has no public old-file identity
+		wantRemoved := 0 // Both direct and borrowed unlocated Bundle sources are local.
 		if len(report.RemovedRefs) != wantRemoved {
 			t.Fatalf("selected Bundle delta=%v", report.RemovedRefs)
 		}
 		locations["output"] = output
 	} else {
-		disk, err = reader.ExportDisk(ctx, req)
+		disk, err = reader.publishTestDisk(ctx, req)
 		requireDiskIO(t, err)
 	}
 	parentKey, err := manifest.ParseKeyRef(parent)
@@ -245,7 +242,7 @@ func testExportDiskRetainsSelectedNamedBundle(t *testing.T, borrowed, withReport
 	// those bytes, then deleting only the source sandbox, makes the disk usable.
 	requireDiskIO(t, os.WriteFile(parentPath, original, 0o644))
 	requireDiskIO(t, os.RemoveAll(sourceDir))
-	got := readExportedDisk(t, storage, disk, locations)
+	got := readExportedDisk(t, storage, disk, output, locations)
 	copy(data, bytes.Repeat([]byte{0x39}, 4096))
 	if !bytes.Equal(got, data) {
 		t.Fatal("named parent inheritance changed")
@@ -258,10 +255,11 @@ func TestExportDiskLocalLayersFromBorrowedBundle(t *testing.T) {
 	requireDiskIO(t, err)
 	defer storage.Close()
 	reader, root, sourceDir := borrowedDiskBundle(t, storage)
-	disk, err := reader.ExportDisk(context.Background(), ExportDiskRequest{SourceRef: root, DiskName: "work", OutputDir: t.TempDir()})
+	output := t.TempDir()
+	disk, err := reader.publishTestDisk(context.Background(), diskPublishInput{SourceRef: root, DiskName: "work", Target: PublicationTarget{Kind: PublicationDirectory, Directory: output}})
 	requireDiskIO(t, err)
 	requireDiskIO(t, os.RemoveAll(sourceDir))
-	got := readExportedDisk(t, storage, disk)
+	got := readExportedDisk(t, storage, disk, output)
 	if !bytes.Equal(got[:4096], bytes.Repeat([]byte{'P'}, 4096)) || !bytes.Equal(got[4096:], bytes.Repeat([]byte{'T'}, 4096)) {
 		t.Fatal("private Bundle was mistaken for published Store content")
 	}
@@ -279,14 +277,15 @@ func TestExportDiskTransformsPublishedLegacySandboxLayer(t *testing.T) {
 	sink := snapshot.NewFileSink(sourceDir, "source", nil, false, nil)
 	defer sink.Close()
 	ref, _ := exportDiskSource(t, sink, config.PortableDiskConfig{Name: "work", PortableRootConfig: config.PortableRootConfig{Base: parent}})
-	disk, err := storage.ExportDisk(ctx, ExportDiskRequest{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", OutputDir: t.TempDir(), RefLocations: config.RefLocations{"parents": parentDir}})
+	output := t.TempDir()
+	disk, err := storage.publishTestDisk(ctx, diskPublishInput{SourceRef: ref, SourceDir: sourceDir, DiskName: "work", RefLocations: config.RefLocations{"parents": parentDir}, Target: PublicationTarget{Kind: PublicationDirectory, Directory: output}})
 	requireDiskIO(t, err)
 	if disk.Base == parent || *disk.Size != 8192 {
 		t.Fatalf("legacy Sandbox bytes retained as pure disk: %+v", disk)
 	}
 	requireDiskIO(t, os.RemoveAll(parentDir))
 	requireDiskIO(t, os.RemoveAll(sourceDir))
-	if !bytes.Equal(readExportedDisk(t, storage, disk), bytes.Repeat([]byte{7}, 8192)) {
+	if !bytes.Equal(readExportedDisk(t, storage, disk, output), bytes.Repeat([]byte{7}, 8192)) {
 		t.Fatal("legacy Sandbox payload conversion changed disk content")
 	}
 }

@@ -108,11 +108,10 @@ func TestCheckpointMemoryRefPreflightOnlyForFastCapture(t *testing.T) {
 			}
 			req := ctl.Request{CheckpointID: "next"}
 			tc.adjust(&opts, &req)
-			// The synchronous path retains its own graph validation. The fast
-			// preflight must not resolve this deliberately invalid binding.
+			// Unsupported retention must reject before resolving the deliberately invalid graph.
 			save, err := prepareCheckpointMemorySave(context.Background(), req, opts, nil, "")
-			if save != nil || err != nil {
-				t.Fatalf("non-fast capture entered fast graph preparation: %v %v", save, err)
+			if save != nil || (err == nil) != (tc.name == "unnamed-capture") || err != nil && strings.Contains(err.Error(), "invalid://memory") {
+				t.Fatalf("unexpected retention preflight: %v %v", save, err)
 			}
 		})
 	}

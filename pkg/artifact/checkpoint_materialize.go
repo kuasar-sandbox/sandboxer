@@ -14,9 +14,7 @@ import (
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
-	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
-	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
 // DiffCheckpointBaseID binds a DIFF to its complete immutable portable graph.
@@ -57,9 +55,9 @@ func DiffCheckpointBaseID(root config.PortableRootConfig) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// materializeCheckpointRoot consumes each pinned version once into private
-// ordinary artifacts. Later publication/rewrite may read those artifacts more
-// than once without strengthening the fixed-version sequential export API.
+// materializeCheckpointRoot builds an ordinary logical view over fixed versions.
+// It creates no carrier or payload copy. The caller keeps the returned cleanup
+// alive through planning, identity preparation, writing and verification.
 func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publishScope, root *sandboxfile.Root) (_ *sandboxfile.Root, _ func() error, retErr error) {
 	if root.Checkpoint == nil {
 		return root, func() error { return nil }, nil
@@ -68,13 +66,29 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 		return nil, nil, errors.New("checkpoint source has no local carrier directory")
 	}
 	pins := p.checkpointPins
+	ownedPins := pins == nil
+	var closes []func() error
+	cleanup := func() error {
+		var err error
+		for i := len(closes) - 1; i >= 0; i-- {
+			err = errors.Join(err, closes[i]())
+		}
+		if ownedPins {
+			err = errors.Join(err, pins.Close())
+		}
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, cleanup())
+		}
+	}()
 	var err error
 	if pins == nil {
 		pins, err = p.storage.PinDiffCheckpoints(ctx, scope.relativeDir, root.Checkpoint)
 		if err != nil {
 			return nil, nil, err
 		}
-		defer func() { retErr = errors.Join(retErr, pins.Close()) }()
 	} else {
 		actual, err := os.Stat(scope.relativeDir)
 		if err != nil {
@@ -106,31 +120,6 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			return nil, nil, fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name)
 		}
 	}
-	directory, err := os.MkdirTemp("", "sandbox-checkpoint-materialize-")
-	if err != nil {
-		return nil, nil, err
-	}
-	cleanup := func() error { return os.RemoveAll(directory) }
-	defer func() {
-		if retErr != nil {
-			retErr = errors.Join(retErr, cleanup())
-		}
-	}()
-	// Only generated payloads need a private location. Original immutable refs
-	// retain their selectors and resolve in the actual source carrier scope.
-	tempLocation := "checkpoint-temp-" + diffstore.NewDiffID()
-	locations := make(config.RefLocations, len(p.locations)+1)
-	for k, v := range p.locations {
-		locations[k] = v
-	}
-	locations[tempLocation] = directory
-	p.locations = locations
-	if p.transientLocations == nil {
-		p.transientLocations = make(map[string]bool)
-	}
-	p.transientLocations[tempLocation] = true
-	sink := snapshot.NewFileSink(directory, "checkpoint-materialize", p.storage.LocalCodec(), p.storage.LocalRequired(), p.logf)
-	defer func() { retErr = errors.Join(retErr, sink.Close()) }()
 	graph, err := root.Portable.Clone()
 	if err != nil {
 		return nil, nil, err
@@ -142,20 +131,20 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 		}
 		var raw string
 		if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
-			raw, err = p.materializeFullDisk(ctx, sink, scope, disk, pins.Disks[disk.Name])
+			view, e := p.checkpointFullDisk(ctx, scope, disk, pins.Disks[disk.Name])
+			if e != nil {
+				return nil, nil, e
+			}
+			closes = append(closes, view.Close)
+			raw, err = p.registerFrozenSource(ctx, RoleOverlay, view)
 			graph.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
 		} else {
-			raw, _, err = sink.AbsorbOverlaySource(ctx, pins.Disks[disk.Name])
+			raw, err = p.registerFrozenSource(ctx, RoleOverlay, pins.Disks[disk.Name])
 		}
 		if err != nil {
 			return nil, nil, err
 		}
-		ref, err := manifest.ParseRef(raw)
-		if err != nil {
-			return nil, nil, err
-		}
-		ref.Location = tempLocation
-		refs[i] = ref.String()
+		refs[i] = raw
 	}
 	cfg, err := graph.MaterializedCheckpoint(refs)
 	if err != nil {
@@ -169,49 +158,35 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if err != nil {
 		return nil, nil, err
 	}
-	raw, path, err := sink.AbsorbSandbox(ctx, source)
+	materialized, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
 	if err != nil {
 		return nil, nil, err
-	}
-	ref, err := manifest.ParseRef(raw)
-	if err != nil {
-		return nil, nil, err
-	}
-	stream, err := p.storage.OpenFileWithLocations(ctx, path, ref, p.locations)
-	if err != nil {
-		return nil, nil, err
-	}
-	materialized, err := sandboxfile.Open(ctx, stream)
-	if err != nil {
-		return nil, nil, err
-	}
-	if p.report != nil {
-		p.report.checkpoints = append(p.report.checkpoints, checkpointPublication{directory: pins.Directory, identity: pins.identity, refs: append([]DiffCheckpointRef(nil), pins.Refs...)})
 	}
 	return materialized, cleanup, nil
 }
 
 // A checkpoint on a maximum-depth pure block graph must materialize the
 // complete view. The checkpoint owner retains the pinned top stream.
-func (p *Publisher) materializeFullDisk(ctx context.Context, sink *snapshot.FileSink, scope publishScope, disk config.PortableDiskConfig, top fetch.Stream) (_ string, retErr error) {
-	streams := []fetch.Stream{top}
+func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, disk config.PortableDiskConfig, top fetch.Stream) (_ fetch.Stream, retErr error) {
+	streams := []fetch.Stream{borrowedMemorySource{top}}
 	defer func() {
-		for _, stream := range streams[1:] {
-			retErr = errors.Join(retErr, stream.Close())
+		if retErr != nil {
+			for _, stream := range streams[1:] {
+				retErr = errors.Join(retErr, stream.Close())
+			}
 		}
 	}()
 	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
 		stream, _, err := p.open(ctx, raw, scope)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		streams = append(streams, stream)
 		if stream.Size() > top.Size() {
-			return "", errors.New("checkpoint immutable layer exceeds writable capacity")
+			return nil, errors.New("checkpoint immutable layer exceeds writable capacity")
 		}
 	}
-	ref, _, err := sink.AbsorbOverlaySource(ctx, fetch.NewLayered(streams...))
-	return ref, err
+	return fetch.NewLayered(streams...), nil
 }
 
 func (p *Publisher) keepPortable(ctx context.Context, raw string, scope publishScope) (string, bool, error) {

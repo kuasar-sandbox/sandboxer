@@ -116,7 +116,7 @@ finish_capture() {
 capture() {
     local kind=$1 id=$2
     shift 2
-    "$BIN/sandbox-ctl" "$kind" --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT" \
+    "$BIN/sandbox-ctl" checkpoint create --snapshot="$([ "$kind" = snapshot ] && echo true || echo false)" --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT" \
         --checkpoint "$id" --json "$@" >"$OUT/$id.json" 2>"$OUT/$id.log"
 }
 capture_path() {
@@ -337,7 +337,7 @@ PY
 assert_list "$PATH_ID" ""
 
 # Validation must fail before suspending the guest or publishing a version.
-if "$BIN/sandbox-ctl" snapshot --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
+if "$BIN/sandbox-ctl" checkpoint create --snapshot=true --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
     --checkpoint rejected --output "$WORK/wrong-directory" >"$OUT/rejected.log" 2>&1; then
     e2e_fail "checkpoint capture accepted an unrelated output directory"
 fi
@@ -382,15 +382,9 @@ if "$BIN/sandbox-ctl" checkpoint gc --checkpoint-dir "$CP_DIR" --json >"$OUT/off
     e2e_fail "offline GC bypassed a live directory owner"
 fi
 
-# Reverse order: owner is live before publication pins; guest overwrites proceed.
-# Successful publish routes exact deletion back through the live owner's gate.
-python3 - "$CP_DIR" "$SID" "$OUT/publish-sources.json" <<'PY'
-import json,sys
-# This serial case owns the full registry. The live runtime adds snapshot-b;
-# export-a has no remaining durable registration after successful publication.
-json.dump([{'Directory':sys.argv[1],'SandboxID':sys.argv[2],'Retain':[]}],open(sys.argv[3],'w'))
-PY
-"$BIN/sandbox-ctl" publish --json --delete-checkpoint --checkpoint-sources "$(cat "$OUT/publish-sources.json")" --manifest-config "$WORK/ref-required.yaml" \
+# Publication pins a fixed source while guest writes proceed. It never deletes
+# source versions; the independent delete below supplies the complete keep set.
+"$BIN/sandbox-ctl" publish --json --manifest-config "$WORK/ref-required.yaml" \
     --to-ref-location "portable=file://$WORK/published-a" "$E_A" >"$OUT/published-a.json" 2>"$OUT/published-a.log" &
 PUB_A=$!
 PUBLISH_PIDS+=("$PUB_A")
@@ -423,8 +417,8 @@ AUTO_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sna
 MANIFEST_KEY="$REF_KEY" "$BIN/sandbox-ctl" info --json \
     --ref-location "portable=file://$WORK/published-auto" "$AUTO_REF" >"$OUT/auto.info.json"
 assert_no_restore_pins "$CP_DIR"
-assert_list "$PATH_ID" snapshot-b
-# Retry the original exact set after publication has already tombstoned it.
+assert_list "$PATH_ID" export-a,snapshot-b
+# Independent deletion of the exact set after successful publication.
 DELETE_ARGS=()
 while IFS= read -r id; do DELETE_ARGS+=(--diff-id "$id"); done < <(python3 - "$OUT/initial-version-refs.json" <<'PY'
 import json, sys
@@ -433,7 +427,7 @@ for r in json.load(open(sys.argv[1])):
         print(r['diff_id'])
 PY
 )
-[ "${#DELETE_ARGS[@]}" -eq 6 ] || e2e_fail "expected exact references for three deleted disks"
+[ "${#DELETE_ARGS[@]}" -eq 6 ] || e2e_fail "expected exact references for three selected disks"
 "$BIN/sandbox-ctl" checkpoint delete --path-id "$PATH_ID" --run-root "$RUN_ROOT"     --checkpoint export-a "${DELETE_ARGS[@]}" --sources '{"retain":[]}' --json >"$OUT/delete-retry.json"
 assert_list "$PATH_ID" snapshot-b
 sha256sum -c "$OUT/source-artifacts.hashes"
@@ -490,7 +484,7 @@ check_hashes mode-disabled
 check_exported_trim "$WORK/single-trim/$SID.sandbox" single-trim
 assert_no_restore_pins "$CP_DIR"
 set +e
-"$BIN/sandbox-ctl" export --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT"     --checkpoint unsupported --resume >"$OUT/unsupported.log" 2>&1
+"$BIN/sandbox-ctl" checkpoint create --snapshot=false --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT"     --checkpoint unsupported --resume >"$OUT/unsupported.log" 2>&1
 UNSUPPORTED_STATUS=$?
 set -e
 [ "$UNSUPPORTED_STATUS" -eq 78 ] || e2e_fail "legacy checkpoint exit=$UNSUPPORTED_STATUS, want 78"

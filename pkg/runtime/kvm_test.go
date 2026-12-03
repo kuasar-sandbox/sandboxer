@@ -91,13 +91,19 @@ func TestKVMRuntimeLaunch(t *testing.T) {
 	}
 	// Prewarm memory capture/restore is not a supported SDK lifecycle.
 	// These operations must reject without consuming the later live Launch.
-	for name, capture := range map[string]func(context.Context, ctl.Request) (ctl.Response, error){
-		"snapshot": owner.Snapshot, "export": owner.Export,
+	for name, capture := range map[string]func() (ctl.Response, error){
+		"snapshot": func() (ctl.Response, error) {
+			return owner.Snapshot(ctx, SnapshotRequest{OutputDir: filepath.Join(root, "rejected")})
+		},
+		"export": func() (ctl.Response, error) {
+			return owner.Export(ctx, ExportRequest{OutputDir: filepath.Join(root, "rejected")})
+		},
 	} {
-		if _, err := capture(ctx, ctl.Request{}); err == nil || !strings.Contains(err.Error(), "runtime_ready") {
+		if _, err := capture(); err == nil || !strings.Contains(err.Error(), "runtime_ready") {
 			t.Fatalf("base %s=%v", name, err)
 		}
 	}
+
 	for _, kind := range []string{proto.TypeRestore, proto.TypeAttach, proto.TypeQuiesce} {
 		reply, err := host.RoundTripContext(ctx, &proto.Message{Type: kind, ID: 18}, 5*time.Second)
 		if err != nil || reply.Type != proto.TypeError || !strings.Contains(reply.Msg, "workload not launched") {

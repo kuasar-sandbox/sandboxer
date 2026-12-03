@@ -130,30 +130,25 @@ Usage:
   sandbox-ctl reset     --checkpoint-dir <dir> --sandbox-id <sid>
                         --instance-id <instance-id> --run-id <run-id>
                         --operation-id <id> [--manifest-config <path>] [--json]
-  sandbox-ctl export    [--sandbox-id <sid>] [--path-id <leaf>]
-                        (--output <out_dir> | --upload | --checkpoint <ID>)
-                        [--mode local|bundle] [--resume]
+  sandbox-ctl snapshot  [--sandbox-id <sid>] [--path-id <leaf>]
+                        --output <dir> [--mode local|bundle] [--resume] [--json]
+                        [--drop-caches] [--merge-ref=true|false]
                         [--run-root <dir>] [--timeout <sec>]
-  # With --checkpoint, optional --output must be the owner's checkpoint directory.
-  sandbox-ctl export    --source-ref <saved-E-or-S> --disk <name>
-                        (--output <dir> | --upload [--to-ref-location name=file:///absolute/path])
-                        [--source-dir <dir>] [--manifest-config <file>] [--ref-location name=file:///path]
+  sandbox-ctl export    [--sandbox-id <sid>] [--path-id <leaf>]
+                        --output <dir> [--disk <name>] [--mode local|bundle]
+                        [--resume] [--json] [--run-root <dir>] [--timeout <sec>]
+  sandbox-ctl export    --state-dir <dir> --run-id <exact-run-id> --output <dir>
+                        [--disk <name>] [--mode local|bundle] [--manifest-config <path>] [--json]
+  sandbox-ctl checkpoint create --checkpoint <ID> [--snapshot=false|true]
+                        [--path-id <leaf>] [--disk <name>] [--mode local|bundle] [--json]
+                        [--resume]
+                        memory checkpoints require a holder and do not accept --resume
+  sandbox-ctl checkpoint list|delete (--sandbox-id <sid> | --checkpoint-dir <dir>)
+                        [--path-id <leaf>] [--checkpoint <ID>] [--diff-id <ID> ...] [--json]
+  sandbox-ctl checkpoint gc --checkpoint-dir <dir> [--json]
   sandbox-ctl disk bind --path-id <leaf> --disk <name> --disk-spec <file|->
                         [--ref-location name=file:///path]
   sandbox-ctl disk list --path-id <leaf>
-  sandbox-ctl checkpoint list|delete (--sandbox-id <sid> | --checkpoint-dir <dir>)
-  sandbox-ctl checkpoint gc --checkpoint-dir <dir> [--json]
-                        [--path-id <leaf>] [--checkpoint <ID>] [--diff-id <ID> ...] [--json]
-  sandbox-ctl export    --from <flattened-erofs-ref> --config sandbox.yaml
-                        [--sandbox-id <sid>] (--output <out_dir> | --upload)
-                        [--mode local|bundle] [--manifest-config <path>]
-                        [--ref-location name=file:///absolute/path ...]
-                        [--timeout <sec>]
-  sandbox-ctl snapshot  [--sandbox-id <sid>] [--path-id <leaf>]
-                        (--output <out_dir> | --upload | --checkpoint <ID>)
-                        [--mode local|bundle] [--resume]
-                        [--drop-caches] [--merge-ref=true|false]
-                        [--run-root <dir>] [--timeout <sec>]
   sandbox-ctl exec      [--sandbox-id <sid>] [--path-id <leaf>] [--run-root <dir>]
                         [--proxy <http[s]://host[:port]>] [--proxy-header 'Name: value' ...]
                         [--cwd <dir>]
@@ -172,9 +167,14 @@ Usage:
                         [--saved] [--offline | --file <path>]
                         [--history --cursor <offset> --limit <1..100>]
                         read lossless JSON; never triggers observation or saving
-  sandbox-ctl publish   [--manifest-config <p> | --to-ref-location name=file:///path]
-                        [--ref-location name=file:///absolute/path ...] [--quiet] [--json] <artifact>
-                        publish E/S; print its final root or JSON roots and removedRefs
+  sandbox-ctl publish   [--manifest-config <p>]
+                        [--to-ref-location name=file:///path | --output <dir>]
+                        [--source-dir <dir>] [--disk <name>] [--quiet] [--json] <frozen-E/S/Disk/checkpoint>
+                        [--ref-location name=file:///absolute/path ...]
+  sandbox-ctl publish   --from <flattened-erofs-ref> --config sandbox.yaml
+                        [--manifest-config <p>] [--to-ref-location name=file:///path | --output <dir>]
+                        [--ref-location name=file:///absolute/path ...] [--json]
+                        publish frozen sources; no live capture or source deletion
   sandbox-ctl upload-snapshot
                         same options and output as publish; historical alias
 
@@ -215,7 +215,7 @@ both modes --timeout=0 is unbounded.
 snapshot always captures memory execution state. At one freeze point it emits
 the current Sandbox E first and Snapshot S last; S points to E. Local output
 defaults to content-addressed tarstreams, mode=bundle writes one Manifest
-Bundle, and --upload writes the same logical graph to the Manifest store.
+Bundle. Publish the frozen result separately to Store or a shared directory.
 By default a successful live export/snapshot destroys the sandbox; --resume
 keeps the original C0, writable diffs, and memory parent running. Recovery
 reattaches the guest MUX before success is reported; an unrecoverable reattach

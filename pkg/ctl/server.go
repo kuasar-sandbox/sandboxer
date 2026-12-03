@@ -169,11 +169,15 @@ func (s *Server) handle(conn *net.UnixConn) {
 		return
 	}
 
-	if (req.Type == TypeCheckpointSnapshotRequest || req.Type == TypeCheckpointExportRequest) && req.CheckpointID == "" {
-		_ = WriteMessage(conn, Response{Type: TypeError, Msg: "checkpoint capture requires a nonempty ID"})
-		_ = conn.Close()
-		return
+	switch req.Type {
+	case TypeSnapshotRequest, TypeExportRequest, TypeCheckpointSnapshotRequest, TypeCheckpointExportRequest, TypeExportReportRequest:
+		if err := ValidateCaptureRequest(req); err != nil {
+			_ = WriteMessage(conn, Response{Type: TypeError, Msg: err.Error()})
+			_ = conn.Close()
+			return
+		}
 	}
+
 	switch req.Type {
 	case TypeShutdownRequest:
 		s.serveShutdown(conn, req)
@@ -312,12 +316,9 @@ func (s *Server) handle(conn *net.UnixConn) {
 		}
 		return
 
-	case TypeExportRequest, TypeCheckpointExportRequest, TypeExportReportRequest:
+	case TypeExportRequest, TypeCheckpointExportRequest:
 		defer conn.Close()
-		if req.Type == TypeExportReportRequest && (!req.Upload || req.OutDir != "" || req.CheckpointID != "") {
-			_ = WriteMessage(conn, Response{Type: TypeError, Msg: "export report requires upload without a local checkpoint"})
-			return
-		}
+
 		if s.ExportHandler == nil {
 			code := ""
 			if req.Type == TypeCheckpointExportRequest {
@@ -334,9 +335,7 @@ func (s *Server) handle(conn *net.UnixConn) {
 			resp.Type = TypeExportDone
 		}
 		writeResponse := func(w io.Writer, r Response) error { return WriteMessage(w, r) }
-		if req.Type == TypeExportReportRequest {
-			writeResponse = WriteExportReportResponse
-		}
+
 		if writeErr := writeCaptureResponseWith(conn, resp, writeResponse); writeErr != nil {
 			s.Logf("ctl.sock: write export resp: %v", writeErr)
 		}

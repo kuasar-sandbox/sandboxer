@@ -315,8 +315,8 @@ func StartRuntime(ctx context.Context, spec RuntimeSpec) (_ *Runtime, retErr err
 		if err := spec.CurrentRun.Validate(); err != nil {
 			return nil, err
 		}
-		if !spec.EnableCheckpoint || spec.SandboxID != spec.CurrentRun.SandboxID {
-			return nil, errors.New("current disk retention requires checkpoint mode and matching sandbox identity")
+		if spec.SandboxID != spec.CurrentRun.SandboxID {
+			return nil, errors.New("current disk retention requires matching sandbox identity")
 		}
 		copy := *spec.CurrentRun
 		spec.CurrentRun = &copy
@@ -794,7 +794,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			return fail(err)
 		}
 	}
-	if r.spec.EnableCheckpoint {
+	if r.spec.EnableCheckpoint || r.spec.CurrentRun != nil {
 		directory := filepath.Join(r.baseDir, "checkpoint")
 		r.checkpointOwner = r.spec.checkpointOwner
 		if r.checkpointOwner == nil {
@@ -805,6 +805,9 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		}
 		if r.spec.checkpointPlan == nil {
 			r.spec.checkpointPlan, err = PrepareCheckpointDiskPlan(cfg, nil, directory, nil)
+			if r.spec.checkpointPlan != nil {
+				r.spec.checkpointPlan.Ordinary = !r.spec.EnableCheckpoint
+			}
 			if err != nil {
 				return fail(err)
 			}
@@ -881,7 +884,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		}
 		portable.Boot.DiskCapabilities = &required
 	}
-	if r.spec.EnableCheckpoint {
+	if r.spec.EnableCheckpoint || r.spec.CurrentRun != nil {
 		parent := ""
 		if spec.SourceBinding != nil {
 			parent = spec.SourceBinding.SandboxRef
@@ -1086,6 +1089,18 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			return fail(e)
 		}
 		logical = append(logical, d)
+	}
+	if r.spec.CurrentRun != nil && !r.spec.EnableCheckpoint {
+		for _, d := range logical {
+			if d.Cow != nil {
+				if err := d.Cow.WaitMaterialized(ctx); err != nil {
+					return fail(err)
+				}
+			}
+		}
+		if err := r.diskStorage.SealCurrentDisks(r.checkpointOwner, *r.spec.CurrentRun); err != nil {
+			return fail(err)
+		}
 	}
 	// Every root/data writer now belongs to Runtime and can serve its active
 	// DIFF independently. Release only preparation readers, before advertising
@@ -1571,15 +1586,44 @@ func (r *Runtime) Stats(ctx context.Context) (*ctl.ResourceStats, error) {
 // A destroy-mode result completes its required retirement continuation. A
 // frozen checkpoint can still own a background save; executable adapters keep
 // the process alive with WaitMemorySave after observing Runtime.Wait.
-func (r *Runtime) Snapshot(ctx context.Context, req ctl.Request) (ctl.Response, error) {
-	return r.capture(ctx, req, false)
+type SnapshotRequest struct {
+	OutputDir  string
+	Mode       string
+	Resume     bool
+	DropCaches *bool
+	MergeRef   *bool
+}
+type ExportRequest struct {
+	OutputDir, Mode, DiskName string
+	Resume                    bool
+}
+type CheckpointCreateRequest struct {
+	ID                          string
+	Snapshot                    bool
+	DiskName, Mode              string
+	Resume                      bool
+	DropCaches, MergeRef        *bool
+	NoWaitForPreviousMemorySave bool
+	HostRetirement              *ctl.HostRetirementPermit
 }
 
-// Export captures portable workload disk state without changing the format.
-func (r *Runtime) Export(ctx context.Context, req ctl.Request) (ctl.Response, error) {
-	return r.capture(ctx, req, true)
+func (r *Runtime) Snapshot(ctx context.Context, req SnapshotRequest) (ctl.Response, error) {
+	return r.capture(ctx, ctl.Request{Type: ctl.TypeSnapshotRequest, OutDir: req.OutputDir, Mode: req.Mode, ResumeAfter: req.Resume, DropCaches: req.DropCaches, MergeRef: req.MergeRef}, false)
+}
+func (r *Runtime) Export(ctx context.Context, req ExportRequest) (ctl.Response, error) {
+	return r.capture(ctx, ctl.Request{Type: ctl.TypeExportRequest, OutDir: req.OutputDir, Mode: req.Mode, ResumeAfter: req.Resume, DiskName: req.DiskName}, true)
+}
+func (r *Runtime) CheckpointCreate(ctx context.Context, req CheckpointCreateRequest) (ctl.Response, error) {
+	kind := ctl.TypeCheckpointExportRequest
+	if req.Snapshot {
+		kind = ctl.TypeCheckpointSnapshotRequest
+	}
+	return r.capture(ctx, ctl.Request{Type: kind, CheckpointID: req.ID, DiskName: req.DiskName, Mode: req.Mode, ResumeAfter: req.Resume, DropCaches: req.DropCaches, MergeRef: req.MergeRef, NoWaitForPreviousMemorySave: req.NoWaitForPreviousMemorySave, HostRetirement: req.HostRetirement}, !req.Snapshot)
 }
 func (r *Runtime) capture(ctx context.Context, req ctl.Request, export bool) (ctl.Response, error) {
+	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return ctl.Response{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return ctl.Response{}, err
 	}

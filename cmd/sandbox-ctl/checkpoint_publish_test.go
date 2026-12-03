@@ -3,11 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
@@ -19,7 +17,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
-func TestPublishCheckpointCleanupFailureReturns79WithUsableJSONArtifact(t *testing.T) {
+func TestPublishCheckpointPreservesVersionsAndReturnsUsableJSONArtifact(t *testing.T) {
 	usePlaintextRefConfig(t)
 	ctx := context.Background()
 	directory, output := t.TempDir(), t.TempDir()
@@ -28,8 +26,7 @@ func TestPublishCheckpointCleanupFailureReturns79WithUsableJSONArtifact(t *testi
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	// No owner route is published: publication may pin the live source, while
-	// opt-in cleanup must fail instead of bypassing its directory owner.
+	// Publication pins the live source and never requests source deletion.
 	portable := testRunFromPortable(t)
 	portable.Boot.Root = config.PortableRootConfig{Base: "self"}
 	portable, err = portable.Checkpointed("")
@@ -57,16 +54,15 @@ func TestPublishCheckpointCleanupFailureReturns79WithUsableJSONArtifact(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources, _ := json.Marshal([]artifact.Checkpoint{{Directory: directory, SandboxID: "cli", Retain: []artifact.CheckpointSource{}}})
 	rc, stdout, stderr := captureInfoOutput(t, func() int {
-		return publishCmd([]string{"--delete-checkpoint", "--checkpoint-sources", string(sources), "--json", "--to-ref-location", "result=file://" + output, path})
+		return publishCmd([]string{"--json", "--to-ref-location", "result=file://" + output, path})
 	})
-	if rc != 79 || !strings.Contains(stderr, "publication succeeded; checkpoint cleanup failed") {
+	if rc != 0 {
 		t.Fatalf("rc=%d stdout=%q stderr=%q", rc, stdout, stderr)
 	}
 	report, err := artifact.DecodePublishReport([]byte(stdout), artifact.RoleSandbox)
 	if err != nil {
-		t.Fatalf("cleanup failure lost successful JSON result: %v", err)
+		t.Fatalf("publication lost successful JSON result: %v", err)
 	}
 	ref, err := manifest.ParseRef(report.SandboxRef)
 	if err != nil {
@@ -154,17 +150,17 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 					done <- ctl.WriteMessage(conn, resp)
 				}()
 				rc, stdout, stderr := captureInfoOutput(t, func() int {
-					args := []string{"--sandbox-id", "sid", "--run-root", directory, "--checkpoint", "cp", "--json"}
+					args := []string{"create", "--sandbox-id", "sid", "--run-root", directory, "--checkpoint", "cp", "--json"}
 					if command == "snapshot" {
-						return snapshotCmd(args)
+						return checkpointCmd(append(args, "--snapshot=true"))
 					}
-					return exportCmd(args)
+					return checkpointCmd(args)
 				})
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
 				want := 78
-				if failure == "io" {
+				if failure != "unsupported" {
 					want = 1
 				}
 				if rc != want || stdout != "" || stderr == "" {
