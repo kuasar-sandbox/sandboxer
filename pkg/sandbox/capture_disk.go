@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -41,14 +42,34 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 	if opts.SourceBinding != nil {
 		parent = opts.SourceBinding.RelativeDir
 	}
+	known := bundleKnownRefPaths(opts)
+	// Portable basenames identify immutable bytes; the running host graph owns
+	// their physical bindings, which need not share the source E's directory.
+	disk.BaseFromRefs = append([]string(nil), disk.BaseFromRefs...)
+	if req.CheckpointID == "" {
+		fields := []*string{&disk.Base}
+		for j := range disk.BaseFromRefs {
+			fields = append(fields, &disk.BaseFromRefs[j])
+		}
+		for _, field := range fields {
+			if path := known[*field]; path != "" {
+				ref, err := manifest.ParseBaseRef(*field)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ref.Scheme == manifest.RefSchemeFile && ref.Location == "" {
+					ref.Path = path
+					*field = ref.String()
+				}
+			}
+		}
+	}
 	if req.CheckpointID != "" {
-		known := bundleKnownRefPaths(opts)
 		role := dependencyDiskLayer
 		if disk.PureBlock {
 			role = dependencyPureBlock
 		}
 		fields := []*string{&disk.Base}
-		disk.BaseFromRefs = append([]string(nil), disk.BaseFromRefs...)
 		for i := range disk.BaseFromRefs {
 			fields = append(fields, &disk.BaseFromRefs[i])
 		}
