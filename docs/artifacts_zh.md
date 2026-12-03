@@ -444,13 +444,17 @@ Portable 内容包括:
 
 Portable 内容排除:
 
-- cgroup path/fd/controller、overhead/watermark/startup、`resources.diff_cow` 缓存策略;
+- cgroup path/fd/controller、overhead/watermark/startup、`resources.diff_cow` 策略与 `resources.network` QoS;
 - TAP/TapFD provider、helper、socket以及 IP/MAC/hostname;
 - CH binary、run-root/base-root、active diff path;
 - manifest/customer key、crypto secret、access token、ref-location host path;
 - restore prefetch、host protocol timeout;
 - stdio/forward endpoint;
 - `ephemeral_files` 和 `launch.ephemeral_env`.
+
+快照的 CH 配置仍可能包含捕获时的网络 limiter。Restore 按当前 Host 的
+[网络策略](configuration_zh.md#network-qos)在本次运行配置中替换或删除它；
+它不属于 portable 策略。
 
 Local immutable ref 必须是 basename + identity,例如:
 

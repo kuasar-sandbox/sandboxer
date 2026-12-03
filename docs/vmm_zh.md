@@ -253,6 +253,31 @@ Sandboxer 重写捕获配置中 zone 的 `uffd_socket`，并将继承的 memfd �
 解析器要求 zone `id`，平台使用 `ram0`。详细命令行见 [CH 参数边界](#vmm-command-line)，
 恢复顺序见 [Runtime 恢复流程](runtime_zh.md#restore)。
 
+<a id="virtio-net-qos"></a>
+
+### 原生 virtio-net 限流
+
+可选的[网络策略](configuration_zh.md#network-qos)使用 CH v51.1 原生能力，
+无需新增 VMM patch。[共用转换](../internal/chnetwork/config.go)将解析后的
+字节/秒与 PPS 写为 `bw_size`/`ops_size`，将
+`bw_refill_time`/`ops_refill_time` 固定为 1000，并将
+`*_one_time_burst` 设为零；不限速的维度不创建桶。冷启动把这些选项追加到
+`--net`；恢复把对应的 `rate_limiter_config.bandwidth`、`.ops` typed
+对象写入捕获的网络配置，全部关闭时删除 limiter。
+
+CH 为每个队列对分别创建 RX、TX limiter。当前冷启动使用一个队列对，
+TAPFD 恢复接受一个队列 FD。原生机制不提供任意多队列对之间共享的网络额度。
+Net 设备快照状态不保留 token 余额，因此恢复使用当前 Host 策略创建新的
+普通满桶。
+
+[v51.1 队列路径](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v51.1/net_util/src/queue_pair.rs)
+先做 TAP I/O，再按 descriptor chain 扣额度，耗尽后停止后续处理。普通
+额度不足使用 100ms 冷却；单次请求大于桶容量时按超额比例计算等待时间。
+[Limiter](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v51.1/rate_limiter/src/lib.rs)
+按经过时间惰性补充，并将 token 增量取整。配置的 1000ms 是补满桶的时间
+基准，不是固定一秒发送窗口或休眠。应结合[计量边界](configuration_zh.md#network-qos)
+测量持续流量，特别关注低 PPS 与 offload 帧。
+
 <a id="patches"></a>
 
 ## patch 提交结构
