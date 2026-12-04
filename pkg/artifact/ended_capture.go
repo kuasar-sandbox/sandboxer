@@ -158,26 +158,15 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 	}
 	// Ordinary E is assembled from read-only upper views. A publisher supplies
 	// local carriers without persisting any hidden versions.
-	var p *Publisher
-	if req.Target.Mode == "" || req.Target.Mode == "local" {
-		p, err = NewDirectoryPublisher(s, req.Target.Directory, locations, nil)
-	} else if req.Target.Mode == "bundle" {
-		cfg := s.ManifestConfig()
-		if cfg == nil {
-			return out, errors.New("bundle capture requires manifest configuration")
-		}
-		admission, e := cfg.WriteAdmission(ctx)
-		if e != nil {
-			return out, e
-		}
-		p, err = NewBundleGraphPublisher(s, cfg, s.CustomerKeyFunc(), admission, "", req.Target.Directory, locations, nil)
-	} else {
-		return out, errors.New("capture mode must be local or bundle")
-	}
+	p, err := NewDirectoryPublisher(s, req.Target.Directory, locations, nil)
 	if err != nil {
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, p.Close()) }()
+	p, err = p.WithMode(req.Target.Mode)
+	if err != nil {
+		return out, err
+	}
 	p = p.operation()
 	scope := publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}
 	cfg, err = cfg.Clone()

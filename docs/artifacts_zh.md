@@ -221,7 +221,7 @@ sandbox-ctl publish \
 
 匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
-`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用创建时的 mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
+`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用创建时的 mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
 <a id="reference-rewriting"></a>
 

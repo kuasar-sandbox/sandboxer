@@ -16,7 +16,6 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
-	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
 // DiskCaptureSource borrows a frozen active upper and its exact immutable graph.
@@ -61,7 +60,8 @@ func (s *ProcessStorage) CaptureDisk(ctx context.Context, input DiskCaptureSourc
 		parent := input.Disk
 		// The immutable lower may predate a capacity increase. Its captured
 		// upper fixes the output capacity; the lower is not a new slot binding.
-		parent.Binding = nil
+		// Clear both fields so a bound slot does not become an unbound lower.
+		parent.Slot, parent.Binding = nil, nil
 		cfg := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{parent}}}
 		older, err := p.openSavedDisk(ctx, cfg, nil, publishScope{relativeDir: input.Directory, fetcher: s.Fetcher()}, parent.Name, input.Upper.Size())
 		if err != nil {
@@ -88,36 +88,9 @@ func (s *ProcessStorage) CaptureDisk(ctx context.Context, input DiskCaptureSourc
 		}
 		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: uint64(size)}}
 	}
-	var refs []string
-	if target.Mode == ctl.SnapshotModeBundle {
-		var err error
-		refs, err = s.deliverDiskLayers(ctx, diskPublishInput{Mode: target.Mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}, layers)
-		if err != nil {
-			return out, err
-		}
-	} else {
-		if err := ensurePublishDirectory(target.Directory); err != nil {
-			return out, err
-		}
-		sink := snapshot.NewFileSink(target.Directory, "disk", s.LocalCodec(), s.LocalRequired(), nil)
-		for _, l := range layers {
-			ref := l.portable
-			if ref == "" {
-				var err error
-				ref, _, err = sink.AbsorbOverlaySource(ctx, l.Stream)
-				if err != nil {
-					return out, errors.Join(err, sink.Close())
-				}
-			}
-			public, err := PublicRef(ref)
-			if err != nil {
-				return out, errors.Join(err, sink.Close())
-			}
-			refs = append(refs, public)
-		}
-		if err := sink.Close(); err != nil {
-			return out, err
-		}
+	refs, err := s.deliverDiskLayers(ctx, diskPublishInput{Mode: target.Mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}, layers)
+	if err != nil {
+		return out, err
 	}
 	out.Disk = DiskV1{Kind: "disk", Version: 1, Size: &size, Base: refs[0], BaseFromRefs: refs[1:]}
 	data, err := json.Marshal(out.Disk)

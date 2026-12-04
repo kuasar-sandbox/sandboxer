@@ -8,6 +8,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
@@ -124,7 +125,7 @@ func (p *Publisher) PublishSandboxGraph(ctx context.Context, source sparse.Sourc
 			}
 		}
 	}
-	scope := publishScope{relativeDir: directory, fetcher: p.storage.Fetcher()}
+	scope := publishScope{format: carrier.Of(source).Format, relativeDir: directory, fetcher: p.storage.Fetcher()}
 	ref, err := op.publishSandboxRoot(ctx, "", scope, root)
 	if err != nil {
 		return PublishResult{}, err

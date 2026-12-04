@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 
+	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
 
@@ -57,14 +60,57 @@ func (p *Publisher) directoryBundleWriter(ctx context.Context, location *locatio
 }
 
 func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Source, inherited string) (string, error) {
+	if inherited == "" {
+		inherited = carrier.Of(source).Format
+	}
+	if target, ok := p.target.(*manifestPublishTarget); ok {
+		if exact := carrier.Of(source).Exact; exact != nil {
+			cfg := p.storage.ManifestConfig()
+			if cfg == nil {
+				// Already-open sources may be borrowed by storage with only a
+				// key resolver; the Store constructor supplies its own config.
+				cfg = target.cfg
+			}
+			_, decryptor, err := manifestcrypto.New(cfg.Crypto)
+			if err != nil {
+				return "", err
+			}
+			return target.PutBundle(ctx, bundlePublishPlan{role: role, root: exact.Key, exactRoot: manifestbundle.ExactManifest{Key: exact.Key, Reader: exact.Reader}, keyFn: p.storage.CustomerKeyFunc(), decryptor: decryptor})
+		}
+	}
 	// Explicit ImageClass Bundle publishers and native Store targets retain their
 	// own contracts; only the ordinary directory publisher selects a file carrier.
 	if location, ok := p.target.(*locationPublishTarget); ok && p.outputFormat(inherited) == ctl.SnapshotModeBundle {
-		writer, err := p.directoryBundleWriter(ctx, location)
+		writer, err := p.bundleWriterForSource(ctx, location, source)
 		if err != nil {
 			return "", err
 		}
 		return writer.Put(ctx, role, source)
 	}
 	return p.target.Put(ctx, role, source)
+}
+
+// PublishLayer publishes one validated immutable leaf. The caller owns source
+// and its selected carrier; metadata-only views retain that carrier's format.
+// It does not traverse references or create a logical root/report.
+func (p *Publisher) PublishLayer(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
+	if p == nil || p.target == nil || source == nil {
+		return "", errors.New("publish layer requires a publisher and source")
+	}
+	switch role {
+	case RoleOverlay, RoleImage, RoleSnapshot:
+	default:
+		return "", errors.New("publish layer requires an image, disk or memory leaf")
+	}
+	return p.put(ctx, role, source, carrier.Of(source).Format)
+}
+
+func (p *Publisher) bundleWriterForSource(ctx context.Context, location *locationPublishTarget, source sparse.Source) (*bundleSourceWriter, error) {
+	if exact := carrier.Of(source).Exact; exact != nil {
+		if p.storage.ManifestConfig() == nil || p.storage.CustomerKeyFunc() == nil {
+			return nil, errors.New("copy Bundle requires source verification credentials")
+		}
+		return &bundleSourceWriter{cfg: p.storage.ManifestConfig(), keyFn: p.storage.CustomerKeyFunc(), admission: exact.Reader.Admission(), location: location.location, directory: location.directory, logf: location.logf, retry: location.retry, fs: location.fs}, nil
+	}
+	return p.directoryBundleWriter(ctx, location)
 }

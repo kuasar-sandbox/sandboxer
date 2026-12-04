@@ -283,7 +283,7 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				}
 				layer.Stream = payload
 				if wrapped {
-					layer.format = "" // extracting a disk from E creates a new disk payload
+					// Removing E metadata preserves its existing disk payload and carrier.
 					layer.portable = ""
 				}
 			}
@@ -377,7 +377,7 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishI
 						return nil, err
 					}
 				}
-				ref, err = pub.target.Put(ctx, RoleOverlay, l.Stream)
+				ref, err = pub.put(ctx, RoleOverlay, l.Stream, l.format)
 				if err != nil {
 					return nil, err
 				}
@@ -390,8 +390,12 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishI
 	refs = make([]string, len(layers))
 	var pub *Publisher
 	defer func() { retErr = errors.Join(retErr, pub.Close()) }()
-	var bundles []sparse.Source
-	var bundleIndexes []int
+	type bundleGroup struct {
+		writer  *bundleSourceWriter
+		sources []sparse.Source
+		indexes []int
+	}
+	var groups []bundleGroup
 	for i, layer := range layers {
 		refs[i] = layer.portable
 		if layer.portable != "" {
@@ -409,8 +413,23 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishI
 			}
 		}
 		if pub.outputFormat(layer.format) == "bundle" {
-			bundles = append(bundles, layer.Stream)
-			bundleIndexes = append(bundleIndexes, i)
+			writer, err := pub.bundleWriterForSource(ctx, pub.target.(*locationPublishTarget), layer.Stream)
+			if err != nil {
+				return nil, err
+			}
+			group := -1
+			for j := range groups {
+				if groups[j].writer.admission == writer.admission {
+					group = j
+					break
+				}
+			}
+			if group < 0 {
+				group = len(groups)
+				groups = append(groups, bundleGroup{writer: writer})
+			}
+			groups[group].sources = append(groups[group].sources, layer.Stream)
+			groups[group].indexes = append(groups[group].indexes, i)
 			continue
 		}
 		var err error
@@ -419,16 +438,12 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishI
 			return nil, err
 		}
 	}
-	if len(bundles) != 0 {
-		writer, err := pub.directoryBundleWriter(ctx, pub.target.(*locationPublishTarget))
+	for _, group := range groups {
+		published, err := group.writer.PutDisk(ctx, group.sources)
 		if err != nil {
 			return nil, err
 		}
-		published, err := writer.PutDisk(ctx, bundles)
-		if err != nil {
-			return nil, err
-		}
-		for i, position := range bundleIndexes {
+		for i, position := range group.indexes {
 			refs[position] = published[i]
 		}
 	}

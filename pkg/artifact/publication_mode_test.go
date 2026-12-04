@@ -240,3 +240,280 @@ func TestPublicationModeKeepsStoreNative(t *testing.T) {
 		})
 	}
 }
+
+// Extracting an existing disk changes its E envelope, not its payload.
+// Both the disk and the enclosing E retain their own actual carriers.
+func TestPublicationExtractedDiskInheritsCarrier(t *testing.T) {
+	for _, parentMode := range []string{"local", "bundle"} {
+		for _, rootMode := range []string{"local", "bundle"} {
+			for _, mode := range []string{"local", "bundle"} {
+				for _, rewrite := range []bool{false, true} {
+					for _, named := range []bool{false, true} {
+						t.Run(fmt.Sprintf("parent-%s/root-%s/mode-%s/rewrite-%t/named-%t", parentMode, rootMode, mode, rewrite, named), func(t *testing.T) {
+							st := modeStorage(t)
+							input, output := t.TempDir(), t.TempDir()
+							body, _ := publishPortable(t, "")
+							parentBytes := bytes.Repeat([]byte{0x31}, 8192)
+							parentSource, err := sandboxfile.BuildSource(publishSource(t, parentBytes), nil, body)
+							requireDiskIO(t, err)
+							parent := modeSource(t, st, input, parentMode, RoleSandbox, parentSource)
+							body, _ = publishPortable(t, parent)
+							rootBytes := bytes.Repeat([]byte{0x42}, 8192)
+							rootSource, err := sandboxfile.BuildSource(publishSource(t, rootBytes), nil, body)
+							requireDiskIO(t, err)
+							source := modeSource(t, st, input, rootMode, RoleSandbox, rootSource)
+							location := ""
+							if named {
+								location = "published"
+							}
+							publisher := modePublisher(t, st, output, location, mode)
+							publisher.locations = config.RefLocations{"published": output}
+							opts := RewriteOptions{}
+							if rewrite {
+								absolute, err := manifest.ParseRef(parent)
+								requireDiskIO(t, err)
+								absolute.Path = filepath.Join(input, absolute.Path)
+								opts.Replacements = []RefReplacement{{Old: parent, New: absolute.String()}}
+							}
+							result, err := publisher.PublishFrozen(t.Context(), FrozenPublishSource{Reference: source, Directory: input}, opts)
+							requireDiskIO(t, err)
+							report, err := result.Report()
+							requireDiskIO(t, err)
+							if len(report.RemovedRefs) != 0 {
+								t.Fatalf("local inputs entered removedRefs: %+v", report)
+							}
+							requireDiskIO(t, os.RemoveAll(input))
+							opened, _ := modeOpen(t, publisher, output, result.Ref, rootMode)
+							root, err := sandboxfile.Open(t.Context(), opened)
+							requireDiskIO(t, err)
+							defer root.Close()
+							if len(root.Portable.Boot.Root.BaseFromRefs) != 1 {
+								t.Fatalf("parent layers changed: %+v", root.Portable.Boot.Root)
+							}
+							disk, _ := modeOpen(t, publisher, output, root.Portable.Boot.Root.BaseFromRefs[0], parentMode)
+							defer disk.Close()
+							if disk.Size() != uint64(len(parentBytes)) {
+								t.Fatalf("extracted disk retains E metadata: size=%d", disk.Size())
+							}
+							got := make([]byte, len(parentBytes))
+							_, err = disk.ReadAt(t.Context(), got, 0)
+							requireDiskIO(t, err)
+							if !bytes.Equal(got, parentBytes) {
+								t.Fatal("parent disk bytes changed")
+							}
+							_, err = root.Payload.ReadAt(t.Context(), got, 0)
+							requireDiskIO(t, err)
+							if !bytes.Equal(got, rootBytes) {
+								t.Fatal("root disk bytes changed")
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDiskPublicationExtractedPayloadInheritsCarrier(t *testing.T) {
+	for _, parentMode := range []string{"local", "bundle"} {
+		for _, mode := range []string{"local", "bundle"} {
+			for _, snapshotRoot := range []bool{false, true} {
+				for _, named := range []bool{false, true} {
+					t.Run(fmt.Sprintf("parent-%s/mode-%s/snapshot-%t/named-%t", parentMode, mode, snapshotRoot, named), func(t *testing.T) {
+						st := modeStorage(t)
+						input, output := t.TempDir(), t.TempDir()
+						body, _ := publishPortable(t, "")
+						want := bytes.Repeat([]byte{0x31}, 8192)
+						parentSource, err := sandboxfile.BuildSource(publishSource(t, want), nil, body)
+						requireDiskIO(t, err)
+						parent := modeSource(t, st, input, parentMode, RoleSandbox, parentSource)
+						_, portable := publishPortable(t, "")
+						portable.Boot.Disks = []config.PortableDiskConfig{{Name: "work", PortableRootConfig: config.PortableRootConfig{Base: parent}}}
+						portable.Mounts = append(portable.Mounts, config.MountConfig{Type: "disk", Source: "work", Target: "/work"})
+						body, err = config.MarshalPortableSandboxConfig(portable)
+						requireDiskIO(t, err)
+						source, err := sandboxfile.BuildSource(publishSource(t, make([]byte, 4096)), nil, body)
+						requireDiskIO(t, err)
+						rootMode := "local"
+						if parentMode == "local" {
+							rootMode = "bundle"
+						}
+						ref := modeSource(t, st, input, rootMode, RoleSandbox, source)
+						if snapshotRoot {
+							cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: ref})
+							requireDiskIO(t, err)
+							source, err := snapshotfile.BuildSource(publishSource(t, make([]byte, 4096)), []byte("{}"), []byte("{}"), cfg)
+							requireDiskIO(t, err)
+							ref = modeSource(t, st, input, rootMode, RoleSnapshot, source)
+						}
+						location := ""
+						if named {
+							location = "published"
+						}
+						result, err := st.PublishDisk(t.Context(), PublishDiskRequest{Mode: mode, Source: FrozenPublishSource{Reference: ref, Directory: input, DiskName: "work"}, Target: PublicationTarget{Kind: PublicationDirectory, Directory: output, Location: location}})
+						requireDiskIO(t, err)
+						if len(result.RemovedRefs) != 0 || len(result.Disk.BaseFromRefs) != 0 {
+							t.Fatalf("extracted disk refs changed: %+v", result)
+						}
+						requireDiskIO(t, os.RemoveAll(input))
+						publisher := modePublisher(t, st, output, location, mode)
+						publisher.locations = config.RefLocations{"published": output}
+						disk, _ := modeOpen(t, publisher, output, result.Disk.Base, parentMode)
+						defer func() { requireDiskIO(t, disk.Close()) }()
+						if disk.Size() != uint64(len(want)) {
+							t.Fatalf("extracted disk retains E metadata: size=%d", disk.Size())
+						}
+						got := make([]byte, len(want))
+						_, err = disk.ReadAt(t.Context(), got, 0)
+						requireDiskIO(t, err)
+						if !bytes.Equal(got, want) {
+							t.Fatal("disk payload changed")
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// A different node chunker cannot change the identity of a copied disk layer.
+func TestDiskPublicationPreservesExistingBundleIdentity(t *testing.T) {
+	for _, generation := range []string{"G1", "G2"} {
+		for _, mode := range []string{"local", "bundle"} {
+			for _, named := range []bool{false, true} {
+				t.Run(fmt.Sprintf("generation-%s/mode-%s/named-%t", generation, mode, named), func(t *testing.T) {
+					st := modeStorage(t)
+					parentCfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+					parentCfg.Chunker.Fixed.Size = "8KiB"
+					parentCfg.Manifest.WriteGeneration = generation
+					parentStorage, err := NewProcessStorageWithCustomerKey(parentCfg, func() ([32]byte, error) { return key, nil })
+					requireDiskIO(t, err)
+					defer parentStorage.Close()
+					input, output := t.TempDir(), t.TempDir()
+					parent := modeSource(t, parentStorage, input, "bundle", RoleOverlay, publishSource(t, bytes.Repeat([]byte{0x37}, 8192)))
+					old, err := manifest.ParseRef(parent)
+					requireDiskIO(t, err)
+					location := ""
+					if named {
+						location = "published"
+					}
+					size := int64(8192)
+					result, err := st.PublishDisk(t.Context(), PublishDiskRequest{Mode: mode, Source: FrozenPublishSource{Directory: input, Disk: &DiskV1{Kind: "disk", Version: 1, Size: &size, Base: parent}}, Target: PublicationTarget{Kind: PublicationDirectory, Directory: output, Location: location}})
+					requireDiskIO(t, err)
+					actual, err := manifest.ParseRef(result.Disk.Base)
+					requireDiskIO(t, err)
+					if actual.DigestScheme != old.DigestScheme || actual.Digest != old.Digest {
+						t.Fatalf("copied disk identity changed: %s -> %s", old.String(), actual.String())
+					}
+					requireDiskIO(t, os.RemoveAll(input))
+					if got := readExportedDisk(t, st, result.Disk, output, config.RefLocations{"published": output}); !bytes.Equal(got, bytes.Repeat([]byte{0x37}, 8192)) {
+						t.Fatal("copied bytes changed")
+					}
+				})
+			}
+		}
+	}
+
+}
+
+func TestDiskPublicationStorePreservesExistingBundleIdentity(t *testing.T) {
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, st := manifestPublisherFixture(t)
+			parentCfg := *cfg
+			parentCfg.Store.Endpoint = ""
+			parentCfg.Chunker.Fixed.Size = "8KiB"
+			parentStorage, err := NewProcessStorageWithCustomerKey(&parentCfg, st.CustomerKeyFunc())
+			requireDiskIO(t, err)
+			defer parentStorage.Close()
+			input := t.TempDir()
+			body := bytes.Repeat([]byte{0x37}, 8192)
+			parent := modeSource(t, parentStorage, input, "bundle", RoleOverlay, publishSource(t, body))
+			old, err := manifest.ParseRef(parent)
+			requireDiskIO(t, err)
+			size := int64(len(body))
+			result, err := st.PublishDisk(t.Context(), PublishDiskRequest{Mode: mode, Source: FrozenPublishSource{Directory: input, Disk: &DiskV1{Kind: "disk", Version: 1, Size: &size, Base: parent}}, Target: PublicationTarget{Kind: PublicationStore}})
+			requireDiskIO(t, err)
+			if result.Disk.Base != "manifest://"+old.Digest {
+				t.Fatalf("Store copy changed identity: %s -> %s", old.String(), result.Disk.Base)
+			}
+			requireDiskIO(t, os.RemoveAll(input))
+			if got := readExportedDisk(t, st, result.Disk, ""); !bytes.Equal(got, body) {
+				t.Fatal("Store copy changed payload")
+			}
+		})
+	}
+}
+
+// NewManifestPublisher accepts a target config independently from storage.
+// Borrowed Bundle sources must retain their exact identity in this arrangement.
+func TestBorrowedBundleUsesExplicitStoreConfiguration(t *testing.T) {
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root-%t", root), func(t *testing.T) {
+			cfg, origin := manifestPublisherFixture(t)
+			parentCfg := *cfg
+			parentCfg.Chunker.Fixed.Size = "8KiB"
+			parentStorage, err := NewProcessStorageWithCustomerKey(&parentCfg, origin.CustomerKeyFunc())
+			requireDiskIO(t, err)
+			defer parentStorage.Close()
+			input := t.TempDir()
+			body := bytes.Repeat([]byte{0x37}, 8192)
+			source, role := publishSource(t, body), RoleOverlay
+			if root {
+				config, _ := publishPortable(t, "")
+				source, err = sandboxfile.BuildSource(source, nil, config)
+				requireDiskIO(t, err)
+				role = RoleSandbox
+			}
+			parent := modeSource(t, parentStorage, input, "bundle", role, source)
+			old, err := manifest.ParseRef(parent)
+			requireDiskIO(t, err)
+			opener := modePublisher(t, origin, t.TempDir(), "", "local")
+			borrowed, _, err := opener.open(t.Context(), parent, publishScope{relativeDir: input})
+			requireDiskIO(t, err)
+			defer borrowed.Close()
+			destination, err := NewProcessStorageWithCustomerKey(nil, origin.CustomerKeyFunc())
+			requireDiskIO(t, err)
+			defer destination.Close()
+			publisher, err := NewManifestPublisher(destination, cfg, nil, nil)
+			requireDiskIO(t, err)
+			defer publisher.Close()
+			var ref string
+			if root {
+				result, err := publisher.PublishSource(t.Context(), role, borrowed)
+				requireDiskIO(t, err)
+				ref = result.Ref
+				if result.SandboxRef != ref {
+					t.Fatal("root report lost sandbox reference")
+				}
+			} else {
+				ref, err = publisher.PublishLayer(t.Context(), role, borrowed)
+				requireDiskIO(t, err)
+			}
+			if ref != "manifest://"+old.Digest {
+				t.Fatalf("borrowed Bundle identity changed: %s -> %s", parent, ref)
+			}
+			// Publication neither takes ownership nor closes a borrowed source.
+			probe := make([]byte, 1)
+			_, err = borrowed.ReadAt(t.Context(), probe, 0)
+			requireDiskIO(t, err)
+			requireDiskIO(t, os.RemoveAll(input))
+			published, _, err := opener.open(t.Context(), ref, publishScope{})
+			requireDiskIO(t, err)
+			defer published.Close()
+			payload := published
+			if root {
+				sandbox, err := sandboxfile.Open(t.Context(), published)
+				requireDiskIO(t, err)
+				defer sandbox.Close()
+				payload = sandbox.Payload
+			}
+			got := make([]byte, len(body))
+			_, err = payload.ReadAt(t.Context(), got, 0)
+			requireDiskIO(t, err)
+			if !bytes.Equal(got, body) {
+				t.Fatal("Store copy changed borrowed payload")
+			}
+		})
+	}
+}

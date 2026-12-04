@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	storeclient "github.com/kuasar-sandbox/accelerator/pkg/store/client"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -100,6 +101,7 @@ type bundlePublishTarget interface {
 }
 
 type manifestPublishTarget struct {
+	cfg    *config.ManifestConfig
 	ing    ingest.Ingester
 	client *storeclient.Client
 	logf   func(string, ...any)
@@ -276,7 +278,7 @@ func NewManifestPublisher(storage *ProcessStorage, cfg *config.ManifestConfig, l
 		return nil, errors.Join(err, client.Close())
 	}
 	return newPublisher(storage, locations, &manifestPublishTarget{
-		ing: ing, client: client, logf: logf,
+		cfg: cfg, ing: ing, client: client, logf: logf,
 	}, logf), nil
 }
 
@@ -796,7 +798,14 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 					}
 					child.relativeDir = filepath.Dir(path)
 				}
-				return selected.OpenManifest(ctx, key)
+				selectedStream, err := selected.OpenManifest(ctx, key)
+				if err != nil {
+					return nil, err
+				}
+				if selected.Reader != nil {
+					selectedStream = carrier.Stream(selectedStream, carrier.Info{Format: "bundle", Exact: &carrier.ExactManifest{Reader: selected.Reader, Key: key}})
+				}
+				return selectedStream, nil
 			}
 			return fetcher.OpenManifest(ctx, key)
 		})

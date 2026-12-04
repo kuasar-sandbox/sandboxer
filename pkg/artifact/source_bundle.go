@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/ingest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
@@ -171,12 +172,19 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 		if err != nil {
 			return nil, err
 		}
-		ingester, err := cfg.NewIngesterWithWriter(keyFn, nil, writer)
-		if err != nil {
-			return nil, err
-		}
 		keys := make([]store.ContentKey, 0, len(sources))
 		for _, source := range sources {
+			if exact := carrier.Of(source).Exact; exact != nil {
+				if err := writer.CopyManifestFromBundle(ctx, exact.Key, exact.Reader); err != nil {
+					return nil, err
+				}
+				keys = append(keys, exact.Key)
+				continue
+			}
+			ingester, err := cfg.NewIngesterWithWriter(keyFn, nil, writer)
+			if err != nil {
+				return nil, err
+			}
 			result, err := ingester.Ingest(ctx, source, ingest.IngestOption{})
 			if err != nil {
 				return nil, err

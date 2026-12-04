@@ -49,7 +49,7 @@ EOF
 
 ASSEMBLY_OUT="$OUT/assembly"
 mkdir -p "$ASSEMBLY_OUT"
-"$BIN/sandbox-ctl" publish --from "$ROOT_IMAGE" --config "$WORK/assembly.yaml" --output "$ASSEMBLY_OUT" --json \
+"$BIN/sandbox-ctl" publish --from "$ROOT_IMAGE" --config "$WORK/assembly.yaml" --output "$ASSEMBLY_OUT" --mode bundle --json \
     >"$OUT/assembly-publish.json"
 ASSEMBLY_E=$(python3 - "$OUT/assembly-publish.json" "$ASSEMBLY_OUT" <<'PY'
 import json, os, sys
@@ -57,6 +57,8 @@ raw = json.load(open(sys.argv[1]))["sandboxRef"]
 assert raw.startswith("file://"), raw
 name = raw.removeprefix("file://")
 assert "/" not in name and chr(92) not in name, name
+assert "@manifest:" not in name, name
+assert open(os.path.join(sys.argv[2], name.split("@")[0]), "rb").read(4) != b"PK" + bytes([3,4]), name
 print("file://" + os.path.join(sys.argv[2], name))
 PY
 )
