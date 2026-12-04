@@ -198,45 +198,55 @@ func closeDiskLayers(layers []savedDiskLayer) error {
 	return err
 }
 
-func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope, name string, upperCapacity ...uint64) (layers []savedDiskLayer, retErr error) {
+func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope, name string) ([]savedDiskLayer, error) {
 	index := slices.IndexFunc(cfg.Boot.Disks, func(d config.PortableDiskConfig) bool { return d.Name == name })
 	if index < 0 {
-		return layers, fmt.Errorf("%w: %s", ErrDiskNotFound, name)
+		return nil, fmt.Errorf("%w: %s", ErrDiskNotFound, name)
 	}
 	disk := cfg.Boot.Disks[index]
 	if disk.Unbound() {
 		return nil, ErrDiskUnbound
 	}
 	if disk.Overlay != nil {
-		return layers, fmt.Errorf("%w: %s", ErrDiskLayout, name)
+		return nil, fmt.Errorf("%w: %s", ErrDiskLayout, name)
 	}
+	var upper fetch.Stream
+	if cp != nil {
+		// Older checkpoints permit a different ordering from boot.disks[].
+		j := slices.IndexFunc(cp.Disks, func(cd sandboxfile.CheckpointNamedDisk) bool { return cd.Name == disk.Name })
+		if j < 0 {
+			return nil, errors.New("checkpoint data disk missing")
+		}
+		cd := cp.Disks[j]
+		if cd.DiffID == "" {
+			return nil, ErrDiskUnbound
+		}
+		if scope.relativeDir == "" {
+			return nil, errors.New("named checkpoint requires local DIFF directory")
+		}
+		view, e := p.storage.openCheckpointVersion(ctx, scope.relativeDir, cp.CheckpointID, cd.DiffID)
+		if e != nil {
+			return nil, e
+		}
+		if view.Info().BaseID != DiffCheckpointBaseID(disk.PortableRootConfig) {
+			return nil, errors.Join(fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name), view.Close())
+		}
+		upper = view
+	}
+	return p.openDiskLayers(ctx, disk, scope, upper)
+}
+
+// openDiskLayers takes ownership of upper, when present. Count it before
+// deciding whether retained parents can stay unopened or must be compacted.
+func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDiskConfig, scope publishScope, upper fetch.Stream) (layers []savedDiskLayer, retErr error) {
 	defer func() {
 		if retErr != nil {
 			retErr = errors.Join(retErr, closeDiskLayers(layers))
 			layers = nil
 		}
 	}()
-	if cp != nil {
-		// Older checkpoints permit a different ordering from boot.disks[].
-		j := slices.IndexFunc(cp.Disks, func(cd sandboxfile.CheckpointNamedDisk) bool { return cd.Name == disk.Name })
-		if j < 0 {
-			return layers, errors.New("checkpoint data disk missing")
-		}
-		cd := cp.Disks[j]
-		if cd.DiffID == "" {
-			return layers, ErrDiskUnbound
-		}
-		if scope.relativeDir == "" {
-			return layers, errors.New("named checkpoint requires local DIFF directory")
-		}
-		view, e := p.storage.openCheckpointVersion(ctx, scope.relativeDir, cp.CheckpointID, cd.DiffID)
-		if e != nil {
-			return layers, e
-		}
-		layers = append(layers, savedDiskLayer{Stream: view, size: view.Size()})
-		if view.Info().BaseID != DiffCheckpointBaseID(disk.PortableRootConfig) {
-			return layers, fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name)
-		}
+	if upper != nil {
+		layers = append(layers, savedDiskLayer{Stream: upper, size: upper.Size()})
 	}
 	if disk.Base != "" {
 		refs := append([]string{disk.Base}, disk.BaseFromRefs...)
@@ -249,14 +259,10 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 			if e != nil {
 				return layers, e
 			}
-			if keep && disk.PureBlock && !compact && (len(layers) != 0 || disk.Binding != nil || len(upperCapacity) != 0) {
+			if keep && disk.PureBlock && !compact && (len(layers) != 0 || disk.Binding != nil) {
 				layer := savedDiskLayer{portable: portable}
 				if len(layers) == 0 {
-					if len(upperCapacity) != 0 {
-						layer.size = upperCapacity[0]
-					} else {
-						layer.size = uint64(disk.Binding.SizeBytes)
-					}
+					layer.size = uint64(disk.Binding.SizeBytes)
 				}
 				layers = append(layers, layer)
 				continue
@@ -281,11 +287,10 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				}
 			}
 			layer.size = layer.Size()
-			if len(upperCapacity) != 0 && layer.size > upperCapacity[0] {
-				_ = layer.Close()
+			layers = append(layers, layer)
+			if layer.size > layers[0].size {
 				return layers, errors.New("saved parent exceeds captured disk capacity")
 			}
-			layers = append(layers, layer)
 		}
 	}
 	if len(layers) > 0 && disk.Binding != nil && int64(layers[0].size) != disk.Binding.SizeBytes {
@@ -293,6 +298,14 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 	}
 	if len(layers) == 0 {
 		return layers, errors.New("saved disk has no block source")
+	}
+	if len(layers) > config.MaxPortableLayerRefs+1 {
+		streams := make([]fetch.Stream, len(layers))
+		for i, layer := range layers {
+			streams[i] = layer.Stream
+		}
+		// The joined stream owns its children and retains hole/zero semantics.
+		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: layers[0].size}}
 	}
 	return layers, nil
 }
@@ -332,21 +345,6 @@ func (s *ProcessStorage) publishSavedDisk(ctx context.Context, req diskPublishIn
 	size := int64(layers[0].size)
 	if err := diffstore.ValidateWritableSize(size); err != nil {
 		return DiskV1{}, err
-	}
-	for i, l := range layers[1:] {
-		if l.Stream != nil && l.size > uint64(size) {
-			return DiskV1{}, fmt.Errorf("disk parent %d exceeds top logical size", i)
-		}
-	}
-	if len(layers) > config.MaxPortableLayerRefs+1 {
-		// A fresh writable overlay on an already maximum-depth chain can add one
-		// layer. Compact at export, preserving holes, explicit zeros and short
-		// parents. The joined stream owns the original children.
-		all := make([]fetch.Stream, len(layers))
-		for i, l := range layers {
-			all[i] = l.Stream
-		}
-		layers = []savedDiskLayer{{Stream: fetch.NewLayered(all...), size: uint64(size)}}
 	}
 	refs, err := s.deliverDiskLayers(ctx, req, layers)
 	if err != nil {

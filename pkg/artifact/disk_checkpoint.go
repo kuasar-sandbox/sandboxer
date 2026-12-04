@@ -153,23 +153,13 @@ func (s *ProcessStorage) publishDiskCheckpoint(ctx context.Context, path string,
 	if err != nil {
 		return out, err
 	}
-	layers := []savedDiskLayer{{Stream: top, size: top.Size()}}
 	if top.Info().BaseID != d.BaseID || int64(top.Size()) != d.Capacity {
 		return out, errors.Join(errors.New("disk checkpoint fixed view mismatch"), top.Close())
 	}
-	if d.Disk.Base != "" {
-		disk := d.Disk
-		if disk.PureBlock {
-			disk.Binding = &config.SlotBinding{SizeBytes: d.Capacity}
-		} else {
-			disk.Binding = nil
-		}
-		cfg := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{disk}}}
-		parents, e := p.openSavedDisk(ctx, cfg, nil, publishScope{relativeDir: filepath.Dir(path), fetcher: s.Fetcher()}, disk.Name)
-		if e != nil {
-			return out, errors.Join(e, top.Close())
-		}
-		layers = append(layers, parents...)
+	scope := publishScope{relativeDir: filepath.Dir(path), fetcher: s.Fetcher()}
+	layers, err := p.openDiskLayers(ctx, d.Disk, scope, top)
+	if err != nil {
+		return out, err
 	}
 	if before != nil {
 		for _, ref := range p.report.before {

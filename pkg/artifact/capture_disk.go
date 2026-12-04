@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -56,38 +55,13 @@ func (s *ProcessStorage) CaptureDisk(ctx context.Context, input DiskCaptureSourc
 		return out, errors.New("capture disk capacity differs from binding")
 	}
 	p := newPublisher(s, input.RefLocations, nil, nil)
-	layers := []savedDiskLayer{{Stream: borrowedMemorySource{input.Upper}, size: input.Upper.Size()}}
-	if input.Disk.Base != "" {
-		parent := input.Disk
-		// The immutable lower may predate a capacity increase. Its captured
-		// upper fixes the output capacity; the lower is not a new slot binding.
-		parent.Binding = nil
-		cfg := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{parent}}}
-		older, err := p.openSavedDisk(ctx, cfg, nil, publishScope{relativeDir: input.Directory, fetcher: s.Fetcher()}, parent.Name, input.Upper.Size())
-		if err != nil {
-			return out, err
-		}
-		layers = append(layers, older...)
+	scope := publishScope{relativeDir: input.Directory, fetcher: s.Fetcher()}
+	layers, err := p.openDiskLayers(ctx, input.Disk, scope, borrowedMemorySource{input.Upper})
+	if err != nil {
+		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, closeDiskLayers(layers)) }()
 	size := int64(input.Upper.Size())
-	if len(layers) > config.MaxPortableLayerRefs+1 {
-		streams := make([]fetch.Stream, len(layers))
-		for i, l := range layers {
-			if l.Stream == nil {
-				st, _, err := p.open(ctx, l.portable, publishScope{relativeDir: input.Directory, fetcher: s.Fetcher()})
-				if err != nil {
-					return out, err
-				}
-				if st.Size() > uint64(size) {
-					return out, errors.Join(errors.New("saved parent exceeds captured disk capacity"), st.Close())
-				}
-				layers[i].Stream = st
-			}
-			streams[i] = layers[i].Stream
-		}
-		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: uint64(size)}}
-	}
 	var refs []string
 	if target.Mode == ctl.SnapshotModeBundle {
 		var err error
