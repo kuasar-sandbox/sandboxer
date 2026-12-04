@@ -818,6 +818,12 @@ root carrier物化为`.image`;只有需要作为独立dependency保存的root/da
 
 单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；本地输出 Bundle 只包含新层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#延迟绑定与子目录挂载)。
 
+使用 `--upload --to-ref-location` 时，新层共同保存在一个 `disk-<hash>.bundle`
+中，文件名由这些层按顺序排列的 Manifest key 派生。共享目录发布器先扫描冻结来源，
+确定 Bundle 身份，再独占创建并写入最终文件，验证完成后才返回引用。该流程不要求
+rename 或 hardlink 支持，也不暂存完整的临时 Bundle；新编码的层通常需要读取来源
+两遍，保留的已发布父层继续使用原引用。
+
 <a id="checkpoint-history"></a>
 
 ### 托管 checkpoint 历史合并与选择性清理

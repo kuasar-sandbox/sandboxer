@@ -915,6 +915,14 @@ Snapshot/export dependency planning materializes only node-local dependencies th
 
 Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; a local output Bundle contains only the new layers. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding-and-directory-projections) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
 
+With `--upload --to-ref-location`, the new layers share one `disk-<hash>.bundle`,
+whose name is derived from their ordered Manifest keys. The shared-directory
+writer scans the frozen sources to determine the Bundle identity, then writes
+the final file exclusively and verifies it before returning references. It does
+not require rename or hardlink support and does not stage a complete temporary
+Bundle. Newly encoded layers therefore normally require two source passes;
+retained published parents keep their original references.
+
 <a id="checkpoint-history"></a>
 
 ### Managed checkpoint history and selective cleanup

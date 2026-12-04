@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -212,8 +213,8 @@ func TestExportDiskRejectsInvalidNamedDestinationBeforeSourceIO(t *testing.T) {
 	}
 }
 
-// A disk exporter must accept sequential checkpoint sources without an
-// identity prepass that consumes the payload before the destination write.
+// The local receiver keeps its single-pass encoding behavior. This probe is
+// deliberately stricter than the random-access fetch.Stream contract.
 type singlePassDiskStream struct {
 	sparse.Source
 	next   uint64
@@ -248,21 +249,161 @@ func (r singlePassDiskRun) ReadAt(ctx context.Context, b []byte, off uint64) (in
 	return r.source.ReadAt(ctx, b, r.Offset()+off)
 }
 
-func TestExportDiskNamedDestinationConsumesPayloadOnce(t *testing.T) {
+func TestExportDiskLocalDestinationConsumesPayloadOnce(t *testing.T) {
 	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
 	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
 	defer storage.Close()
 	want := bytes.Repeat([]byte{0x73}, 3*4096)
 	stream := &singlePassDiskStream{Source: publishSource(t, want)}
-	target := config.RefLocations{"out": t.TempDir()}
-	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{Upload: true, ToRefLocation: target}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
+	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{OutputDir: t.TempDir()}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
 	requireDiskIO(t, err)
 	if !stream.closed || stream.next != uint64(len(want)) {
 		t.Fatalf("source not fully consumed and closed: %+v", stream)
 	}
+	if !bytes.Equal(readExportedDisk(t, storage, disk), want) {
+		t.Fatal("single-pass local output changed payload")
+	}
+}
+
+// namedDiskAuditStream retains arbitrary-offset reads from an immutable source
+// and checks the output while encoding is in progress, not just after cleanup.
+type namedDiskAuditStream struct {
+	sparse.Source
+	directory string
+	closed    bool
+}
+
+func (s *namedDiskAuditStream) checkOutput() error {
+	entries, err := os.ReadDir(s.directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "disk-") || len(name) != len("disk-")+64+len(".bundle") || !strings.HasSuffix(name, ".bundle") {
+			return fmt.Errorf("named disk publication created temporary output %q", name)
+		}
+	}
+	return nil
+}
+
+func (s *namedDiskAuditStream) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if err := s.checkOutput(); err != nil {
+		return 0, err
+	}
+	return s.Source.ReadAt(ctx, b, off)
+}
+
+func (s *namedDiskAuditStream) RunAt(off, limit uint64) (sparse.Run, error) {
+	if err := s.checkOutput(); err != nil {
+		return nil, err
+	}
+	run, err := s.Source.RunAt(off, limit)
+	if err != nil {
+		return nil, err
+	}
+	return namedDiskAuditRun{Run: run, source: s}, nil
+}
+
+func (s *namedDiskAuditStream) Close() error { s.closed = true; return nil }
+
+type namedDiskAuditRun struct {
+	sparse.Run
+	source *namedDiskAuditStream
+}
+
+func (r namedDiskAuditRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if err := r.source.checkOutput(); err != nil {
+		return 0, err
+	}
+	return r.Run.ReadAt(ctx, b, off)
+}
+
+func TestExportDiskNamedDestinationWritesOnlyFinalBundle(t *testing.T) {
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+	requireDiskIO(t, err)
+	defer storage.Close()
+	want := bytes.Repeat([]byte{0x73}, 3*4096)
+	directory := t.TempDir()
+	stream := &namedDiskAuditStream{Source: publishSource(t, want), directory: directory}
+	target := config.RefLocations{"out": directory}
+	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{Upload: true, ToRefLocation: target}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
+	requireDiskIO(t, err)
+	if !stream.closed {
+		t.Fatal("publication did not close the source")
+	}
 	if !bytes.Equal(readExportedDisk(t, storage, disk, target), want) {
-		t.Fatal("single-pass publication changed payload")
+		t.Fatal("named publication changed payload")
+	}
+}
+
+func TestExportDiskNamedDestinationReusesLocalBundle(t *testing.T) {
+	for _, policy := range []manifestcrypto.LocalPolicy{manifestcrypto.LocalOff, manifestcrypto.LocalRequired} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			cfg, key := sourceBundleConfig(policy)
+			storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+			requireDiskIO(t, err)
+			defer storage.Close()
+			const page = 4096
+			topBytes := bytes.Repeat([]byte{'T'}, 2*page)
+			top, err := sparse.NewSource(bytes.NewReader(topBytes), uint64(len(topBytes)), []sparse.Extent{{Offset: 0, Size: page}})
+			requireDiskIO(t, err)
+			parent := publishSource(t, bytes.Repeat([]byte{'P'}, 2*page))
+			sources := []sparse.Source{top, parent}
+			directory := t.TempDir()
+			// Create the pre-existing file with the unchanged local BundleSink,
+			// rather than another invocation of the new shared-directory writer.
+			sink, err := snapshot.NewBundleSink(ctx, directory, "disk", cfg, storage.CustomerKeyFunc(), nil)
+			requireDiskIO(t, err)
+			defer sink.Close()
+			var oldRefs []string
+			for _, source := range sources {
+				ref, _, err := sink.AbsorbOverlaySource(ctx, source)
+				requireDiskIO(t, err)
+				oldRefs = append(oldRefs, ref)
+			}
+			oldPath, err := sink.CommitDisk(ctx, oldRefs)
+			requireDiskIO(t, err)
+			requireDiskIO(t, sink.Close())
+			before, err := os.Stat(oldPath)
+			requireDiskIO(t, err)
+			var layers []savedDiskLayer
+			for _, source := range sources {
+				layers = append(layers, savedDiskLayer{Stream: &sourceBundleStream{Source: source}, size: source.Size()})
+			}
+			target := config.RefLocations{"out": directory}
+			disk, err := storage.publishSavedDisk(ctx, ExportDiskRequest{Upload: true, ToRefLocation: target}, layers)
+			requireDiskIO(t, err)
+			publishedRefs := append([]string{disk.Base}, disk.BaseFromRefs...)
+			if len(publishedRefs) != len(oldRefs) {
+				t.Fatalf("published %d layers, want %d", len(publishedRefs), len(oldRefs))
+			}
+			for i, raw := range publishedRefs {
+				old, err := manifest.ParseRef(oldRefs[i])
+				requireDiskIO(t, err)
+				want := (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: filepath.Base(oldPath), DigestScheme: "manifest", Digest: old.Path, Location: "out"}).String()
+				if raw != want {
+					t.Fatalf("layer %d changed its Bundle name or selector: got %q, want %q", i, raw, want)
+				}
+			}
+			after, err := os.Stat(oldPath)
+			requireDiskIO(t, err)
+			if !os.SameFile(before, after) {
+				t.Fatal("named publication replaced the existing Bundle")
+			}
+			entries, err := os.ReadDir(directory)
+			requireDiskIO(t, err)
+			if len(entries) != 1 || entries[0].Name() != filepath.Base(oldPath) {
+				t.Fatalf("named publication left additional files: %v", entries)
+			}
+			want := append(bytes.Repeat([]byte{'P'}, page), topBytes[page:]...)
+			if !bytes.Equal(readExportedDisk(t, storage, disk, target), want) {
+				t.Fatal("reused Bundle lost inherited or written data")
+			}
+		})
 	}
 }
 
