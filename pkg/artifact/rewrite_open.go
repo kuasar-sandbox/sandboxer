@@ -17,7 +17,7 @@ func (p *publicationRewrite) open(ctx context.Context, raw string, scope publish
 	if err != nil {
 		return nil, scope, err
 	}
-	if ref.Scheme != manifest.RefSchemeFile {
+	if ref.Scheme != manifest.RefSchemeFile || p.p.frozenSources[raw] != nil {
 		return p.p.open(ctx, raw, scope)
 	}
 	path, err := p.p.locations.ResolveFile(ref, scope.relativeDir)

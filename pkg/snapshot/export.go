@@ -22,6 +22,8 @@ import (
 // memfd or CH snapshot staging fields, making calls to /vm.snapshot and memory
 // scanning structurally impossible.
 type ExportSources struct {
+	// FrozenCapture selects a prevalidated subset while using the same guest/backend freeze.
+	FrozenCapture    func(context.Context) (*SandboxOutput, error)
 	CheckpointID     string
 	checkpointState  *checkpointCapture
 	SandboxID        string
@@ -37,14 +39,20 @@ type ExportSources struct {
 	MergeBaseOpener  MergeBaseOpener
 }
 
+var ErrCaptureCommitted = errors.New("capture root committed or commit outcome uncertain")
+
 type SandboxOutput struct {
-	SandboxRef       string
-	SandboxPath      string
-	DataRefs         []string
-	DataPaths        []string
-	PortableConfig   *config.PortableSandboxConfig
-	WallclockPauseMs int64
-	WallclockDumpMs  int64
+	Committed          bool
+	DiskPath           string
+	DiskCheckpointPath string
+	SandboxRef         string
+	SandboxPath        string
+	DataRefs           []string
+	DataPaths          []string
+	PortableConfig     *config.PortableSandboxConfig
+	WallclockFrozenMs  int64 // VM pause completion through resume or capture completion.
+	WallclockPauseMs   int64
+	WallclockDumpMs    int64
 }
 
 // Export pauses CH, quiesces every block backend, captures one Sandbox E and
@@ -80,8 +88,9 @@ func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resum
 	pausedAt := time.Now()
 	resumed := false
 	succeeded := false
+	committed := false
 	defer func() {
-		if !resumed && (!succeeded || resumeAfter) {
+		if !resumed && (!succeeded || resumeAfter) && !(committed && !resumeAfter) {
 			_ = ch.Resume()
 		}
 	}()
@@ -98,13 +107,26 @@ func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resum
 	}()
 
 	dumpStart := time.Now()
-	out, err := captureSandboxAtFreeze(ctx, sources, sink, true)
+	var out *SandboxOutput
+	var err error
+	if sources.FrozenCapture != nil {
+		out, err = sources.FrozenCapture(ctx)
+	} else {
+		out, err = captureSandboxAtFreeze(ctx, sources, sink, true)
+	}
+	committed = sources.checkpointState.retain || out != nil && out.Committed
 	if err != nil {
+		if committed {
+			return out, errors.Join(ErrCaptureCommitted, err)
+		}
 		return nil, err
 	}
 	closeErr := closeArtifactSink(sink)
 	sinkOpen = false
 	if closeErr != nil {
+		if committed {
+			return out, errors.Join(ErrCaptureCommitted, closeErr)
+		}
 		return nil, closeErr
 	}
 	if resumeAfter {
@@ -115,9 +137,13 @@ func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resum
 		}
 		resumed = true
 	}
+	out.WallclockFrozenMs = time.Since(pausedAt).Milliseconds()
 	out.WallclockPauseMs = pausedAt.Sub(pauseStart).Milliseconds()
 	out.WallclockDumpMs = time.Since(dumpStart).Milliseconds()
 	if err := checkDiskCapture(ctx, sources.Diffs); err != nil {
+		if committed {
+			return out, errors.Join(ErrCaptureCommitted, err)
+		}
 		return nil, err
 	}
 	succeeded = true
@@ -140,6 +166,12 @@ func validateExportSources(sources ExportSources, sink ArtifactSink) error {
 	}
 	if sources.APISock == "" {
 		return errors.New("export: empty CH API socket")
+	}
+	if sources.FrozenCapture != nil {
+		if sources.Quiescer == nil || len(sources.Diffs) != 1 {
+			return errors.New("selected capture requires one disk and backend quiescer")
+		}
+		return nil
 	}
 	if sources.PortableConfig == nil {
 		return errors.New("export: immutable C0 is required")

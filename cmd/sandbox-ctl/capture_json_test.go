@@ -16,7 +16,7 @@ import (
 
 func TestCaptureJSONUsesOnlyActualRuntimePair(t *testing.T) {
 	for _, command := range []string{"snapshot", "export"} {
-		for _, mode := range []string{"local", "bundle", "upload"} {
+		for _, mode := range []string{"local", "bundle"} {
 			for _, resume := range []bool{false, true} {
 				for _, jsonOutput := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/resume=%t/json=%t", command, mode, resume, jsonOutput), func(t *testing.T) {
@@ -103,7 +103,7 @@ func TestCaptureJSONUsesOnlyActualRuntimePair(t *testing.T) {
 							t.Fatalf("exit=%d stdout=%s", code, out)
 						}
 						req := <-received
-						if req.ResumeAfter != resume || req.Upload != (mode == "upload") {
+						if req.ResumeAfter != resume {
 							t.Fatalf("request=%+v", req)
 						}
 						if (req.Type == ctl.TypeExportReportRequest) != wantReport {
@@ -185,35 +185,25 @@ func TestCaptureJSONRejectsTornOrWrongResponse(t *testing.T) {
 	}
 }
 
-func TestExportUploadJSONReportsFinalReferenceSets(t *testing.T) {
-	root := "manifest://" + strings.Repeat("a", 64)
-	parent := "file://shared.bundle@manifest:" + strings.Repeat("b", 64) + "@location:shared"
-	old := "file:///private/checkpoint/old.overlay@digest:" + strings.Repeat("c", 64)
-	response := ctl.Response{Type: ctl.TypeExportDone, SandboxRef: root,
-		ExportReferences: &ctl.ExportReferences{SandboxRefs: []string{root, parent, root}, RemovedRefs: []string{old}}}
-	code, output, diagnostics := captureInfoOutput(t, func() int { return printExportResult(true, response, true) })
-	if code != 0 {
-		t.Fatalf("code=%d stderr=%s", code, diagnostics)
-	}
-	report, err := artifact.DecodePublishReport([]byte(output), artifact.RoleSandbox)
-	if err != nil {
-		t.Fatal(err)
-	}
-	publicOld, _ := artifact.PublicRef(old)
-	if !report.Refs || len(report.SandboxRefs) != 2 || len(report.RemovedRefs) != 1 || report.RemovedRefs[0] != publicOld {
-		t.Fatalf("bad complete report: %s", output)
-	}
-	if strings.Contains(output, "/private/") || strings.Contains(output, `"diskRef"`) || strings.Contains(output, `"snapshotRefs"`) {
-		t.Fatalf("incorrect layer or private scope: %s", output)
-	}
-	for _, bad := range []ctl.Response{
-		{Type: ctl.TypeExportDone, SandboxRef: root},
-		{Type: ctl.TypeSnapshotDone, SandboxRef: root, ExportReferences: response.ExportReferences},
-		{Type: ctl.TypeExportDone, SandboxRef: root, ExportReferences: &ctl.ExportReferences{SandboxRefs: []string{parent}, RemovedRefs: []string{}}},
-	} {
-		code, output, _ := captureInfoOutput(t, func() int { return printExportResult(true, bad, true) })
-		if code == 0 || output != "" {
-			t.Fatalf("incomplete report became successful output: code=%d stdout=%s", code, output)
+func TestCaptureRejectsRemovedOptionsBeforeRuntimeIO(t *testing.T) {
+	for _, command := range []string{"snapshot", "export"} {
+		for _, option := range []string{"--upload=false", "--checkpoint=old", "--no-wait-for-previous-memory-save=false"} {
+			t.Run(command+"/"+option, func(t *testing.T) {
+				output := filepath.Join(t.TempDir(), "untouched")
+				args := []string{"--path-id", "missing", "--run-root", "/missing", "--output", output, option}
+				rc, stdout, _ := captureInfoOutput(t, func() int {
+					if command == "snapshot" {
+						return snapshotCmd(args)
+					}
+					return exportCmd(args)
+				})
+				if rc != 2 || stdout != "" {
+					t.Fatalf("rc=%d stdout=%q", rc, stdout)
+				}
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatal("invalid command created output")
+				}
+			})
 		}
 	}
 }

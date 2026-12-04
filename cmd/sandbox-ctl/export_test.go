@@ -146,14 +146,19 @@ func TestExportCommandUsesPathIDWithoutSandboxIDAndWithPrecedence(t *testing.T) 
 	}
 }
 
-func TestPrepareArtifactOutputDirRejectsSymlink(t *testing.T) {
+func TestPublicationRejectsSymlinkTarget(t *testing.T) {
+	storage, err := artifact.NewProcessStorage(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
 	target := t.TempDir()
-	link := filepath.Join(t.TempDir(), "output")
+	link := filepath.Join(t.TempDir(), "out")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareArtifactOutputDir(link); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("prepareArtifactOutputDir error = %v, want symlink rejection", err)
+	if _, err := artifact.NewDirectoryPublisher(storage, link, nil, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("target: %v", err)
 	}
 }
 
@@ -249,8 +254,15 @@ launch:
 	if err := os.Mkdir(outputDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if code := assembleSandboxEExport(imageRef, configPath, "cli", outputDir, false, ctl.SnapshotModeLocal, "", nil, 0, false); code != 0 {
-		t.Fatalf("assembleSandboxEExport exit = %d", code)
+	code, stdout, stderr := captureInfoOutput(t, func() int {
+		return publishCmd([]string{"--from", imageRef, "--config", configPath, "--output", outputDir})
+	})
+	if code != 0 {
+		t.Fatalf("assembly publication: code=%d stderr=%s", code, stderr)
+	}
+	outputRef, err := manifest.ParseRef(strings.TrimSpace(stdout))
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	storage, err := artifact.NewProcessStorage(nil)
@@ -279,8 +291,8 @@ launch:
 		t.Fatal(err)
 	}
 
-	cliAlias := filepath.Join(outputDir, "cli.sandbox")
-	cliRef := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: cliAlias}
+	cliAlias := filepath.Join(outputDir, outputRef.Path)
+	cliRef := outputRef
 	cliLogical, err := storage.OpenFile(ctx, cliAlias, cliRef)
 	if err != nil {
 		t.Fatal(err)

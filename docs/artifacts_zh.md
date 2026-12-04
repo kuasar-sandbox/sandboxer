@@ -102,22 +102,14 @@ memory=false -> kind=sandbox,  ref=<Sandbox E>
 
 ## Image-to-Sandbox-E assembly
 
-使用 `export --from` 在不启动 VM 的情况下组装 E：
+使用 `publish --from` 直接从冻结镜像组装 E，无需启动 VM：
 
-```text
-sandbox-ctl export \
-  --from ./flattened.img \
-  --config sandbox.yaml \
-  --sandbox-id base \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle]
+```bash
+sandbox-ctl publish --from ./flattened.img --config sandbox.yaml --output /artifacts --json
+# 或 --to-ref-location archive=file:///srv/artifacts；省略目录目标时发布到 Store。
 ```
 
-Assembly 要求 `--config` 或 `SANDBOX_CONFIG`，拒绝 `--resume` 和 PathID；`--sandbox-id`
-只提供输出 alias。此模式允许显式 `--manifest-config` 与 `--ref-location`。`--timeout`
-限制自身 operation context，零关闭限制，与[在线 export](runtime_zh.md#export)仅限制客户端等待
-不同。两种模式都不接受 `drop_caches` 或 memory-merge 参数，不调用 CH snapshot，不读 memfd，
-不生成 memory ref。
+组装要求显式配置；使用统一共享目录 publisher 或 Store，不创建完整中间 .sandbox。输出没有语义 alias，也不接受在线运行定位、resume、checkpoint 或 memory 选项。
 
 输入必须是 flattened `EROFS + ZIP(config.json)`,不能是已包装 `.sandbox`. 流程:
 
@@ -152,7 +144,7 @@ resolver。`ProcessStorage` 至多求值一次并为其拥有的 fetch、ingest 
 
 受管理的父对象通过 `RuntimeSpec.CurrentRun`（或 `RunOptions.CurrentRun` /
 `restore.Options.CurrentRun`）显式启用当前磁盘保留，提供 `SandboxID`、唯一父对象
-`InstanceID` 和精确的 `RunID`。必须启用 Checkpoint 模式并使用匹配的 SandboxID。
+`InstanceID` 和精确的 `RunID`。必须使用匹配的 SandboxID；保留状态与 checkpoint 后端选择相互独立。
 CLI 提供相同合同：
 
 ```bash
@@ -170,6 +162,8 @@ C0、完整根盘/具名数据盘图、DIFF 身份和容量、父对象/运行�
 更新，包括复用同一组 DIFF 的情况。本地物化 lower 和 Bundle 载体保留其不可变
 身份，同文件系统收集优先使用硬链接。Close 和失败清理可以释放原临时路径。
 未设置 `CurrentRun` 的调用方保持原有临时数据语义。
+
+普通后端使用新版本本地描述记录实际文件、已初始化的物理身份、容量及父层，不伪造 DiffID/BaseID；冷启动、恢复和 BindDisk 都更新该绑定。nil CurrentRun 继续使用临时语义。退出后可执行 `export --state-dir DIR --run-id ID --output OUT`；该路径先取得既有 owner 锁再重读精确 run，只读导出，不调用 Reset 或创建版本。下面的 Reset 仍要求版本化后端。
 
 `artifact.ProcessStorage.ResetCurrentDisks` 是唯一离线实现，CLI 只是薄适配层。
 它取得目录所有权，校验精确父对象/运行及完整盘集/依赖，并打开已有且初始化完成
@@ -224,6 +218,8 @@ sandbox-ctl publish \
   --ref-location source=file:///srv/source \
   ./s1.sandbox
 ```
+
+匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
 <a id="reference-rewriting"></a>
 
@@ -295,13 +291,13 @@ Bundle 的临时解析上下文。
 Sandbox E：
 
 ```json
-{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
+{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":[]}
 ```
 
 Snapshot S：
 
 ```json
-{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
+{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":[]}
 ```
 
 `refs:true` 提供全部适用角色的完整引用集合。`sandboxRefs` 包含最终 E 以及根盘、
@@ -320,19 +316,12 @@ selector。例如，最终 located Bundle 中的 E 为
 按旧规则校验，再归一为 `refs:false` 并丢弃旧差集。显式 false 不能进入该兼容分支。
 null／错误类型的 `refs`、重复或未知字段、角色不匹配及尾随输出仍然报错。
 
-同一报告合同用于 `export --upload --json`，覆盖实时 E、组装 E 和选定磁盘上传。
-本地 `export --output` 与全部 `snapshot` 命令保持原 JSON 和默认输出。publish 默认
-输出完整根引用，E 上传默认输出裸 Manifest key，单盘上传默认输出裸 DiskV1，均不改变。
+`publish --disk NAME --json SOURCE` 返回 `disk: DiskV1` 和 `refs`、`diskRefs`、`removedRefs`，包括匿名 `--output` 目标。Disk refs 保留 basename 与身份；加载描述时以描述文件所在目录解析，仅用于内部打开，不回写公开结果。完整图已发布时无需 Store 连接或创建目录。对 S 选盘仅读取配置和所选盘，不读取内存或其他盘 payload。
 
-单盘 `export --source-ref REF --disk NAME --upload --json` 返回 `disk: DiskV1`
-以及 `refs:true`、`diskRefs`、`removedRefs`，包括 `--to-ref-location` 变体。
-`diskRefs` 包含最终 `disk.base` 及全部 `disk.base_from_refs`，排序去重；不设
-`diskRef`，容量与层顺序保留在 `disk`。差集只覆盖选中磁盘，不包含查表用 S/E 根、
-其他磁盘或内存。`--output` 无论是否带 `--json`，仍输出裸 DiskV1。原来消费单盘
-`--upload --json` 裸 DiskV1 的调用方需要改为读取 `disk` 字段。
+普通 export 的单盘输出是裸 DiskV1，最多 1 MiB；publish 单盘输出是带报告的 envelope。需要 bind 时提取 `disk` 字段并将描述保存到输出目录。E/S 匿名报告使用 `DecodeDirectoryPublishReport` 验证；远端/token 校验保持原有域约束。
 
 `removedRefs` 是本次操作已有解析边界内，原拓扑减去最终保留拓扑的差集，包含退出拓扑的
-旧根和已知本地/远端磁盘、内存引用。原配置字段和原生 lower 列表在修改前记录；最终采用、
+真实绑定的 named location / Manifest Store 来源。所有无 location 本地 file（包括 Bundle selector）、checkpoint ID 和未知绑定均不进入差集。原配置字段和原生 lower 列表在修改前记录；最终采用、
 复用且未写入对象的引用同样属于新拓扑，仍被其他设备或输出链使用的引用不会误报。
 普通发布、替换、三种归并形式、portable 快路径、memo 复用和 Bundle exact 传输均采用
 同一套单次操作记账，重复调用 publisher 不继承上次旧引用。历史 S 作为内存层、历史 E
@@ -359,8 +348,7 @@ JSON 不增加 path、context、identifier 或字段映射对象，成功结果�
 
 库保留 `PublishResult.Role`/`Ref`、配对 `SandboxRef`、带完整作用域的引用集合及
 已知差集，通过 `result.Report()` 生成安全的公开 `PublishReport`。
-`ExportDisk(ctx, req)` 仍返回 DiskV1；`ExportDiskWithReport(ctx, req)` 在同一次
-导出中返回相同的最终 DiskV1 及报告元数据，由 `Report()` 生成公开磁盘报告。仅发布镜像的
+`ProcessStorage.PublishDisk(ctx, PublishDiskRequest)` 返回最终 DiskV1 及报告元数据，`Report()` 生成公开磁盘报告。仅发布镜像的
 `PublishSource(ctx, RoleImage, source)` 调用不变。对于已组装 Snapshot，调用方传入已知
 的最终 E：
 

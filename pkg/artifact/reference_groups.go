@@ -65,11 +65,18 @@ func referenceDifference(before, after []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !final[ref.Base().String()] {
+		// Only resolved shared references describe publication graph removal.
+		// Local files (including Bundle selectors) are owned by the caller;
+		// copying them does not create a shared-reference deletion candidate.
+		if removableReference(ref) && !final[ref.Base().String()] {
 			removed = append(removed, raw)
 		}
 	}
 	return canonicalReferences(removed)
+}
+
+func removableReference(ref manifest.Ref) bool {
+	return ref.Scheme == manifest.RefSchemeManifest || ref.Scheme == manifest.RefSchemeFile && ref.Location != ""
 }
 
 func (p *Publisher) sandboxGroup(cfg *config.PortableSandboxConfig) {

@@ -103,12 +103,13 @@ func captureCheckpointAtFreeze(ctx context.Context, s ExportSources, sink Artifa
 	}
 	if commitRoot {
 		c.retain = true
+		out.Committed = true
 		if err := sink.CommitSandbox(ctx, out.SandboxRef, out.SandboxPath); err != nil {
-			return nil, err
+			return out, errors.Join(ErrCaptureCommitted, err)
 		}
 		out.SandboxRef, out.SandboxPath, err = CommittedArtifactRef(sink, out.SandboxRef, out.SandboxPath)
 		if err != nil {
-			return nil, err
+			return out, errors.Join(ErrCaptureCommitted, err)
 		}
 	}
 	return out, nil

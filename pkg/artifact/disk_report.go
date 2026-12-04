@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 )
 
 // DiskReport describes the complete immutable layer set of one exported disk.
@@ -53,6 +55,9 @@ func (r DiskReport) Validate() error {
 		return err
 	}
 	for _, raw := range r.RemovedRefs {
+		if ref, err := manifest.ParseRef(raw); err != nil || !removableReference(ref) {
+			return errors.New("disk report: removedRefs require named or Store references")
+		}
 		if containsReference(r.DiskRefs, raw) {
 			return errors.New("disk report: removed reference is still in the final disk")
 		}

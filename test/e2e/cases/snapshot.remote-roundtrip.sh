@@ -4,6 +4,7 @@
 set -euo pipefail
 
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
+source "$E2E_LIB/sandboxer/capture_publish.sh"
 SANDBOXER_LIB="$E2E_LIB/sandboxer"
 source "$SANDBOXER_LIB/tarstream.sh"
 
@@ -144,11 +145,11 @@ LOG1="$OUT/source.log"
 PID1=$!
 PIDS+=("$PID1")
 wait_tick "$LOG1" 10 "$PID1"
-SNAP1=$("$BIN/sandbox-ctl" snapshot --sandbox-id "$SID1" --upload --run-root "$RUN_ROOT" 2>"$OUT/upload.log")
+SNAP1=$(capture_publish_snapshot "$SID1" "$RUN_ROOT" "$WORK/capture-$SID1" "$WORK/manifest.yaml" 2>"$OUT/upload.log")
 wait "$PID1" 2>/dev/null || true
 PIDS=("$STORE_PID")
 SNAP1="${SNAP1#manifest://}"
-[ "${#SNAP1}" -eq 64 ] || e2e_fail "snapshot upload did not return a manifest key"
+[[ "${SNAP1%%@*}" =~ ^[0-9a-f]{64}$ ]] || e2e_fail "snapshot publication did not return a manifest key"
 # Capture has stopped the source and drained its output. This nonce exists only
 # in guest process memory; a cold restart cannot pass by counting up again.
 SOURCE_RECORD="$(awk '/^TICK([[:space:]]|$)/ { last=$0 } END { print last }' "$LOG1")"
@@ -156,7 +157,7 @@ SOURCE_RECORD="$(awk '/^TICK([[:space:]]|$)/ { last=$0 } END { print last }' "$L
     e2e_fail "missing or invalid final source process/disk record: $SOURCE_RECORD"
 SNAP1_TICK="${BASH_REMATCH[1]}"
 SOURCE_NONCE="${BASH_REMATCH[2]}"
-"$BIN/manifest-ctl" verify --manifest-config "$WORK/manifest.yaml" "$SNAP1" >/dev/null
+"$BIN/manifest-ctl" verify --manifest-config "$WORK/manifest.yaml" "${SNAP1%%@*}" >/dev/null
 
 write_host_config "$WORK/restore.yaml" "$WORK/restore.diff" remote-restored
 SID2="remote-restored-$BASHPID"

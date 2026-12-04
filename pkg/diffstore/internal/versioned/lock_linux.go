@@ -14,8 +14,13 @@ const metadataByte = 1
 const readerByte = 2
 const checkpointLockBase = 16
 
-func openLock(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+func openLock(path string) (*os.File, error) { return openLockMode(path, true) }
+func openLockMode(path string, create bool) (*os.File, error) {
+	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if create {
+		flags |= unix.O_CREAT
+	}
+	fd, err := unix.Open(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -55,13 +60,21 @@ type DirectoryOwner struct {
 	Identity  string
 }
 
-func LockDirectory(directory string) (*DirectoryOwner, error) {
+func LockDirectory(directory string) (*DirectoryOwner, error) { return lockDirectory(directory, true) }
+
+// LockExistingDirectory acquires the existing owner without repairing a missing source.
+func LockExistingDirectory(directory string) (*DirectoryOwner, error) {
+	return lockDirectory(directory, false)
+}
+func lockDirectory(directory string, create bool) (*DirectoryOwner, error) {
 	abs, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
 	}
-	if err = os.MkdirAll(filepath.Join(abs, "diffs"), 0700); err != nil {
-		return nil, err
+	if create {
+		if err = os.MkdirAll(filepath.Join(abs, "diffs"), 0700); err != nil {
+			return nil, err
+		}
 	}
 	stDiffs, err := os.Lstat(filepath.Join(abs, "diffs"))
 	if err != nil {
@@ -74,7 +87,7 @@ func LockDirectory(directory string) (*DirectoryOwner, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := openLock(filepath.Join(abs, "diffs", ".owner.lock"))
+	f, err := openLockMode(filepath.Join(abs, "diffs", ".owner.lock"), create)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@
 set -euo pipefail
 
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
+source "$E2E_LIB/sandboxer/capture_publish.sh"
 
 : "${E2E_WORKSPACE:?E2E_WORKSPACE is required}"
 : "${WORK:?WORK is required}"
@@ -271,11 +272,11 @@ for marker in ROOT-RESTORED-OK SCRATCH-RESTORED-OK DATA-RESTORED-OK; do
     fi
 done
 
-SNAP_KEY=$("$BIN/sandbox-ctl" snapshot --sandbox-id "$SID2" --upload --run-root "$RUN_ROOT" 2>"$OUT/snapshot-upload.log")
+SNAP_KEY=$(capture_publish_snapshot "$SID2" "$RUN_ROOT" "$WORK/capture-$SID2" "$REQUIRED_CONFIG" 2>"$OUT/snapshot-upload.log")
 wait "$PID2" 2>/dev/null || true
 PIDS=("$STORE_PID")
 SNAP_KEY="${SNAP_KEY#manifest://}"
-[ "${#SNAP_KEY}" -eq 64 ] || e2e_fail "snapshot upload did not return a manifest key"
+[[ "${SNAP_KEY%%@*}" =~ ^[0-9a-f]{64}$ ]] || e2e_fail "snapshot publication did not return a manifest key"
 
 ROOT_REMOTE="$WORK/root-remote.diff"
 SCRATCH_REMOTE="$WORK/scratch-remote.diff"

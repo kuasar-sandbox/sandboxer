@@ -48,7 +48,7 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 		opts.checkpointReleaseSources = pins.Close
 	}
 	directory := filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint")
-	if opts.EnableCheckpoint {
+	if opts.EnableCheckpoint || opts.CurrentRun != nil {
 		opts.checkpointOwner, err = diffstore.LockDirectory(directory)
 		if err != nil {
 			return opts, release, err
@@ -108,8 +108,11 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 		opts.BundleReader = nil
 		opts.BundleFetcher = nil
 	}
-	if opts.EnableCheckpoint {
+	if opts.EnableCheckpoint || opts.CurrentRun != nil {
 		opts.checkpointPlan, err = PrepareCheckpointDiskPlan(opts.Cfg, nil, directory, ids)
+		if opts.checkpointPlan != nil {
+			opts.checkpointPlan.Ordinary = !opts.EnableCheckpoint
+		}
 		if err != nil {
 			return opts, release, err
 		}

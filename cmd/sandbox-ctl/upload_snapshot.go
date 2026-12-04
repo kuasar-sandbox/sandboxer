@@ -1,15 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 )
 
 type repeatedFlag []string
@@ -28,125 +34,199 @@ func uploadSnapshotCmd(args []string) int { return publishArtifactCmd("upload-sn
 
 func publishArtifactCmd(command string, args []string) int {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
-	manifestPath := fs.String("manifest-config", "", "storage/Bundle config YAML (overrides MANIFEST_CONFIG env); $MANIFEST_KEY supplies the customer key")
-	toRefLocation := fs.String("to-ref-location", "", "publish to name=file:///absolute/path instead of the manifest store")
-	refLocations := config.RefLocations{}
-	fs.Var(refLocations, "ref-location", "trusted input ref location name=file:///absolute/path (repeatable)")
-	var replaceRefs, reduceRefs repeatedFlag
-	fs.Var(&replaceRefs, "replace-ref", "replace one reference OLD=NEW (repeatable for disjoint references)")
-	fs.Var(&reduceRefs, "reduce-ref", "reduce a complete reference chain A=X, A, or any (disjoint from replacement rules)")
-	skipVerifyRef := fs.Bool("skip-verify-ref", false, "skip replacement equivalence proof (identity and I/O checks remain enabled)")
-	jsonOutput := fs.Bool("json", false, "print final roots, complete reference sets and removedRefs as JSON")
-	deleteCheckpoint := fs.Bool("delete-checkpoint", false, "delete the exact local versions after successful publication")
-	checkpointSources := fs.String("checkpoint-sources", "", "complete source graphs by directory (JSON array) for --delete-checkpoint")
-	quiet := fs.Bool("quiet", false, "suppress progress logs on stderr")
+	manifestPath := fs.String("manifest-config", "", "storage configuration")
+	toLocation := fs.String("to-ref-location", "", "named target: name=file:///absolute/path")
+	output := fs.String("output", "", "anonymous output directory")
+	sourceDir := fs.String("source-dir", "", "trusted directory for relative source references")
+	diskName := fs.String("disk", "", "select one named data disk from E/S")
+	from := fs.String("from", "", "assemble E from a flattened image")
+	configPaths := fs.String("config", "", "sandbox configuration for --from")
+	locations := config.RefLocations{}
+	fs.Var(locations, "ref-location", "trusted source location (repeatable)")
+	var replacements, reductions repeatedFlag
+	fs.Var(&replacements, "replace-ref", "replace OLD=NEW")
+	fs.Var(&reductions, "reduce-ref", "reduce a reference chain")
+	skip := fs.Bool("skip-verify-ref", false, "skip equivalence proof")
+	jsonOutput := fs.Bool("json", false, "print publication report")
+	quiet := fs.Bool("quiet", false, "suppress progress")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	input := fs.Arg(0)
-	if input == "" || fs.NArg() != 1 {
-		fmt.Fprintf(os.Stderr, "usage: sandbox-ctl %s [--manifest-config <file>] [--to-ref-location name=file:///path] [--ref-location name=file:///path ...] [--replace-ref OLD=NEW ...] [--reduce-ref A[=X] ...|--reduce-ref=any] [--skip-verify-ref] [--quiet] [--json] <artifact>\n", command)
-		return 2
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	bad := func(e error) int { fmt.Fprintln(os.Stderr, e); return 2 }
+	if fs.NArg() > 1 || (*from == "") == (fs.NArg() == 0) || (*from != "") != (*configPaths != "") {
+		return bad(errors.New("publish requires SOURCE or --from IMG --config CONFIG"))
 	}
-	var cleanupSources []artifact.Checkpoint
-	if *deleteCheckpoint {
-		if err := json.Unmarshal([]byte(*checkpointSources), &cleanupSources); err != nil || cleanupSources == nil {
-			fmt.Fprintln(os.Stderr, "--delete-checkpoint requires --checkpoint-sources with complete retention sets")
-			return 2
+	if explicit["output"] && explicit["to-ref-location"] {
+		return bad(errors.New("publish accepts one target"))
+	}
+	if explicit["output"] && *output == "" || explicit["to-ref-location"] && *toLocation == "" {
+		return bad(errors.New("publish target cannot be empty"))
+	}
+	hasRewrite := explicit["replace-ref"] || explicit["reduce-ref"] || explicit["skip-verify-ref"]
+	if (*diskName != "" || *from != "") && hasRewrite || *from != "" && explicit["disk"] {
+		return bad(errors.New("selected disk and assembly sources do not accept rewrite or disk reselection"))
+	}
+	target := artifact.PublicationTarget{Kind: artifact.PublicationStore}
+	var err error
+	if *output != "" {
+		target.Kind = artifact.PublicationDirectory
+		target.Directory, err = filepath.Abs(*output)
+	} else if *toLocation != "" {
+		target.Kind = artifact.PublicationDirectory
+		target.Location, target.Directory, err = parsePublishTarget(*toLocation, locations)
+		if err == nil {
+			locations[target.Location] = target.Directory
 		}
-		for _, source := range cleanupSources {
-			if source.Retain == nil {
-				fmt.Fprintln(os.Stderr, "checkpoint sources require explicit retain, including []")
-				return 2
+	}
+	if err != nil {
+		return bad(err)
+	}
+	if *sourceDir != "" {
+		*sourceDir, err = filepath.Abs(*sourceDir)
+		if err != nil {
+			return bad(err)
+		}
+	}
+	rewrite, err := artifact.ParseRewriteOptions(replacements, reductions, *skip)
+	if err != nil {
+		return bad(err)
+	}
+	input := artifact.FrozenPublishSource{Reference: fs.Arg(0), Directory: *sourceDir, DiskName: *diskName}
+	if strings.HasSuffix(input.Reference, ".disk-checkpoint") && (hasRewrite || explicit["disk"]) {
+		return bad(errors.New("disk checkpoint does not accept selection or rewrite"))
+	}
+	// Descriptor-relative resolution stays internal and never rewrites public output.
+	if *from == "" && !strings.Contains(input.Reference, "://") {
+		path := input.Reference
+		if !filepath.IsAbs(path) && input.Directory != "" {
+			path = filepath.Join(input.Directory, path)
+		}
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return bad(err)
+		}
+		input.Reference = path
+		if filepath.Ext(path) == ".json" {
+			if explicit["disk"] || hasRewrite {
+				return bad(errors.New("Disk descriptor does not accept disk selection or rewrite"))
+			}
+			raw, e := readDiskDescriptor(path)
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 1
+			}
+			if len(raw) > config.MaxPortableConfigBytes {
+				return bad(errors.New("disk descriptor exceeds size limit"))
+			}
+			if *diskName != "" || hasRewrite {
+				return bad(errors.New("Disk descriptor does not accept disk selection or rewrite"))
+			}
+			disk, e := config.ParseCapturedDisk(raw, filepath.Dir(path))
+			if e != nil {
+				return bad(e)
+			}
+			input = artifact.FrozenPublishSource{Disk: &disk, Directory: filepath.Dir(path)}
+		}
+	}
+	cfg, err := config.LoadManifestConfig(*manifestPath)
+	if errors.Is(err, manifest.ErrConfigNotProvided) {
+		cfg = nil
+		err = nil
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	storage, err := newCLIStorage(cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer storage.Close()
+	ctx, cancel := commandContext()
+	defer cancel()
+	if input.Disk != nil || input.DiskName != "" || strings.HasSuffix(input.Reference, ".disk-checkpoint") {
+		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Source: input, Target: target, RefLocations: locations})
+		if e == nil {
+			report, re := result.Report()
+			e = re
+			if e == nil {
+				e = json.NewEncoder(os.Stdout).Encode(struct {
+					Disk artifact.DiskV1 `json:"disk"`
+					artifact.DiskReport
+				}{result.Disk, report})
 			}
 		}
-	}
-	rewrite, err := artifact.ParseRewriteOptions(replaceRefs, reduceRefs, *skipVerifyRef)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
-	logf := func(format string, values ...any) { fmt.Fprintf(os.Stderr, format+"\n", values...) }
-	if *quiet {
-		logf = func(string, ...any) {}
-	}
-	var targetName, targetDirectory string
-	if *toRefLocation != "" {
-		targetName, targetDirectory, err = parsePublishTarget(*toRefLocation, refLocations)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 2
-		}
-		// A target location also resolves source refs bearing that name when no
-		// separate input mapping exists.
-		refLocations[targetName] = targetDirectory
-	}
-	manifestCfg, loadErr := config.LoadManifestConfig(*manifestPath)
-	if loadErr != nil {
-		if *toRefLocation == "" || !errors.Is(loadErr, manifest.ErrConfigNotProvided) {
-			fmt.Fprintln(os.Stderr, loadErr)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
 			return 1
 		}
-		manifestCfg = nil
+		return 0
 	}
-	storage, err := newCLIStorage(manifestCfg)
+	logf := func(f string, a ...any) {
+		if !*quiet {
+			fmt.Fprintf(os.Stderr, f+"\n", a...)
+		}
+	}
+	publisher, err := artifact.NewPublisher(storage, target, locations, logf)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	var publisher *artifact.Publisher
-	if targetName == "" {
-		publisher, err = artifact.NewManifestPublisher(storage, manifestCfg, refLocations, logf)
+	var result artifact.PublishResult
+	if *from != "" {
+		result, err = publishAssembly(ctx, publisher, storage, *from, *configPaths, locations)
 	} else {
-		publisher, err = artifact.NewLocationPublisher(storage, targetName, targetDirectory, refLocations, logf)
+		result, err = publisher.PublishFrozen(ctx, input, rewrite)
 	}
+	err = errors.Join(err, publisher.Close())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
+		fmt.Fprintln(os.Stderr, err)
 		return 1
-	}
-	ctx, stopSignals := commandContext()
-	defer stopSignals()
-	result, publishErr := publisher.PublishWithOptions(ctx, input, rewrite)
-	closeErr := publisher.Close()
-	if err := errors.Join(publishErr, closeErr); err != nil {
-		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
-		return 1
-	}
-	cleanupErr := error(nil)
-	if *deleteCheckpoint {
-		cleanupErr = storage.DeletePublishedDiffCheckpoints(ctx, result, cleanupSources...)
-	}
-	storageCloseErr := storage.Close()
-	exitCode := 0
-	if cleanupErr != nil {
-		fmt.Fprintf(os.Stderr, "publication succeeded; checkpoint cleanup failed: %v\n", cleanupErr)
-		exitCode = 79
-	}
-	if storageCloseErr != nil {
-		fmt.Fprintln(os.Stderr, storageCloseErr)
-		if exitCode == 0 {
-			exitCode = 1
-		}
 	}
 	if *jsonOutput {
-		if storageCloseErr != nil {
-			return exitCode
+		report, e := result.Report()
+		if e == nil {
+			e = json.NewEncoder(os.Stdout).Encode(report)
 		}
-		report, err := result.Report()
-		if err == nil {
-			err = json.NewEncoder(os.Stdout).Encode(report)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
 			return 1
 		}
-		return exitCode
+	} else {
+		fmt.Fprintln(os.Stdout, result.Ref)
 	}
-	if _, err := fmt.Fprintln(os.Stdout, result.Ref); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	return 0
+}
+
+func publishAssembly(ctx context.Context, publisher *artifact.Publisher, storage *artifact.ProcessStorage, raw, paths string, locations config.RefLocations) (artifact.PublishResult, error) {
+	cfg, err := config.LoadMerged(strings.Split(paths, ":"))
+	if err != nil {
+		return artifact.PublishResult{}, err
 	}
-	return exitCode
+	image, err := sandbox.OpenFlattenedImage(ctx, raw, storage, locations)
+	if err != nil {
+		return artifact.PublishResult{}, err
+	}
+	defer image.Close()
+	opener := sandbox.FileStreamOpener(func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error) {
+		return storage.OpenFileWithLocations(ctx, path, ref, locations)
+	})
+	portable, err := sandbox.PrepareSandboxEConfig(ctx, cfg, image.ImageConfig, locations, storage.LocalCodec(), storage.LocalRequired(), opener)
+	if err != nil {
+		return artifact.PublishResult{}, err
+	}
+	logical, err := sandbox.AssembleSandboxE(ctx, image, portable)
+	if err != nil {
+		return artifact.PublishResult{}, err
+	}
+	bindings, err := config.PortableDiskSourcePaths(cfg, portable)
+	if err != nil {
+		return artifact.PublishResult{}, err
+	}
+	return publisher.PublishSandboxGraph(ctx, logical, "", bindings)
 }
 
 // parsePublishTarget gives disk export and publication the same target syntax
@@ -162,4 +242,22 @@ func parsePublishTarget(raw string, inputs config.RefLocations) (name, directory
 		}
 	}
 	return name, directory, nil
+}
+
+// Disk JSON has a separate 1 MiB contract. Never grow the ordinary ctl frame
+// or allocate an unbounded file supplied through its small result handle.
+func readDiskDescriptor(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, config.MaxPortableConfigBytes+1))
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > config.MaxPortableConfigBytes {
+		return nil, errors.New("disk descriptor exceeds size limit")
+	}
+	return raw, nil
 }

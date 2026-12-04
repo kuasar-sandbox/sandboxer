@@ -48,3 +48,6 @@ func OpenExport(ctx context.Context, path, id string, key *[32]byte) (*View, err
 }
 func NewDiffID() string                                  { return versioned.NewDiffID() }
 func LockDirectory(path string) (*DirectoryOwner, error) { return versioned.LockDirectory(path) }
+func LockExistingDirectory(path string) (*DirectoryOwner, error) {
+	return versioned.LockExistingDirectory(path)
+}

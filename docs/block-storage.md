@@ -25,8 +25,8 @@ choose each capture explicitly:
 ```bash
 sandbox-ctl run --config sandbox.yaml --sandbox-id demo --path-id worker \
   --base-root /var/lib/sandbox --enable-checkpoint
-sandbox-ctl snapshot --path-id worker --checkpoint cp-001 --json
-# Use export instead of snapshot for disk/config only; add --resume to keep running.
+sandbox-ctl checkpoint create --path-id worker --checkpoint cp-001 --snapshot=true --json
+# Use --snapshot=false for disk/config only; add --resume to keep running.
 ```
 
 `PathID` defaults to `SandboxID`. All three launch modes (`--config`, `--from`,
@@ -38,14 +38,7 @@ export with the old executable and restore the portable artifact into new files.
 An explicit writable path outside this derived
 directory, or a filesystem without the required locking, fails before launch.
 
-Enabling the backend does not change the default capture: without `--checkpoint`,
-snapshot/export still copies disk contents. A nonempty `--checkpoint` creates that
-ID on every writable disk at the same capture barrier. It accepts `--mode local`
-or `--mode bundle`, but not `--upload` or `export --from`. The running owner supplies
-its directory when `--output` is omitted; an explicit output must name that same
-derived directory. Ordinary captures still require `--output` or `--upload`.
-The default stops the VM; `--resume` retains the original running baseline.
-An unsupported instance returns the dedicated CLI status **78**.
+Ordinary snapshot/export always requires `--output`, reads frozen state into ordinary artifacts, and creates no backend versions. `checkpoint create` requires a nonempty ID unique across the owner, including historical whole-machine and single-disk captures. It defaults to `snapshot=false` and may resume. `snapshot=true` requires a holder, retires the run, and cannot resume. `--disk NAME` fixes only the selected data disk and returns a managed `.disk-checkpoint` descriptor without a carrier mode. Whole-machine checkpoints accept local/bundle; the owner derives their directory, with no output or remote target option. Unsupported backends return CLI status 78.
 
 Use the returned `sandboxRef` with `run --from` or `snapshotRef` with
 `run --restore`. Resolve basename-only reports relative to their actual output
@@ -110,34 +103,13 @@ fixed areas and active roots remain; GC does not truncate files or recycle IDs.
 ```bash
 cd /var/lib/sandbox/worker/checkpoint
 sandbox-ctl publish --to-ref-location archive=file:///var/lib/sandbox/published \
-  --delete-checkpoint --checkpoint-sources "$(cat source-directories.json)" --json '<snapshotRef>'
+  --json '<snapshotRef>'
 ```
 
-Every publish path, including reference replacement/reduction and Bundle inputs,
-materializes selected disk versions into ordinary output with no `checkpoint.json`.
-The input artifacts stay unchanged. Default publication retains local versions.
-`--delete-checkpoint` waits for successful publication, successful publisher close
-and release of its export views, then deletes only the exact selected disk/version
-set and checked source-directory identity. A live owner receives the request
-through its owner-token-checked local route. Cleanup never re-resolves input
-aliases and is independent of `removedRefs`. If publication succeeds but cleanup
-fails, CLI status **79** accompanies the still-valid ordinary result/JSON; retry
-cleanup without discarding that result.
-
-`source-directories.json` is an array of `artifact.Checkpoint` objects, each with
-`Directory`, `SandboxID`, current S/E and complete `Retain`. Publication does not
-prove the source unreferenced: missing roots or remaining dependencies fail the
-later deletion. `OpenCheckpoint` returns a typed disk View or memory Root,
+Publication materializes selected local versions as ordinary artifacts and always retains input artifacts and versions. Delete separately with `checkpoint delete` and an explicit complete retention set; `checkpoint gc` handles reclamation. Publication reports never authorize deletion or maintain a hidden cleanup ledger. A single-disk descriptor may be retained through `disk_checkpoint`. `OpenCheckpoint` returns a typed disk View or memory Root,
 preserving Top/History/HistoryFull/Dirty semantics.
 
-SDK entry points use the same rules: `RuntimeSpec.EnableCheckpoint`,
-`RunOptions.EnableCheckpoint`, `restore.Options.EnableCheckpoint`,
-`ctl.Request.CheckpointID`, `Runtime.ListCheckpoints/DeleteCheckpoint`, and
-`ProcessStorage.ListCheckpoints/OpenCheckpoint/DeleteCheckpoints`. After both
-`Publisher.PublishWithOptions` and `Publisher.Close` succeed, callers may invoke
-`ProcessStorage.DeletePublishedDiffCheckpoints(ctx, result, sources...)` and report that error
-separately before closing storage. No caller needs to open a Disk to manage
-offline metadata or publish a fixed version.
+The SDK creates versions through `Runtime.CheckpointCreate`, and publishes frozen sources through `ProcessStorage.PublishDisk` or `Publisher.PublishFrozen`. `ListCheckpoints/OpenCheckpoint/DeleteCheckpoints` and independent GC manage local versions. Closing publisher or storage never deletes sources.
 
 Embedding callers may supply an opaque `ProcessStorage` in `LaunchSpec`;
 Checkpoint materialization preserves its manifest fetcher and local encryption

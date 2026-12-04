@@ -92,14 +92,21 @@ reset image
 start cold-e "$SID" --config "$WORK/host.yaml" --from "file://$E"
 check_data initial initial
 write_data A
-"$BIN/sandbox-ctl" export --path-id "$SID" --run-root "$WORK/run" --checkpoint user-A --resume --json >"$OUT/A.json"
+"$BIN/sandbox-ctl" checkpoint create --snapshot=false --path-id "$SID" --run-root "$WORK/run" --checkpoint user-A --resume --json >"$OUT/A.json"
 A="$(result_path "$OUT/A.json" sandboxRef)"
 write_data B
 stop
 reset cold-e
 start latest "$SID" --config "$WORK/host.yaml" --from "file://$E"
 check_data after-reset B
-"$BIN/sandbox-ctl" snapshot --path-id "$SID" --run-root "$WORK/run" --checkpoint user-S --json >"$OUT/S.json"
+# This fixture is the retained run's host owner and joins its retirement below.
+PERMIT=$(python3 - "$SID" "$INSTANCE" <<'PY_PERMIT'
+import json,sys
+print(json.dumps(dict(version=1,sandbox_id=sys.argv[1],instance_id=sys.argv[2],
+    run_id="latest",checkpoint_id="user-S",operation_id="reset-test-memory")))
+PY_PERMIT
+)
+SANDBOX_CHECKPOINT_RETIREMENT="$PERMIT" "$BIN/sandbox-ctl" checkpoint create --snapshot=true --path-id "$SID" --run-root "$WORK/run" --checkpoint user-S --json >"$OUT/S.json"
 wait "$PID" || true
 PID=""
 S="$(result_path "$OUT/S.json" snapshotRef)"

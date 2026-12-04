@@ -4,6 +4,7 @@
 set -euo pipefail
 
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
+source "$E2E_LIB/sandboxer/capture_publish.sh"
 SANDBOXER_LIB="$E2E_LIB/sandboxer"
 source "$SANDBOXER_LIB/tarstream.sh"
 
@@ -153,9 +154,9 @@ run_restore() {
 snapshot_upload() {
     local sid=$1 log=$2
     local key
-    key=$("$BIN/sandbox-ctl" snapshot --sandbox-id "$sid" --upload --run-root "$RUN_ROOT" 2>"$log")
+    key=$(capture_publish_snapshot "$sid" "$RUN_ROOT" "$WORK/capture-$sid" "$WORK/manifest.yaml" 2>"$log")
     key="${key#manifest://}"
-    [ "${#key}" -eq 64 ] || e2e_fail "snapshot upload did not return a manifest key"
+    [[ "${key%%@*}" =~ ^[0-9a-f]{64}$ ]] || e2e_fail "snapshot publication did not return a manifest key"
     printf '%s\n' "$key"
 }
 
@@ -258,7 +259,7 @@ moved = 0
 for ref in sorted(refs):
     if not isinstance(ref, str) or not ref.startswith("manifest://"):
         continue
-    key = ref.removeprefix("manifest://")
+    key = ref.removeprefix("manifest://").split("@", 1)[0]
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise SystemExit(f"invalid historical Manifest ref {ref!r}")
     paths = list(root.glob(f"*/{key[:2]}/{key[2:4]}/{key}"))

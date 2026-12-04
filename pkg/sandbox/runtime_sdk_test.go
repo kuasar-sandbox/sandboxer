@@ -311,7 +311,7 @@ func TestSDKBaseLaunchCloseAndRetainedWait(t *testing.T) {
 	if _, err := r.Stats(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Snapshot(context.Background(), ctl.Request{}); err == nil {
+	if _, err := r.Snapshot(context.Background(), SnapshotRequest{}); err == nil {
 		t.Fatal("base snapshot accepted")
 	}
 	if _, err := os.Stat(filepath.Join(r.runDir, "sandbox.runtime.cfg")); !os.IsNotExist(err) {

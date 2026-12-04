@@ -113,7 +113,7 @@ func TestPreviousMemoryDoesNotBlockNewCaptureAdmission(t *testing.T) {
 	h := &SnapshotHandler{SandboxID: "sid", CheckpointDir: directory, EnableCheckpoint: true, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
 	for _, noWait := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_, err := h.handleContext(ctx, ctl.Request{CheckpointID: "next", NoWaitForPreviousMemorySave: noWait}, "", nil)
+		_, err := h.handleContext(ctx, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", NoWaitForPreviousMemorySave: noWait}, "", nil)
 		cancel()
 		if err == nil || !strings.Contains(err.Error(), "process is not started") {
 			t.Fatalf("prior holder gated preflight: %v", err)
@@ -147,7 +147,7 @@ func TestRuntimeFrozenCaptureLeavesOperationBeforeRetirement(t *testing.T) {
 					}
 				}}, err
 			}
-			response, err := r.Snapshot(context.Background(), ctl.Request{CheckpointID: "next"})
+			response, err := r.CheckpointCreate(context.Background(), CheckpointCreateRequest{ID: "next", Snapshot: true})
 			if !called || response.BeforeWrite != nil || failed != errors.Is(err, captureErr) || !failed && err != nil {
 				t.Fatalf("retirement called=%v response=%+v err=%v", called, response, err)
 			}

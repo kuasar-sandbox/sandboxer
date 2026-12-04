@@ -43,6 +43,9 @@ func (r CurrentRun) Validate() error {
 }
 
 type CurrentDisk struct {
+	File     string `json:"file,omitempty"` // ordinary writer path; it has no versioned backend identity
+	Identity string `json:"identity,omitempty"`
+	Format   string `json:"format,omitempty"`
 	Name     string `json:"name"` // empty only for root
 	DiffID   string `json:"diff_id"`
 	BaseID   string `json:"base_id"`
@@ -90,6 +93,11 @@ func (s *ProcessStorage) RetainCurrentDisks(ctx context.Context, owner *diffstor
 		if disk.Slot != nil {
 			version = 2
 			break
+		}
+	}
+	for _, d := range disks {
+		if d.Format == "single" {
+			version = 3
 		}
 	}
 	set := CurrentDiskSet{Version: version, Run: run, DirectoryID: owner.Identity, Config: string(raw), Disks: disks, Locations: locations}
@@ -158,7 +166,7 @@ func (s *ProcessStorage) RetainCurrentDisks(ctx context.Context, owner *diffstor
 }
 
 func (c *CurrentDiskSet) validate() (*config.PortableSandboxConfig, error) {
-	if (c.Version != 1 && c.Version != 2) || c.DirectoryID == "" {
+	if (c.Version != 1 && c.Version != 2 && c.Version != 3) || c.DirectoryID == "" {
 		return nil, errors.New("unsupported current disk description")
 	}
 	if err := c.Run.Validate(); err != nil {
@@ -185,11 +193,21 @@ func (c *CurrentDiskSet) validate() (*config.PortableSandboxConfig, error) {
 			}
 			if disk.Unbound() {
 				size, err := disk.Slot.Capacity()
-				if err != nil || d.DiffID != "" || d.BaseID != "" || name != d.Name || d.Capacity != size {
+				if err != nil || d.DiffID != "" || d.BaseID != "" || name != d.Name || d.Capacity != size || d.File != "" || d.Format != "" || d.Identity != "" {
 					return nil, errors.New("invalid unbound current disk")
 				}
 				continue
 			}
+		}
+		if d.Format == "single" {
+			if c.Version != 3 || d.DiffID != "" || d.BaseID != "" || d.Name != name || d.Capacity <= 0 || filepath.Dir(d.File) != "diffs" || filepath.Ext(d.File) != ".diff" || filepath.Base(d.File) == ".diff" || ids[d.File] {
+				return nil, errors.New("ordinary current disk path, capacity or topology mismatch")
+			}
+			ids[d.File] = true
+			continue
+		}
+		if d.Format != "" || d.File != "" || d.Identity != "" {
+			return nil, errors.New("invalid versioned current disk binding")
 		}
 		if d.DiffID == "" || strings.ContainsAny(d.DiffID, "/\\.") || ids[d.DiffID] || d.Name != name || d.BaseID != DiffCheckpointBaseID(root) || d.Capacity <= 0 {
 			return nil, errors.New("current disk identity, capacity or base graph mismatch")
@@ -306,7 +324,7 @@ func (s *ProcessStorage) resetCurrentDisks(ctx context.Context, directory string
 	if err != nil {
 		return "", fmt.Errorf("current disks unavailable: %w", err)
 	}
-	owner, err := diffstore.LockDirectory(directory)
+	owner, err := diffstore.LockExistingDirectory(directory)
 	if err != nil {
 		return "", err
 	}
@@ -322,6 +340,11 @@ func (s *ProcessStorage) resetCurrentDisks(ctx context.Context, directory string
 	p, err := set.validate()
 	if err != nil {
 		return "", err
+	}
+	for _, disk := range set.Disks {
+		if disk.Format == "single" {
+			return "", errors.New("reset requires versioned disks; use ended export for ordinary retained state")
+		}
 	}
 	deps := portableDiskRefs(p)
 	seen := map[string]bool{}
@@ -521,4 +544,38 @@ func (s *ProcessStorage) resetCurrentDisks(ctx context.Context, directory string
 		return "", err
 	}
 	return ref, nil
+}
+
+// SealCurrentDisks binds ordinary writers to their final initialized inodes
+// before the guest can use them. Failed initialization leaves an unexportable
+// description rather than permitting an older same-size file to substitute.
+func (s *ProcessStorage) SealCurrentDisks(owner *diffstore.DirectoryOwner, run CurrentRun) error {
+	if err := owner.Validate(); err != nil {
+		return err
+	}
+	path := filepath.Join(owner.Directory, currentDisksName)
+	var set CurrentDiskSet
+	if _, err := readCurrentJSON(path, &set); err != nil {
+		return err
+	}
+	if set.Run != run || set.DirectoryID != owner.Identity {
+		return errors.New("current disk seal owner mismatch")
+	}
+	if _, err := set.validate(); err != nil {
+		return err
+	}
+	for i, d := range set.Disks {
+		if d.Format != "single" {
+			continue
+		}
+		identity, err := currentFileIdentity(filepath.Join(owner.Directory, d.File))
+		if err != nil {
+			return err
+		}
+		if d.Identity != "" && d.Identity != identity {
+			return errors.New("ordinary writer identity changed")
+		}
+		set.Disks[i].Identity = identity
+	}
+	return writeCurrentJSON(path, &set)
 }

@@ -1,0 +1,230 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+)
+
+// EndedCaptureRequest selects an exact parent-owned last state. It never
+// substitutes a checkpoint, resets a disk, or opens a writable backend.
+type EndedCaptureRequest struct {
+	Directory    string
+	RunID        string
+	Run          *CurrentRun
+	DiskName     string
+	RefLocations config.RefLocations
+	Target       LocalCaptureTarget
+}
+type EndedCaptureResult struct {
+	Sandbox PublishResult
+	Disk    *DiskCaptureResult
+}
+
+func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureRequest) (out EndedCaptureResult, retErr error) {
+	if req.RunID == "" || !filepath.IsAbs(req.Directory) {
+		return out, errors.New("ended export requires state directory and exact run ID")
+	}
+	if !filepath.IsAbs(req.Target.Directory) || (req.Target.Mode != "" && req.Target.Mode != "local" && req.Target.Mode != "bundle") {
+		return out, errors.New("ended export requires absolute output and local or bundle mode")
+	}
+	var set CurrentDiskSet
+	raw, err := readCurrentJSON(filepath.Join(req.Directory, currentDisksName), &set)
+	if err != nil {
+		return out, err
+	}
+	if set.Run.RunID != req.RunID || req.Run != nil && *req.Run != set.Run {
+		return out, errors.New("ended run identity mismatch")
+	}
+	owner, err := diffstore.LockExistingDirectory(req.Directory)
+	if err != nil {
+		return out, err
+	}
+	defer func() { retErr = errors.Join(retErr, owner.Close()) }()
+	var locked CurrentDiskSet
+	again, err := readCurrentJSON(filepath.Join(owner.Directory, currentDisksName), &locked)
+	if err != nil || !bytes.Equal(raw, again) || set.DirectoryID != owner.Identity {
+		return out, errors.New("retained state changed during admission")
+	}
+	cfg, err := set.validate()
+	if err != nil {
+		return out, err
+	}
+	locations := maps.Clone(set.Locations)
+	if locations == nil {
+		locations = config.RefLocations{}
+	}
+	for name, path := range req.RefLocations {
+		if old, ok := locations[name]; ok && old != path {
+			return out, fmt.Errorf("ended location %s conflicts with retained binding", name)
+		}
+		locations[name] = path
+	}
+	selected := -1
+	if req.DiskName != "" {
+		for i, d := range cfg.Boot.Disks {
+			if d.Name == req.DiskName {
+				selected = i + 1
+				if d.Unbound() {
+					return out, ErrDiskUnbound
+				}
+				if d.Overlay != nil {
+					return out, ErrDiskLayout
+				}
+				break
+			}
+		}
+		if selected < 0 {
+			return out, ErrDiskNotFound
+		}
+	}
+	// Validate only selected immutable dependencies; topology and writer bindings
+	// have already been checked for the complete retained description.
+	deps := portableDiskRefs(cfg)
+	if selected >= 0 {
+		one := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{cfg.Boot.Disks[selected-1]}}}
+		deps = portableDiskRefs(one)
+	}
+	for _, dep := range deps {
+		found := false
+		for _, saved := range set.Dependencies {
+			if saved.Ref != dep.raw {
+				continue
+			}
+			found = true
+			if saved.Path != "" {
+				id, e := currentFileIdentity(saved.Path)
+				if e != nil || id != saved.Identity {
+					return out, fmt.Errorf("retained dependency changed: %s", dep.raw)
+				}
+			}
+		}
+		if !found {
+			return out, errors.New("retained dependency description incomplete")
+		}
+	}
+	var key *[32]byte
+	if s.LocalCodec() != nil {
+		k, e := s.CustomerKeyFunc()()
+		if e != nil {
+			return out, e
+		}
+		defer clear(k[:])
+		key = &k
+	}
+	views := make([]fetch.Stream, len(set.Disks))
+	defer func() {
+		for _, v := range views {
+			if v != nil {
+				retErr = errors.Join(retErr, v.Close())
+			}
+		}
+	}()
+	for i, d := range set.Disks {
+		if d.DiffID == "" && d.File == "" || selected >= 0 && i != selected {
+			continue
+		}
+		path := filepath.Join(owner.Directory, "diffs", d.DiffID+".diff")
+		if d.Format == "single" {
+			path = filepath.Join(owner.Directory, d.File)
+		}
+		if d.Format == "single" {
+			identity, e := currentFileIdentity(path)
+			if e != nil || d.Identity == "" || identity != d.Identity {
+				return out, errors.New("ordinary retained writer missing or changed")
+			}
+		}
+		v, e := diffstore.OpenEndedView(ctx, path, d.Format != "single", diffstore.Options{DiffID: d.DiffID, BaseID: d.BaseID, LogicalSize: d.Capacity, Key: key, RequireEncryption: s.LocalRequired()})
+		if e != nil {
+			return out, e
+		}
+		views[i] = v
+	}
+	if selected >= 0 {
+		disk, e := s.CaptureDisk(ctx, DiskCaptureSource{Upper: views[selected], Disk: cfg.Boot.Disks[selected-1], Directory: owner.Directory, RefLocations: locations}, req.Target)
+		if e != nil {
+			return out, e
+		}
+		out.Disk = &disk
+		return out, nil
+	}
+	// Ordinary E is assembled from read-only upper views. A publisher supplies
+	// local carriers without persisting any hidden versions.
+	var p *Publisher
+	if req.Target.Mode == "" || req.Target.Mode == "local" {
+		p, err = NewDirectoryPublisher(s, req.Target.Directory, locations, nil)
+	} else if req.Target.Mode == "bundle" {
+		cfg := s.ManifestConfig()
+		if cfg == nil {
+			return out, errors.New("bundle capture requires manifest configuration")
+		}
+		admission, e := cfg.WriteAdmission(ctx)
+		if e != nil {
+			return out, e
+		}
+		p, err = NewBundleGraphPublisher(s, cfg, s.CustomerKeyFunc(), admission, "", req.Target.Directory, locations, nil)
+	} else {
+		return out, errors.New("capture mode must be local or bundle")
+	}
+	if err != nil {
+		return out, err
+	}
+	defer func() { retErr = errors.Join(retErr, p.Close()) }()
+	p = p.operation()
+	scope := publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}
+	cfg, err = cfg.Clone()
+	if err != nil {
+		return out, err
+	}
+	refs := make([]string, len(cfg.Boot.Disks))
+	for i := range refs {
+		if views[i+1] != nil {
+			source := views[i+1]
+			disk := cfg.Boot.Disks[i]
+			if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
+				full, e := p.checkpointFullDisk(ctx, scope, disk, source)
+				if e != nil {
+					return out, e
+				}
+				defer full.Close()
+				source = full
+				cfg.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
+			}
+			refs[i], err = p.registerFrozenSource(ctx, RoleOverlay, source)
+			if err != nil {
+				return out, err
+			}
+		}
+	}
+	materialized, err := cfg.MaterializedCheckpoint(refs)
+	if err != nil {
+		return out, err
+	}
+	runtime, err := config.MarshalPortableSandboxConfig(materialized)
+	if err != nil {
+		return out, err
+	}
+	source, err := sandboxfile.BuildSourceContext(ctx, views[0], nil, runtime)
+	if err != nil {
+		return out, err
+	}
+	root, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+	if err != nil {
+		return out, err
+	}
+	defer root.Close()
+	ref, err := p.publishSandboxRoot(ctx, "", publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}, root)
+	if err != nil {
+		return out, err
+	}
+	out.Sandbox, err = p.result(RoleSandbox, ref, "")
+	return out, err
+}

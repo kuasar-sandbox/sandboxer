@@ -58,6 +58,9 @@ func (t *locationPublishTarget) PutBundle(ctx context.Context, plan bundlePublis
 		return "", err
 	}
 	rootName := manifest.HexKey(plan.root) + ".bundle"
+	if err := ensurePublishDirectory(t.directory); err != nil {
+		return "", err
+	}
 
 	// Dependencies are committed before the root, so a failed operation never
 	// returns a root ref whose available same-directory Bundle sources were not

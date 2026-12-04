@@ -49,15 +49,14 @@ type Request struct {
 	UsageLimit                  int                   `json:"usage_limit,omitempty"`
 	Type                        string                `json:"type"`
 	CheckpointID                string                `json:"checkpoint_id,omitempty"`
+	DiskName                    string                `json:"disk_name,omitempty"`
 	CheckpointOwner             string                `json:"checkpoint_owner,omitempty"`
 	CheckpointSources           *CheckpointSources    `json:"checkpoint_sources,omitempty"`
 	CheckpointRefs              []DiffCheckpointRef   `json:"checkpoint_refs,omitempty"`
 
-	// snapshot_request: OutDir and Upload are mutually exclusive (the
-	// receiving run process enforces); ResumeAfter defaults to false
+	// Ordinary captures require OutDir; ResumeAfter defaults to false
 	// (zero value = sandbox is destroyed after snapshot).
 	OutDir string `json:"out_dir,omitempty"`
-	Upload bool   `json:"upload,omitempty"`
 	// Mode is optional for wire compatibility. Empty means local tarstream;
 	// bundle selects one multi-Manifest ZIP Bundle.
 	Mode        string `json:"mode,omitempty"`
@@ -95,22 +94,27 @@ type Response struct {
 	CheckpointCount int                 `json:"checkpoint_count,omitempty"`
 
 	// snapshot_done fields.
-	MemorySize          uint64                 `json:"memory_size,omitempty"`
-	MemoryResident      uint64                 `json:"memory_resident,omitempty"`
-	WallclockPauseMs    int64                  `json:"wallclock_pause_ms,omitempty"`
-	WallclockDumpMs     int64                  `json:"wallclock_dump_ms,omitempty"`
-	SnapshotManifestKey string                 `json:"snapshot_manifest_key,omitempty"`
-	OverlayManifestKey  string                 `json:"overlay_manifest_key,omitempty"`
-	SnapshotRef         string                 `json:"snapshot_ref,omitempty"`
-	SnapshotPath        string                 `json:"snapshot_path,omitempty"`
-	OverlayPath         string                 `json:"overlay_path,omitempty"`
-	OverlayRef          string                 `json:"overlay_ref,omitempty"`
-	SandboxManifestKey  string                 `json:"sandbox_manifest_key,omitempty"`
-	SandboxPath         string                 `json:"sandbox_path,omitempty"`
-	SandboxRef          string                 `json:"sandbox_ref,omitempty"`
-	DiskRefs            []string               `json:"disk_refs,omitempty"`
-	DiskPaths           []string               `json:"disk_paths,omitempty"`
-	DropCachesResult    proto.DropCachesResult `json:"drop_caches_result,omitempty"`
+	MemorySize          uint64   `json:"memory_size,omitempty"`
+	MemoryResident      uint64   `json:"memory_resident,omitempty"`
+	WallclockFrozenMs   int64    `json:"wallclock_frozen_ms,omitempty"`
+	WallclockPauseMs    int64    `json:"wallclock_pause_ms,omitempty"`
+	WallclockDumpMs     int64    `json:"wallclock_dump_ms,omitempty"`
+	SnapshotManifestKey string   `json:"snapshot_manifest_key,omitempty"`
+	OverlayManifestKey  string   `json:"overlay_manifest_key,omitempty"`
+	SnapshotRef         string   `json:"snapshot_ref,omitempty"`
+	SnapshotPath        string   `json:"snapshot_path,omitempty"`
+	OverlayPath         string   `json:"overlay_path,omitempty"`
+	OverlayRef          string   `json:"overlay_ref,omitempty"`
+	SandboxManifestKey  string   `json:"sandbox_manifest_key,omitempty"`
+	SandboxPath         string   `json:"sandbox_path,omitempty"`
+	SandboxRef          string   `json:"sandbox_ref,omitempty"`
+	DiskRefs            []string `json:"disk_refs,omitempty"`
+	DiskPaths           []string `json:"disk_paths,omitempty"`
+	// DiskPath locates a bounded local DiskV1 result, keeping large graphs out
+	// of the control frame. DiskCheckpointPath is a managed source descriptor.
+	DiskPath           string                 `json:"disk_path,omitempty"`
+	DiskCheckpointPath string                 `json:"disk_checkpoint_path,omitempty"`
+	DropCachesResult   proto.DropCachesResult `json:"drop_caches_result,omitempty"`
 	// ExportReferences is present only for an export_report_request. DiskRefs
 	// above remains the newly captured data disks, not the complete E graph.
 	ExportReferences *ExportReferences `json:"export_references,omitempty"`

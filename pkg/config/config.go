@@ -1811,7 +1811,7 @@ func (c *SandboxConfig) ProtoFiles() []proto.FileSpec {
 
 // ManifestConfig is the shared manifest/store/cache/crypto config the
 // sandbox-ctl uses for any `manifest://` resource (boot blk0 base,
-// snapshot bundle, snapshot --upload). Same shape as manifest-ctl's
+// snapshot bundle, frozen-source publication). Same shape as manifest-ctl's
 // config so the same YAML drives both.
 type ManifestConfig = manifest.Config
 

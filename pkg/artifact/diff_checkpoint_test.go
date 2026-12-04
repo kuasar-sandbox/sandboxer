@@ -4,20 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
-	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -125,9 +122,6 @@ func TestPublishCheckpointPreservesVersionsAndCleansExactSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.DeletePublishedDiffCheckpoints(ctx, result, Checkpoint{Directory: f.dir, SandboxID: "fixture", Retain: []CheckpointSource{}}); err == nil {
-		t.Fatal("cleanup before target Close succeeded")
-	}
 	if err := publisher.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -181,10 +175,10 @@ func TestPublishCheckpointPreservesVersionsAndCleansExactSources(t *testing.T) {
 	if err := f.owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.DeletePublishedDiffCheckpoints(ctx, result, Checkpoint{Directory: f.dir, SandboxID: "fixture", Retain: []CheckpointSource{}}); err != nil {
+	if err := storage.DeleteCheckpoints(ctx, Checkpoint{Directory: f.dir, SandboxID: "fixture", Retain: []CheckpointSource{}}, []CheckpointRef{{ID: f.cp.CheckpointID, DiffID: f.cp.Root.DiffID}, {ID: f.cp.CheckpointID, DiffID: f.cp.Disks[0].DiffID}, {ID: f.cp.CheckpointID, DiffID: f.cp.Disks[1].DiffID}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.DeletePublishedDiffCheckpoints(ctx, result, Checkpoint{Directory: f.dir, SandboxID: "fixture", Retain: []CheckpointSource{}}); err != nil {
+	if err := storage.DeleteCheckpoints(ctx, Checkpoint{Directory: f.dir, SandboxID: "fixture", Retain: []CheckpointSource{}}, []CheckpointRef{{ID: f.cp.CheckpointID, DiffID: f.cp.Root.DiffID}, {ID: f.cp.CheckpointID, DiffID: f.cp.Disks[0].DiffID}, {ID: f.cp.CheckpointID, DiffID: f.cp.Disks[1].DiffID}}, nil); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	refs, err := storage.ListDiffCheckpoints(ctx, f.dir)
@@ -402,147 +396,6 @@ func (c *checkpointDirectorySwapContext) Err() error {
 	return c.Context.Err()
 }
 
-func TestPublishedCheckpointCleanupPinsDirectoryAcrossRename(t *testing.T) {
-	parent := t.TempDir()
-	sourcePath, replacement, renamed := filepath.Join(parent, "source"), filepath.Join(parent, "replacement"), filepath.Join(parent, "renamed")
-	for _, directory := range []string{sourcePath, replacement} {
-		if err := os.MkdirAll(filepath.Join(directory, "diffs"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		store, err := diffstore.Create(filepath.Join(directory, "diffs", "root.diff"), diffstore.Options{DiffID: "root", LogicalSize: 4096})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Checkpoint(context.Background(), "cp"); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	identity, err := os.Stat(sourcePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := PublishResult{Ref: "published", completion: &publishCompletion{closed: true}, checkpointSources: []checkpointPublication{{directory: sourcePath, identity: identity, refs: []DiffCheckpointRef{{DiffID: "root", ID: "cp"}}}}}
-	ctx := &checkpointDirectorySwapContext{Context: context.Background(), swap: func() {
-		if err := os.Rename(sourcePath, renamed); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(replacement, sourcePath); err != nil {
-			t.Fatal(err)
-		}
-	}}
-	storage, err := NewProcessStorage(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer storage.Close()
-	if err := storage.DeletePublishedDiffCheckpoints(ctx, result, Checkpoint{Directory: sourcePath, SandboxID: "fixture", Retain: []CheckpointSource{}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, directory := range []string{sourcePath, renamed} {
-		store, err := diffstore.OpenMetadata(filepath.Join(directory, "diffs", "root.diff"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids, err := store.ListCheckpoints(context.Background())
-		if err := errors.Join(err, store.Close()); err != nil {
-			t.Fatal(err)
-		}
-		if directory == sourcePath && (len(ids) != 1 || ids[0] != "cp") {
-			t.Fatalf("replacement was mutated: %v", ids)
-		}
-		if directory == renamed && len(ids) != 0 {
-			t.Fatalf("selected source was not cleaned: %v", ids)
-		}
-	}
-}
-
-func TestPublishedCheckpointRouteRetriesPinnedDirectory(t *testing.T) {
-	parent := t.TempDir()
-	sourcePath, replacement, renamed := filepath.Join(parent, "source"), filepath.Join(parent, "replacement"), filepath.Join(parent, "renamed")
-	owner, err := diffstore.LockDirectory(sourcePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer owner.Close()
-	if err := os.MkdirAll(replacement, 0700); err != nil {
-		t.Fatal(err)
-	}
-	socket := filepath.Join(parent, "owner.sock")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	route, err := ctl.PublishCheckpointOwner(sourcePath, socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ctl.PublishCheckpointOwner(replacement, filepath.Join(parent, "wrong.sock")); err != nil {
-		t.Fatal(err)
-	}
-	identity, err := os.Stat(sourcePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := PublishResult{Ref: "published", completion: &publishCompletion{closed: true}, checkpointSources: []checkpointPublication{{directory: sourcePath, identity: identity, refs: []DiffCheckpointRef{{DiffID: "root", ID: "cp"}}}}}
-	served := make(chan error, 1)
-	go func() {
-		for attempt := 0; attempt < 2; attempt++ {
-			conn, err := listener.Accept()
-			if err != nil {
-				served <- err
-				return
-			}
-			var req ctl.Request
-			if err = ctl.ReadMessage(conn, &req); err != nil {
-				conn.Close()
-				served <- err
-				return
-			}
-			if req.CheckpointOwner != route.ID || len(req.CheckpointRefs) != 1 || req.CheckpointRefs[0].DiffID != "root" || req.CheckpointRefs[0].ID != "cp" {
-				conn.Close()
-				served <- errors.New("routing changed exact owner or source set")
-				return
-			}
-			resp := ctl.Response{Type: ctl.TypeCheckpointDeleteDone}
-			if attempt == 0 {
-				if err = os.Rename(sourcePath, renamed); err == nil {
-					err = os.Rename(replacement, sourcePath)
-				}
-				if err != nil {
-					conn.Close()
-					served <- err
-					return
-				}
-				resp = ctl.Response{Type: ctl.TypeError, Msg: "checkpoint owner changed"}
-			}
-			err = ctl.WriteMessage(conn, resp)
-			conn.Close()
-			if err != nil {
-				served <- err
-				return
-			}
-		}
-		served <- nil
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	storage, err := NewProcessStorage(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer storage.Close()
-	if err := storage.DeletePublishedDiffCheckpoints(ctx, result, Checkpoint{Directory: sourcePath, SandboxID: "fixture", Retain: []CheckpointSource{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-served; err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestMaterializeCheckpointOnMaximumDepthPureDisk(t *testing.T) {
 	ctx := context.Background()
 	f := newDiffCheckpointFixture(t)
@@ -626,15 +479,13 @@ func TestMaterializeCheckpointOnMaximumDepthPureDisk(t *testing.T) {
 	exporter, err := NewProcessStorageWithCustomerKey(mc, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
 	defer exporter.Close()
-	disk, err := exporter.ExportDisk(ctx, ExportDiskRequest{
-		SourceRef: path, DiskName: d.Name, OutputDir: t.TempDir(),
-		RefLocations: config.RefLocations{"parents": f.dir},
-	})
+	outputDir := t.TempDir()
+	disk, err := exporter.publishTestDisk(ctx, diskPublishInput{SourceRef: path, DiskName: d.Name, RefLocations: config.RefLocations{"parents": f.dir}, Target: PublicationTarget{Kind: PublicationDirectory, Directory: outputDir}})
 	requireDiskIO(t, err)
 	if len(disk.BaseFromRefs) != 0 {
 		t.Fatalf("maximum-depth export was not compacted: %+v", disk)
 	}
-	data := readExportedDisk(t, exporter, disk)
+	data := readExportedDisk(t, exporter, disk, outputDir)
 	if data[0] != 'T' || data[4096] != 'B' {
 		t.Fatal("disk export lost written or inherited blocks during compaction")
 	}

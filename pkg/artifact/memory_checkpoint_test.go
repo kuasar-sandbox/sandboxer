@@ -562,7 +562,7 @@ func TestMemoryCheckpointInfoAndDiskTableDoNotOpenMemory(t *testing.T) {
 	}
 	publisher := newPublisher(fixture.storage, nil, nil, nil)
 	called := false
-	err = publisher.withDiskTable(context.Background(), ExportDiskRequest{SourceRef: fixture.path},
+	err = publisher.withDiskTable(context.Background(), diskPublishInput{SourceRef: fixture.path},
 		func(portable *config.PortableSandboxConfig, _ *sandboxfile.Checkpoint, _ publishScope) error {
 			called = portable != nil
 			return nil

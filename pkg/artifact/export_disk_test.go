@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
@@ -28,10 +27,12 @@ func requireDiskIO(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
-func readExportedDisk(t *testing.T, st *ProcessStorage, d DiskV1, locations ...config.RefLocations) []byte {
+func readExportedDisk(t *testing.T, st *ProcessStorage, d DiskV1, directory string, locations ...config.RefLocations) []byte {
 	t.Helper()
 	ctx := context.Background()
-	requireDiskIO(t, d.Validate())
+	var err error
+	d, err = d.ResolveCaptured(directory)
+	requireDiskIO(t, err)
 	var loc config.RefLocations
 	if len(locations) > 0 {
 		loc = locations[0]
@@ -115,7 +116,7 @@ func TestExportDiskBorrowedLayersRequireUpload(t *testing.T) {
 	defer storage.Close()
 	reader, rootRef, _ := borrowedDiskBundle(t, storage)
 	publisher := newPublisher(reader, nil, nil, nil)
-	err = publisher.withDiskTable(ctx, ExportDiskRequest{SourceRef: rootRef}, func(cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope) error {
+	err = publisher.withDiskTable(ctx, diskPublishInput{SourceRef: rootRef}, func(cfg *config.PortableSandboxConfig, cp *sandboxfile.Checkpoint, scope publishScope) error {
 		layers, err := publisher.openSavedDisk(ctx, cfg, cp, scope, "work")
 		requireDiskIO(t, err)
 		defer closeDiskLayers(layers)
@@ -130,11 +131,11 @@ func TestExportDiskBorrowedLayersRequireUpload(t *testing.T) {
 func TestExportDiskUploadsLayersFromBorrowedBundle(t *testing.T) {
 	_, storage := manifestPublisherFixture(t)
 	reader, rootRef, sourceDir := borrowedDiskBundle(t, storage)
-	disk, err := reader.ExportDisk(context.Background(), ExportDiskRequest{SourceRef: rootRef, DiskName: "work", Upload: true})
+	disk, err := reader.publishTestDisk(context.Background(), diskPublishInput{SourceRef: rootRef, DiskName: "work", Target: PublicationTarget{Kind: PublicationStore}})
 	requireDiskIO(t, err)
 	requireDiskIO(t, os.RemoveAll(sourceDir))
 	const page = 4096
-	got := readExportedDisk(t, storage, disk)
+	got := readExportedDisk(t, storage, disk, "")
 	if !bytes.Equal(got[:page], bytes.Repeat([]byte{'P'}, page)) || !bytes.Equal(got[page:], bytes.Repeat([]byte{'T'}, page)) {
 		t.Fatal("exported disk lost its inherited or written page")
 	}
@@ -148,10 +149,7 @@ func TestExportDiskUploadsLayersToNamedLocation(t *testing.T) {
 	reader, rootRef, sourceDir := borrowedDiskBundle(t, storage)
 	targetDir := filepath.Join(t.TempDir(), "published")
 	locations := config.RefLocations{"input": sourceDir}
-	disk, err := reader.ExportDisk(context.Background(), ExportDiskRequest{
-		SourceRef: rootRef, DiskName: "work", Upload: true,
-		ToRefLocation: config.RefLocations{"workspace": targetDir}, RefLocations: locations,
-	})
+	disk, err := reader.publishTestDisk(context.Background(), diskPublishInput{SourceRef: rootRef, DiskName: "work", RefLocations: locations, Target: PublicationTarget{Kind: PublicationDirectory, Directory: targetDir, Location: "workspace"}})
 	requireDiskIO(t, err)
 	if !maps.Equal(locations, config.RefLocations{"input": sourceDir}) {
 		t.Fatalf("export mutated input mappings: %v", locations)
@@ -174,41 +172,10 @@ func TestExportDiskUploadsLayersToNamedLocation(t *testing.T) {
 		t.Fatalf("named publication must commit exactly one Bundle, got %v", files)
 	}
 	requireDiskIO(t, os.RemoveAll(sourceDir))
-	got := readExportedDisk(t, storage, disk, config.RefLocations{"workspace": targetDir})
+	got := readExportedDisk(t, storage, disk, targetDir, config.RefLocations{"workspace": targetDir})
 	const page = 4096
 	if !bytes.Equal(got[:page], bytes.Repeat([]byte{'P'}, page)) || !bytes.Equal(got[page:], bytes.Repeat([]byte{'T'}, page)) {
 		t.Fatal("named export lost inherited or written data")
-	}
-}
-
-func TestExportDiskRejectsInvalidNamedDestinationBeforeSourceIO(t *testing.T) {
-	storage, err := NewProcessStorage(nil)
-	requireDiskIO(t, err)
-	defer storage.Close()
-	target := filepath.Join(t.TempDir(), "unused")
-	for _, tc := range []struct {
-		name, want string
-		change     func(*ExportDiskRequest)
-	}{
-		{"without-upload", "with upload", func(r *ExportDiskRequest) { r.Upload, r.OutputDir = false, target }},
-		{"with-output", "exactly one destination", func(r *ExportDiskRequest) { r.OutputDir = target }},
-		{"multiple", "one target", func(r *ExportDiskRequest) { r.ToRefLocation["other"] = target }},
-		{"empty-name", "name is required", func(r *ExportDiskRequest) { r.ToRefLocation = config.RefLocations{"": target} }},
-		{"invalid-name", "location", func(r *ExportDiskRequest) { r.ToRefLocation = config.RefLocations{"../bad": target} }},
-		{"relative-directory", "must be absolute", func(r *ExportDiskRequest) { r.ToRefLocation["out"] = "relative" }},
-		{"conflicting-input", "conflicts with input", func(r *ExportDiskRequest) { r.RefLocations = config.RefLocations{"out": target + "-other"} }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := ExportDiskRequest{SourceRef: "/missing-source.sandbox", DiskName: "work", Upload: true, ToRefLocation: config.RefLocations{"out": target}}
-			tc.change(&req)
-			_, err := storage.ExportDisk(context.Background(), req)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q before opening source", err, tc.want)
-			}
-			if _, err := os.Stat(target); !os.IsNotExist(err) {
-				t.Fatalf("invalid request created target: %v", err)
-			}
-		})
 	}
 }
 
@@ -248,21 +215,21 @@ func (r singlePassDiskRun) ReadAt(ctx context.Context, b []byte, off uint64) (in
 	return r.source.ReadAt(ctx, b, r.Offset()+off)
 }
 
-func TestExportDiskNamedDestinationConsumesPayloadOnce(t *testing.T) {
+func TestDiskDirectoryRejectsNonRepeatableSource(t *testing.T) {
 	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
 	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
 	defer storage.Close()
-	want := bytes.Repeat([]byte{0x73}, 3*4096)
-	stream := &singlePassDiskStream{Source: publishSource(t, want)}
-	target := config.RefLocations{"out": t.TempDir()}
-	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{Upload: true, ToRefLocation: target}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
-	requireDiskIO(t, err)
-	if !stream.closed || stream.next != uint64(len(want)) {
-		t.Fatalf("source not fully consumed and closed: %+v", stream)
+	stream := &singlePassDiskStream{Source: publishSource(t, bytes.Repeat([]byte{0x73}, 3*4096))}
+	target := t.TempDir()
+	_, err = storage.publishSavedDisk(context.Background(), diskPublishInput{Target: PublicationTarget{Kind: PublicationDirectory, Directory: target, Location: "out"}}, []savedDiskLayer{{Stream: stream, size: stream.Size()}})
+	if err == nil || !stream.closed {
+		t.Fatalf("unstable source accepted or left open: %v", err)
 	}
-	if !bytes.Equal(readExportedDisk(t, storage, disk, target), want) {
-		t.Fatal("single-pass publication changed payload")
+	files, e := os.ReadDir(target)
+	requireDiskIO(t, e)
+	if len(files) != 0 {
+		t.Fatalf("failed writer left files: %v", files)
 	}
 }
 
@@ -308,14 +275,13 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 			requireDiskIO(t, sink.CommitSnapshot(ctx, sr, sp))
 			ref = sr
 		}
-		req := ExportDiskRequest{SourceRef: ref, SourceDir: src, DiskName: "work", OutputDir: dest}
+		req := diskPublishInput{SourceRef: ref, SourceDir: src, DiskName: "work", Target: PublicationTarget{Kind: PublicationDirectory, Directory: dest}}
 		if upload {
-			req.OutputDir = ""
-			req.Upload = true
+			req.Target = PublicationTarget{Kind: PublicationStore}
 		}
 		var out DiskV1
 		if upload {
-			result, e := st.ExportDiskWithReport(ctx, req)
+			result, e := st.publishTestDiskReport(ctx, req)
 			requireDiskIO(t, e)
 			out = result.Disk
 			report, e := result.Report()
@@ -325,13 +291,18 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 			requireDiskIO(t, e)
 			publicBase, e := PublicRef(base)
 			requireDiskIO(t, e)
-			requireReferenceSet(t, report.RemovedRefs, publicTop, publicBase)
+			if report.RemovedRefs == nil || len(report.RemovedRefs) != 0 {
+				t.Fatalf("local removals: %v", report.RemovedRefs)
+			}
+			if publicTop == "" || publicBase == "" {
+				t.Fatal("missing original local identities")
+			}
 		} else {
-			out, e = st.ExportDisk(ctx, req)
+			out, e = st.publishTestDisk(ctx, req)
 			requireDiskIO(t, e)
 		}
 		disks = append(disks, out)
-		same, e := st.ExportDisk(ctx, req)
+		same, e := st.publishTestDisk(ctx, req)
 		requireDiskIO(t, e)
 		if same.Base != out.Base || !slices.Equal(same.BaseFromRefs, out.BaseFromRefs) {
 			t.Fatal("second export changed reference")
@@ -342,7 +313,7 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 		t.Fatal("same top but distinct parent reused wrong Bundle")
 	}
 	for i, d := range disks {
-		b := readExportedDisk(t, st, d)
+		b := readExportedDisk(t, st, d, dest)
 		if !bytes.Equal(b[:page], bytes.Repeat([]byte{'A' + byte(i)}, page)) || !bytes.Equal(b[page:2*page], data[page:2*page]) || !bytes.Equal(b[2*page:], make([]byte, page)) {
 			t.Fatal("inherited, modified or explicit zero block changed")
 		}
@@ -373,15 +344,15 @@ func TestExportDiskCheckpointPinsOnlyNamedVersion(t *testing.T) {
 	requireDiskIO(t, err)
 	for _, named := range []bool{false, true} {
 		target := t.TempDir()
-		req := ExportDiskRequest{SourceRef: path, DiskName: "data-b", OutputDir: target}
+		req := diskPublishInput{SourceRef: path, DiskName: "data-b", Target: PublicationTarget{Kind: PublicationDirectory, Directory: target}}
 		var locations config.RefLocations
 		if named {
 			locations = config.RefLocations{"out": target}
-			req.OutputDir, req.Upload, req.ToRefLocation = "", true, locations
+			req.Target = PublicationTarget{Kind: PublicationDirectory, Directory: target, Location: "out"}
 		}
 		var out DiskV1
 		if named {
-			result, e := st.ExportDiskWithReport(ctx, req)
+			result, e := st.publishTestDiskReport(ctx, req)
 			requireDiskIO(t, e)
 			out = result.Disk
 			report, e := result.Report()
@@ -391,10 +362,10 @@ func TestExportDiskCheckpointPinsOnlyNamedVersion(t *testing.T) {
 				t.Fatalf("invented DIFF/source-root removal: %v", report.RemovedRefs)
 			}
 		} else {
-			out, err = st.ExportDisk(ctx, req)
+			out, err = st.publishTestDisk(ctx, req)
 			requireDiskIO(t, err)
 		}
-		b := readExportedDisk(t, st, out, locations)
+		b := readExportedDisk(t, st, out, target, locations)
 		if !bytes.Equal(b[:4096], bytes.Repeat([]byte{3}, 4096)) {
 			t.Fatalf("wrong checkpoint disk or version (named=%t)", named)
 		}

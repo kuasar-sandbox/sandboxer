@@ -325,3 +325,48 @@ func TestDirectoryIncrementalEnumerationAndOwnerIdentity(t *testing.T) {
 		t.Fatal("accepted replaced lock inode")
 	}
 }
+
+// A directory can retain an ordinary run before a later versioned run takes
+// ownership. Listing/GC must leave both plain and encrypted ordinary files intact.
+func TestDirectoryMaintenancePreservesOrdinaryRetainedDisks(t *testing.T) {
+	owner, m := directoryManager(t, nil)
+	directoryFixture(t, owner.Directory, "versioned", false)
+	for _, encrypted := range []bool{false, true} {
+		path := filepath.Join(owner.Directory, "diffs", fmt.Sprintf("ordinary-%t.diff", encrypted))
+		var opts []DiskOption
+		if encrypted {
+			opts = append(opts, WithDiffEncryption(testDiffKey(0x29), false))
+		}
+		disk, err := OpenDisk(path, nil, DiffInit{CreateSize: 4 * PageSize}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := disk.WriteAt(bytes.Repeat([]byte{0x37}, PageSize), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Close(); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen []string
+		if err := m.ListCheckpoints(context.Background(), func(id string, ids []string) error {
+			seen = append(seen, id)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(seen) != 1 || seen[0] != "versioned" {
+			t.Fatalf("listed ordinary versions: %v", seen)
+		}
+		if err := m.Sweep(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("ordinary file changed by version maintenance: %v", err)
+		}
+	}
+}

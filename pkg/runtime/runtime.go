@@ -18,6 +18,9 @@ type LaunchSpec = sandbox.LaunchSpec
 type SandboxSpec = sandbox.SandboxSpec
 type ArtifactCredentials = sandbox.ArtifactCredentials
 type ExitResult = sandbox.ExitResult
+type SnapshotRequest = sandbox.SnapshotRequest
+type ExportRequest = sandbox.ExportRequest
+type CheckpointCreateRequest = sandbox.CheckpointCreateRequest
 
 // RestoreSpec describes snapshot reconstruction, including explicit artifact
 // credentials and host bindings. Fetcher is borrowed until Runtime.Wait returns

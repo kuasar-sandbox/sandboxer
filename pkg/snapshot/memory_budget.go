@@ -197,6 +197,17 @@ func BuildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Sourc
 // The production entry point fixes both limits. Explicit internal limits let
 // carrier integration tests exercise full outputs at tractable payload sizes.
 func buildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Source, dirty, config, state, cfg []byte, coverage, values, proofCandidates sparse.Source, logf func(string, ...any), extentLimit, indexLimit uint64) (sparse.Source, MemoryStorage, error) {
+	_, tarstreamCarrier := sink.(*FileSink)
+	return buildCaptureSourceForCarrier(ctx, tarstreamCarrier, mem, dirty, config, state, cfg, coverage, values, proofCandidates, logf, extentLimit, indexLimit)
+}
+
+// BuildCaptureSourceForCarrier prepares a logical capture for the explicitly
+// selected carrier budget without constructing a sink or writing any files.
+func BuildCaptureSourceForCarrier(ctx context.Context, tarstreamCarrier bool, mem sparse.Source, dirty, config, state, cfg []byte, coverage, values, proofCandidates sparse.Source, logf func(string, ...any)) (sparse.Source, MemoryStorage, error) {
+	return buildCaptureSourceForCarrier(ctx, tarstreamCarrier, mem, dirty, config, state, cfg, coverage, values, proofCandidates, logf, memoryExtentBudget, memoryIndexBudget)
+}
+
+func buildCaptureSourceForCarrier(ctx context.Context, tarstreamCarrier bool, mem sparse.Source, dirty, config, state, cfg []byte, coverage, values, proofCandidates sparse.Source, logf func(string, ...any), extentLimit, indexLimit uint64) (sparse.Source, MemoryStorage, error) {
 	var stats MemoryStorage
 	if proofCandidates != nil {
 		stats.ParentProofFallback = "parent view unproved; retaining all explicit content"
@@ -221,7 +232,7 @@ func buildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Sourc
 	if err != nil {
 		return nil, stats, err
 	}
-	if _, file := sink.(*FileSink); file {
+	if tarstreamCarrier {
 		err = checkMemoryCarrier(ctx, source, extentLimit, indexLimit)
 		if errors.Is(err, errMemoryBudget) {
 			reason := err.Error()

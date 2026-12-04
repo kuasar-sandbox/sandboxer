@@ -153,6 +153,9 @@ func (t *locationPublishTarget) Put(ctx context.Context, role LogicalRole, sourc
 		return "", err
 	}
 	destination := filepath.Join(t.directory, basename)
+	if err := ensurePublishDirectory(t.directory); err != nil {
+		return "", err
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {

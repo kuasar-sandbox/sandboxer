@@ -393,9 +393,11 @@ func TestSingleRootBundleCancellationAndValidation(t *testing.T) {
 	if err := ValidateSingleRootBundlePublication(cfg, func() ([32]byte, error) { return key, nil }, badAdmission); err == nil {
 		t.Fatal("invalid admission was accepted")
 	}
-	if _, err := NewSingleRootBundlePublisher(cfg, func() ([32]byte, error) { return key, nil }, admission, "", t.TempDir(), nil); err == nil {
-		t.Fatal("empty location name was accepted")
+	anonymous, err := NewSingleRootBundlePublisher(cfg, func() ([32]byte, error) { return key, nil }, admission, "", t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer anonymous.Close()
 	if _, err := NewSingleRootBundlePublisher(cfg, func() ([32]byte, error) { return key, nil }, admission, "release", "relative", nil); err == nil {
 		t.Fatal("relative location directory was accepted")
 	}

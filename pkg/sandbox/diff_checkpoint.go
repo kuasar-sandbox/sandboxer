@@ -20,6 +20,7 @@ import (
 
 type CheckpointDiskBinding struct{ DiffID, BaseID, Path string }
 type CheckpointDiskPlan struct {
+	Ordinary  bool
 	Directory string
 	Disks     []CheckpointDiskBinding
 }
@@ -134,16 +135,58 @@ func prepareNamedCapture(req ctl.Request, opts RunOptions, disks []SnapDiskRef) 
 	if err := sandboxfile.ValidateCheckpointID(req.CheckpointID); err != nil {
 		return req, err
 	}
-	if req.Upload {
-		return req, errors.New("checkpoint cannot be combined with upload")
-	}
-	for _, d := range disks {
+
+	for i, d := range disks {
+		if req.DiskName != "" && (i == 0 || opts.PortableConfig.Boot.Disks[i-1].Name != req.DiskName) {
+			continue
+		}
 		if d.Slot && d.SnapshotView == nil {
 			continue
 		}
 		if d.DiffID == "" || d.Checkpoint == nil {
 			return req, ctl.ErrCheckpointUnsupported
 		}
+	}
+	for _, d := range disks {
+		if d.ListCheckpoints == nil {
+			continue
+		}
+		ids, e := d.ListCheckpoints(context.Background())
+		if e != nil {
+			return req, e
+		}
+		for _, id := range ids {
+			if id == req.CheckpointID {
+				return req, errors.New("checkpoint ID already exists in this owner")
+			}
+		}
+	}
+	// The capture gate already fences the owner. Include historical writers
+	// and retained RAM, not just the currently attached disk set.
+	if opts.runtime != nil && opts.runtime.checkpointMaintenance != nil {
+		err := opts.runtime.checkpointMaintenance.ListCheckpoints(context.Background(), func(_ string, ids []string) error {
+			for _, id := range ids {
+				if id == req.CheckpointID {
+					return errors.New("checkpoint ID already exists in this owner")
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return req, err
+		}
+	}
+	memory, err := artifact.MemoryCheckpointRefs(opts.checkpointDir)
+	if err != nil {
+		return req, err
+	}
+	for _, ref := range memory {
+		if ref.ID == req.CheckpointID {
+			return req, errors.New("checkpoint ID already exists in this owner")
+		}
+	}
+	if err := artifact.CheckDiskCheckpointIDAvailable(opts.checkpointDir, req.CheckpointID); err != nil {
+		return req, err
 	}
 	want, err := filepath.Abs(opts.checkpointDir)
 	if err != nil {
@@ -340,7 +383,7 @@ func (h *SnapshotHandler) deleteCheckpoints(ctx context.Context, refs []ctl.Chec
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, storage.Close()) }()
-	c := artifact.Checkpoint{Directory: h.CheckpointDir, SandboxID: h.SandboxID, SnapshotRef: sources.SnapshotRef, SandboxRef: sources.SandboxRef, Retain: append([]artifact.CheckpointSource{}, sources.Retain...), RefLocations: config.RefLocations{}}
+	c := artifact.Checkpoint{Directory: h.CheckpointDir, SandboxID: h.SandboxID, DiskCheckpoint: sources.DiskCheckpoint, SnapshotRef: sources.SnapshotRef, SandboxRef: sources.SandboxRef, Retain: append([]artifact.CheckpointSource{}, sources.Retain...), RefLocations: config.RefLocations{}}
 	for name, path := range h.RefLocations {
 		c.RefLocations[name] = path
 	}

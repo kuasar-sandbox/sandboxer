@@ -292,38 +292,21 @@ A slot with omitted `size` adopts the source capacity at bind time. A declared s
 
 A dynamic slot (`slot: {}`) initially reports zero capacity. If the VMM sends no capacity-change notification, it must report the bound disk’s capacity on request, and the guest kernel must refresh capacity when the disk opens. This requires the virtio-blk patch from guest-runtime #134 or equivalent support in the `vmlinux` actually running in the guest. Without that support, `disk bind` can succeed while first access to the directory fails. If the running kernel lacks this capability or you cannot confirm it, for example when reusing an older `vmlinux`, prefer a fixed slot such as `slot: {size: 8GiB}` and bind a disk of that size. [Guest kernel patch](https://github.com/kuasar-sandbox/guest-runtime/pull/134)
 
-List the receiver’s disks, export a complete disk definition from a committed E or S, then bind it on the receiver. The same export command accepts a saved whole-machine checkpoint.
+Select and publish one data disk from frozen E, S or a whole-machine checkpoint, then pass the reported DiskV1 to the receiver:
+
 ```bash
 sandbox-ctl disk list --path-id receiver
-sandbox-ctl export --source-ref "$PAUSED_E" --disk work --output "$OUT" > work.disk.json
-sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json
+mkdir -p "$OUT"
+sandbox-ctl publish --disk work --output "$OUT" --json "$PAUSED_E" > "$OUT/report.json"
+python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["disk"],open(sys.argv[2],"w"))' "$OUT/report.json" "$OUT/work.disk.json"
+sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.disk.json"
 ```
 
-Disk export follows the same dependency policy as Sandbox publication. It retains published pure-block `manifest://` references and immutable named file references, including Bundle selectors, without opening their payloads. The destination controls where layers that still need materialization are written:
+New local layers use basenames and Bundle selectors. Keep the descriptor in its source directory: loading resolves paths internally without rewriting public DiskV1. A named target uses `--to-ref-location shared=file:///srv/disks`; omitting a directory target publishes to Manifest Store.
 
-| Destination options | Newly materialized layers | Returned references for those layers |
-| --- | --- | --- |
-| `--output DIR` | One local Bundle | Absolute file paths with Bundle member selectors |
-| `--upload` | Configured Manifest Store | `manifest://` references |
-| `--upload --to-ref-location NAME=file:///absolute/dir` | One Bundle in the named directory | Relative Bundle member selectors with `@location:NAME` |
+Published pure-block Manifest or named references are retained according to dependency policy without additional payload reads for reporting. An entirely retained graph needs no Store connection or target directory. Private versions and unpublished Bundle members materialize only the selected subset, without copying the whole input Bundle or reading S memory and other disks. Selection matches actual data-disk names; `root` is not a root-disk alias. Unbound slots and overlay data disks fail.
 
-The named destination replaces the Manifest Store destination. Its syntax, validation, and input-location conflict rules match `sandbox-ctl publish --to-ref-location`. The target name also resolves source references with that name; an explicit `--ref-location` for the same name must identify the same directory. A file-only named export can omit Manifest configuration and use `MANIFEST_KEY` for the default Bundle encryption policy. A disk whose complete graph is already published needs no new Bundle, Store write, or named-directory write. The returned `DiskV1` always lists the complete ordered graph and can contain both new and retained references.
-
-Default stdout and local `--output --json` remain a bare DiskV1. Explicit
-`--upload --json` returns `disk: DiskV1` with `refs`, `diskRefs` and
-`removedRefs`; consumers binding that JSON must select its `disk` field.
-See the [upload report contract](artifacts.md#publication-report).
-
-`export --to-ref-location` is supported only with `--source-ref E-or-S --disk NAME --upload`; live capture, `--checkpoint`, image assembly with `--from`, and `--output` do not accept it. For example:
-
-```bash
-sandbox-ctl export --source-ref "$PAUSED_E" --disk work \
-  --upload --to-ref-location shared=file:///srv/disk-exports > work.disk.json
-sandbox-ctl disk bind --path-id receiver --disk input --disk-spec work.disk.json \
-  --ref-location shared=file:///srv/disk-exports
-```
-
-Changing the output directory does not move existing published parents. A receiver needs access to those parents and the corresponding named-location mappings and keys. Source-private checkpoint versions and unpublished Bundle members are materialized so deleting the source sandbox does not invalidate the exported disk. Reading the top layer to determine an otherwise unknown capacity, converting a legacy Sandbox-wrapped disk layer, or compacting a graph that exceeds the layer limit still reads the required sources. To initialize a new disk, supply a JSON object with `kind: disk`, `version: 1`, and either a `diff_template` reference or a size-only creation capacity. Bind can register named locations with `--ref-location NAME=file:///dir`.
+The receiver still needs corresponding location mappings, keys and retained parents. To create a new disk, `disk bind` accepts DiskV1 with `diff_template` or size-only capacity; frozen publication never creates missing content. Publication JSON contains `disk` and its [reference report](artifacts.md#publication-report). Ordinary live or ended `export --disk` returns bare DiskV1.
 
 ### Workload fields
 

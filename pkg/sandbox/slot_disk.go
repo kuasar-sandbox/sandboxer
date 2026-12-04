@@ -346,10 +346,10 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 	if init.Existing {
 		return errors.New("new slot writer path already exists")
 	}
-	if plan.DiffID != "" {
+	if plan.DiffID != "" && r.spec.EnableCheckpoint {
 		opts = append(opts, diffstore.WithCheckpoint(plan.DiffID, plan.BaseID))
 	}
-	owned := !r.spec.EnableCheckpoint
+	owned := !r.spec.EnableCheckpoint && r.spec.CurrentRun == nil
 	if owned {
 		opts = append(opts, diffstore.WithDiscardOnClose())
 	}

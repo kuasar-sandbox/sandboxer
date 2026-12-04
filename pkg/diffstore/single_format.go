@@ -195,3 +195,25 @@ func readSingleBitmap(r io.ReaderAt, bitmap []byte, size int64) error {
 	}
 	return nil
 }
+
+// IsSingleLayer distinguishes an ordinary retained writer from a checkpoint
+// store without opening either for mutation or requiring a decryption key.
+// A recognized ordinary header must pass its public framing checksum.
+func IsSingleLayer(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var region [diffHeaderRegionSize]byte
+	if err := readFullAt(f, region[:], 0); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(region[:8], diffMagic[:]) || binary.BigEndian.Uint16(region[8:]) != diffVersion {
+		return false, nil
+	}
+	if binary.BigEndian.Uint16(region[10:]) != diffPrefixSize || binary.BigEndian.Uint32(region[12:]) > 1 || binary.LittleEndian.Uint32(region[len(region)-4:]) != crc32.ChecksumIEEE(region[:len(region)-4]) {
+		return false, fmt.Errorf("diffstore: invalid ordinary retained header")
+	}
+	return true, nil
+}

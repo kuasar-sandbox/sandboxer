@@ -4,6 +4,7 @@
 set -euo pipefail
 
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
+source "$E2E_LIB/sandboxer/capture_publish.sh"
 SANDBOXER_LIB="$E2E_LIB/sandboxer"
 source "$SANDBOXER_LIB/readiness_helpers.sh"
 
@@ -368,9 +369,9 @@ PY
 
 launch seed --config "$WORK/sandbox.yaml"
 wait_file "$WORK/seed.app.log" '^RECOVERY-TICK 20$' "$RUN_PID"
-SNAP=$("$BIN/sandbox-ctl" snapshot --sandbox-id seed --upload --run-root "$WORK/run" 2>"$WORK/seed.snapshot.log")
+SNAP=$(capture_publish_snapshot seed "$WORK/run" "$WORK/capture-seed" "$WORK/manifest.yaml" 2>"$WORK/seed.snapshot.log")
 SNAP="${SNAP#manifest://}"
-[ "${#SNAP}" -eq 64 ] || e2e_fail "seed snapshot did not return a manifest key"
+[[ "${SNAP%%@*}" =~ ^[0-9a-f]{64}$ ]] || e2e_fail "seed snapshot did not return a manifest key"
 wait "$RUN_PID"
 SESSIONS=()
 cat >"$WORK/host.yaml" <<YAML
@@ -389,12 +390,13 @@ wait_file "$WORK/recovered.app.log" '^RECOVERY-TICK [0-9]+$' "$RUN_PID"
 wait_file "$WORK/recovered.app.log" '^RECOVERY-IDLE$' "$RUN_PID"
 CAPTURE_FAULT_BASE=$(fault_count)
 mode offline
-"$BIN/sandbox-ctl" snapshot --sandbox-id recovered --upload --run-root "$WORK/run" >"$WORK/next.key" 2>"$WORK/recovered.snapshot.log" &
+capture_publish_snapshot recovered "$WORK/run" "$WORK/capture-recovered" "$WORK/manifest.yaml" >"$WORK/next.key" 2>"$WORK/recovered.snapshot.log" &
 CAPTURE_PID=$!
 wait_new_fault "$CAPTURE_FAULT_BASE" "$CAPTURE_PID"
 kill -0 "$RUN_PID"
 kill -0 "$CAPTURE_PID"
 [ ! -s "$WORK/next.key" ] || e2e_fail "capture completed while its source was offline"
+[ ! -s "$WORK/capture-recovered/capture.json" ] || e2e_fail "source fault moved from runtime capture to offline publication"
 
 kill -TERM "$CACHE_PID"
 wait "$CACHE_PID" || true
@@ -438,7 +440,7 @@ mode healthy
 wait "$CAPTURE_PID"
 NEXT=$(cat "$WORK/next.key")
 NEXT="${NEXT#manifest://}"
-[ "${#NEXT}" -eq 64 ] || e2e_fail "recovered capture did not return a manifest key"
+[[ "${NEXT%%@*}" =~ ^[0-9a-f]{64}$ ]] || e2e_fail "recovered capture did not return a manifest key"
 wait "$RUN_PID"
 SESSIONS=()
 python3 - "$WORK/recovered.stats.json" <<'PY'
@@ -474,9 +476,10 @@ wait_file_count "$WORK/verified.app.log" '^RECOVERY-IDLE$' "$VERIFIED_IDLE_BASE"
 
 FATAL_FAULT_BASE=$(fault_count)
 mode offline
-"$BIN/sandbox-ctl" snapshot --sandbox-id verified --upload --run-root "$WORK/run" >"$WORK/fatal.key" 2>"$WORK/fatal.snapshot.log" &
+capture_publish_snapshot verified "$WORK/run" "$WORK/capture-verified" "$WORK/manifest.yaml" >"$WORK/fatal.key" 2>"$WORK/fatal.snapshot.log" &
 FATAL_CAPTURE_PID=$!
 wait_new_fault "$FATAL_FAULT_BASE" "$FATAL_CAPTURE_PID"
+[ ! -s "$WORK/capture-verified/capture.json" ] || e2e_fail "fatal fault did not occur during runtime capture"
 kill -0 "$FATAL_CAPTURE_PID"
 [ ! -s "$WORK/fatal.key" ] || e2e_fail "fatal capture completed before corruption injection"
 mode corrupt

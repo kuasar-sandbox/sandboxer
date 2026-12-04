@@ -150,7 +150,7 @@ stateDiagram-v2
 | `exec` | [runtime](runtime_zh.md#exec) |
 | `snapshot` | [runtime](runtime_zh.md#snapshot) |
 | `export (live)` | [runtime](runtime_zh.md#export) |
-| `export --from` | [artifacts](artifacts_zh.md#assemble) |
+| `publish --from` | [artifacts](artifacts_zh.md#assemble) |
 | `reset` | [artifacts](artifacts_zh.md#offline-reset) |
 | `checkpoint list/delete/gc` | [block-storage](block-storage_zh.md#checkpoints) |
 | `usage` | [resources](resources_zh.md#usage-cli) |
@@ -591,57 +591,25 @@ Request gate 通过前不得拨号 backend 或触发 Sandbox lifecycle. 首帧�
 
 ## `sandbox-ctl snapshot`
 
-以下为不带 `--checkpoint` 的普通磁盘复制 capture 语法；实际执行时选择一种 output 方式，并省略方括号记法：
+`snapshot` 只从运行中的沙箱捕获普通本地 E+S，必须提供 `--output`。默认 `--resume=false`、`--mode=local`、`--merge-ref=true`、`--drop-caches=false`、`--timeout=0`；显式 `--resume=true` 在读取冻结数据完成后恢复原运行。即使启用版本化后端，普通捕获也不创建 checkpoint 版本。
 
-```text
-sandbox-ctl snapshot \
-  --path-id a \
-  --run-root /run/sandbox/builds/build-01 \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle] \
-  [--resume] \
-  [--drop-caches=false] \
-  [--merge-ref=true]
+```bash
+sandbox-ctl snapshot --path-id a --output /artifacts/capture --json
+sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.yaml --json "$SNAPSHOT_REF"
 ```
 
-使用 `--checkpoint ID` 进行命名本地 capture 时，output 默认为运行中 owner 的 checkpoint 目录；显式 `--output` 必须选择同一目录。前置条件与命令见[本地磁盘 Checkpoint](block-storage_zh.md#checkpoints)。
+从第一步 JSON 的 `snapshotRef` 取得冻结来源；`sandboxRef` 是同一次捕获关联的 E。捕获 JSON 分别为 `{snapshotRef,sandboxRef,removedRefs:[]}` 和 E-only 的 `{sandboxRef,removedRefs:[]}`。本地引用保持 basename 与身份 selector，来源目录由调用方另行保存。CLI 直接使用 runtime 的完整配对，不重开 S 猜测 E；JSON 模式的时序统计写入 stderr。
 
-Snapshot 始终包含 memory execution state. 一次操作在同一 freeze point 产生 E 和 S,S 最后 commit. 默认成功后销毁 VM;`--resume` 恢复原 VM,但不把新 E/S 设为 live baseline.
+`--drop-caches` 与 `--merge-ref` 仅用于内存捕获。`merge-ref=false` 保存当前工作集、必要的 Zero 和符合条件的历史层；默认 true 合并相应历史。磁盘归并独立处理。`PathID` 只定位控制 socket，同时提供 SandboxID 不增加身份一致性检查。
 
-Local human output同时列出 `Snapshot S` 与 `Sandbox E`. Upload stdout 仍只输出 S Manifest key,保持 shell 兼容性. `snapshot_done` 同时返回 `snapshot_ref` 与 `sandbox_ref`;既有 `memory_size`、`memory_resident`、pause/dump timing 和 compatibility `overlay_*` response 字段保留. `overlay_*` 当前镜像 E identity,真正 disk graph 只在 E 中. 既有字段名 `memory_resident` 统计显式逻辑内存覆盖量（Data 加 Zero），包括保留为 Zero 的释放页；它不表示物理驻留量或编码后的 payload 大小。
-
-Capture 的 `snapshot --json` 恰好返回 `{snapshotRef,sandboxRef,removedRefs}`，
-本地 E `export --output DIR --json` 恰好返回 `{sandboxRef,removedRefs}`，capture 的 `removedRefs` 固定为
-`[]`。身份直接来自成功的 runtime 响应（`export --from` 则来自 assembly 生产者）。CLI
-不重新打开 S，也不根据扩展名推断 E。单根 Bundle 的两个 selector 都绑定实际最终
-Bundle 文件；upload Snapshot 返回两个实际 Manifest 身份。本地引用仅公开 basename，
-保留 `@digest`、`@hmac`、`@manifest` 及已有 location，输出目录留在调用方执行上下文。
-缺失或无效的响应返回错误，不输出成功 JSON。`--resume` 使用同一身份契约；不带
-`--json` 时继续保留原有人类可读输出和 upload key stdout。
-
-`export --upload --json` 返回[发布结果](artifacts_zh.md#publication-report)中的完整
-E 报告，适用于实时捕获与 `--from` 组装，不改变任何 `snapshot` 输出。实时上传报告
-使用独立控制请求，使旧 owner 在捕获前拒绝不支持的请求。响应在既有 64 KiB 控制帧
-限额内分片传递，不因完整报告超过单帧而截断引用或降级为未知。
-
-RFC-142 配对部署必须同时升级 sandboxer 与 orchestrator。操作员升级前须清空旧
-orchestrator 本地数据库并重新创建记录；两个组件均不迁移、不回填，也不自动删除用户
-数据。缺少必填 `resumeSandboxRef` 字段的旧迁移 token（包括缺少 E 的 Snapshot token）必须废弃，从完整 S/E 记录重新签发。portable
-Export 即使在工件不可用时也只使用已记录的对，绝不读取 S 来发现 E。
-
-`--drop-caches` 只属于 memory snapshot，默认 false。`--merge-ref=false` 录制完整当前工作集与必要的显式 Zero，将符合条件的本地历史保留在独立合并历史层 H 中。默认 `true` 将累计变化与这些历史合并。两者都在当前 checkpoint 归属边界停止，不丢弃恢复所需的历史内存。磁盘合并不受该开关影响。完整规则见[checkpoint 内存变化](memory_zh.md#checkpoint-changes)和[checkpoint 历史与清理](artifacts_zh.md#checkpoint-history)。
-
-local `snapshot` 只需 `--sandbox-id` 或 `--path-id` 之一。两者同时给出时
-PathID 只选择 `RunRoot/PathID/ctl.sock`，不做身份一致性校验。`--output` 可以位于
-BaseRoot 文件系统（例如 `BuildBaseDir/checkpoint`）；运行进程只清理自己的
-RunDir/owned diff，不会把 output 当作运行目录删除。
+受管理版本使用 `checkpoint create --checkpoint ID --snapshot=true`；创建目录由 owner 派生。内存 checkpoint 必须有可保留的冻结内存 holder，托管场景还需退役许可；不支持时在冻结前失败，不同步降级，也不接受 resume。普通临时 Builder 使用上述普通 snapshot。
 
 <a id="checkpoint-memory-save"></a>
 
 ### 命名 checkpoint 的内存保存
 
 已启用 checkpoint 的 Runtime，在本地输出、不带 `--resume` 的
-`snapshot --checkpoint ID` 中采用冻结内存 holder，内存与磁盘共用该 ID。
+`checkpoint create --checkpoint ID --snapshot=true` 中采用冻结内存 holder，内存与磁盘共用该 ID。
 `--mode local`（tarstream）与 `--mode bundle` 都支持该生命周期，mode 只选择保存格式。
 操作固定小型内存描述、停止 CH 并释放普通运行资源后返回；原进程继续保存本轮选中的
 内存页面。冻结内存释放前保留对应资源额度，Runtime 退出不等于内存额度已归还。
@@ -686,10 +654,9 @@ RAM pin、目录 guard 和本地编码任务，不借用已关闭的 Runtime fet
 准备函数在成功或失败时均接管传入 FD；提交前回滚立即关闭 RAM 和服务，只有记录
 writer 与 GC pin 可继续保留，直至 Abort 元数据持久化。
 
-普通 capture、未启用 checkpoint 的 Runtime、同 VM `--resume`、纯磁盘 export
-和未指定本地 checkpoint ID 的可移植输出维持既有行为。托管运行还要求 host 明确支持运行退役，
-旧 host 或旧资源控制器继续同步保存。若冻结顶层无法满足既有稀疏载体预算，先完整
-恢复原运行，并确认回滚及资源确认已完成，再回退到既有同步捕获流程。
+普通 capture 同步生成本地制品，可在完成后恢复同一 VM。内存 checkpoint 必须具备
+holder，托管运行还需匹配的 host 退役许可。不支持的 host/controller 或无法满足
+冻结载体预算时明确失败；提交前失败会回滚并恢复原运行，不转为普通同步捕获。
 
 该行为缩短 pause 返回前的工作，不定义时延验收阈值，也不把返回视为内存已持久落盘。
 后台写失败保留 RAM 并重试；已提交捕获不会因调用者断连而回滚。退役记录或资源确认
@@ -717,28 +684,19 @@ RAMReleased 与 FileReady 是独立事实。已提交、已退役且 RAMReleased
 
 ## `sandbox-ctl export`
 
-在线 export 从运行中工作负载生成可冷启动的 Sandbox E。普通磁盘复制 capture 使用：
+在线 export 捕获不含内存的普通 E；`--disk NAME` 只捕获 `boot.disks[]` 中名称匹配的绑定数据盘。`root` 不隐式代表根盘。数据盘必须是支持的纯块/非 overlay 布局；未绑定盘位明确报错。
 
-```text
-sandbox-ctl export \
-  --path-id a \
-  --run-root /run/sandbox/builds/build-01 \
-  (--output /artifacts | --upload) \
-  [--mode local|bundle] \
-  [--resume]
+```bash
+sandbox-ctl export --path-id a --output /artifacts/e --resume=true --json
+sandbox-ctl export --path-id a --disk work --output /artifacts/disk --json
+sandbox-ctl export --state-dir /var/lib/sandbox/a/checkpoint --run-id RUN_ID --output /artifacts/ended --json
 ```
 
-命名本地 capture 改用 `--checkpoint ID`，遵循[本地磁盘 Checkpoint](block-storage_zh.md#checkpoints) 中由 owner 派生的 output 规则与前置条件，不能与 `--upload` 或 `--from` 同用。
+默认 `mode=local`、`resume=false`；普通输出必须指定目录，不创建命名版本。单盘 JSON 是完整 DiskV1，最多 1 MiB，通过结果文件定位返回，不放大普通控制帧。
 
-Live mode 拒绝 `--config`，复用当前 run 进程已验证的 Manifest/ref-location/crypto binding。
-显式 `--manifest-config` 和 `--ref-location` 属于[离线组装](artifacts_zh.md#assemble)。
-`--timeout` 限制客户端等待 ctl socket 的时间，零关闭该 CLI 限制；不增加服务端 deadline。
-Export 不接受 `drop_caches` 或 memory-merge 参数，不调用 CH `/vm.snapshot`，不读取 memfd，
-也不生成 memory ref。
+ended export 只读打开精确的已结束运行，要求先释放 owner 锁；同时提供 `state-dir` 和 `run-id`，不接受在线定位、resume 或等待选项。它支持显式保留的普通与版本化 DIFF，不重启 VM、不调用 Reset，不创建版本，也不回退到模板或旧 checkpoint。完整 E 保留原盘表和空盘位；单盘仅读取所选盘及其依赖。
 
-与本地 snapshot 相同，在线 export 可只给 PathID；同时给出 SandboxID/PathID 时，PathID 只定位
-ctl socket。默认成功后销毁 runtime；`--resume` 遵循共同捕获恢复顺序。不启动 VM 的 image-to-E
-操作使用独立的组装流程。
+在线捕获复用 runtime 的存储、密钥和来源绑定。ended export 可显式提供 `--manifest-config` 与 `--ref-location`。在线 timeout 只限制客户端等待。冻结来源发布及镜像组装使用 [publish](artifacts_zh.md#assemble)。
 
 <a id="capture-barrier"></a>
 
@@ -980,11 +938,13 @@ raw kernel 完整哈希一次；runtime identity 取自目标 Bundle footer。�
 
 ## CLI mutual exclusion
 
+- 普通 snapshot/export 必须提供 `--output`，不接受上传或创建 checkpoint 选项。
+- checkpoint create 默认不含内存，只在 `snapshot=true` 时接受内存策略；单盘不接受 mode。
+- publish 仅接受冻结来源，`--output` 与 `--to-ref-location` 互斥；组装使用 `--from` 与 `--config`。
+- 不适用的选项即使显式传入 false、空值或默认值，也会在 I/O 前拒绝。
+
 - `run --from` 与 `--restore` 互斥.
 - `run --replace-boot` 仅允许与`--from`一起使用，要求host config，并拒绝`--restore`.
-- 不带 `--checkpoint` 的普通 export/snapshot 要求 `--output` 与 `--upload` 二选一。命名 checkpoint capture 可省略 output，拒绝 `--upload`；命名 export 还拒绝 `--from`。
-- Explicit `--mode` 与 `--upload`互斥.
-- Live export拒绝`--config`;image-to-Sandbox-E assembly 要求 `--from` 加 `--config` 或 `SANDBOX_CONFIG`，且拒绝 `--resume`。
 - Snapshot没有memory toggle.
 - `exec` 使用 `--` 分隔 Host flags 与 Guest 命令。`--proxy` 选择 remote mode，此时忽略 `--sandbox-id`、`--path-id` 和 `--run-root`；未指定它时，必须提供 `--sandbox-id` 或 `--path-id`。`--proxy-header` 要求 `--proxy`。
 

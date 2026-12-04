@@ -135,7 +135,7 @@ func TestSingleRootBundleIdentityChangeAndSecondPassFailure(t *testing.T) {
 			if mode == "read error" && !errors.Is(err, failure) {
 				t.Fatalf("source cause lost: %v", err)
 			}
-			if mode == "changed source" && !strings.Contains(err.Error(), "source changed") {
+			if mode == "changed source" && !strings.Contains(err.Error(), "changed between identity and publication") {
 				t.Fatalf("missing identity mismatch: %v", err)
 			}
 			entries, readErr := os.ReadDir(directory)

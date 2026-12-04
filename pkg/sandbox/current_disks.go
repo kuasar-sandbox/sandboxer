@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"path/filepath"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -86,6 +87,11 @@ func RetainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage
 			return err
 		}
 		disks[i] = artifact.CurrentDisk{Name: name, DiffID: d.DiffID, BaseID: d.BaseID, Capacity: capacities[i]}
+		if plan.Ordinary {
+			disks[i].Format = "single"
+			disks[i].DiffID, disks[i].BaseID = "", ""
+			disks[i].File = filepath.Join("diffs", filepath.Base(d.Path))
+		}
 	}
 	// Reuse named capture's physical-source resolution, including local Bundle
 	// selectors. Carrier/location rewriting preserves DiffCheckpointBaseID.
