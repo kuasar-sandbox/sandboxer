@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
 // DiskCaptureSource borrows a frozen active upper and its exact immutable graph.
@@ -61,9 +62,34 @@ func (s *ProcessStorage) CaptureDisk(ctx context.Context, input DiskCaptureSourc
 	}
 	defer func() { retErr = errors.Join(retErr, closeDiskLayers(layers)) }()
 	size := int64(input.Upper.Size())
-	refs, err := s.deliverDiskLayers(ctx, diskPublishInput{Mode: target.Mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}, layers)
-	if err != nil {
-		return out, err
+	delivery := diskPublishInput{Mode: target.Mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}
+	var refs []string
+	if target.Mode == ctl.SnapshotModeLocal {
+		// The new upper (or compacted captured view) keeps the ordinary local
+		// receiver's single source pass. Existing parents are copied separately
+		// so their carriers are independent of this capture's encoding mode.
+		if err := ensurePublishDirectory(target.Directory); err != nil {
+			return out, err
+		}
+		sink := snapshot.NewFileSink(target.Directory, "disk", s.LocalCodec(), s.LocalRequired(), nil)
+		ref, _, writeErr := sink.AbsorbOverlaySource(ctx, layers[0].Stream)
+		if err := errors.Join(writeErr, sink.Close()); err != nil {
+			return out, err
+		}
+		ref, err = PublicRef(ref)
+		if err != nil {
+			return out, err
+		}
+		parents, err := s.deliverDiskLayers(ctx, delivery, layers[1:])
+		if err != nil {
+			return out, err
+		}
+		refs = append([]string{ref}, parents...)
+	} else {
+		refs, err = s.deliverDiskLayers(ctx, delivery, layers)
+		if err != nil {
+			return out, err
+		}
 	}
 	out.Disk = DiskV1{Kind: "disk", Version: 1, Size: &size, Base: refs[0], BaseFromRefs: refs[1:]}
 	data, err := json.Marshal(out.Disk)

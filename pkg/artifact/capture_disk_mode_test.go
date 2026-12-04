@@ -138,3 +138,35 @@ func TestEndedExportInheritsParentCarrier(t *testing.T) {
 		}
 	}
 }
+
+// Local live capture hashes while writing its original receiver. It must not
+// add a complete source identity pass inside the frozen capture window.
+func TestCaptureDiskLocalReadsNewUpperOnce(t *testing.T) {
+	body := bytes.Repeat([]byte{'U'}, 8192)
+	reader := &countedCaptureUpper{Reader: bytes.NewReader(body)}
+	upper, err := sparse.NewSource(reader, uint64(len(body)), nil)
+	requireDiskIO(t, err)
+	storage := modeStorage(t)
+	out := t.TempDir()
+	result, err := storage.CaptureDisk(t.Context(), DiskCaptureSource{Upper: upper,
+		Disk: config.PortableDiskConfig{Name: "data", PureBlock: true}},
+		LocalCaptureTarget{Directory: out, Mode: "local"})
+	requireDiskIO(t, err)
+	if reader.readBytes != len(body) {
+		t.Fatalf("local capture read %d source bytes for %d payload bytes", reader.readBytes, len(body))
+	}
+	if got := readExportedDisk(t, storage, result.Disk, out); !bytes.Equal(got, body) {
+		t.Fatal("local capture changed payload")
+	}
+}
+
+type countedCaptureUpper struct {
+	*bytes.Reader
+	readBytes int
+}
+
+func (s *countedCaptureUpper) ReadAt(dst []byte, off int64) (int, error) {
+	n, err := s.Reader.ReadAt(dst, off)
+	s.readBytes += n
+	return n, err
+}
