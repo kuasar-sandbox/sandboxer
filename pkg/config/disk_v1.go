@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -184,6 +185,16 @@ func ParseBindDisk(raw []byte, directory string) (DiskV1, error) {
 	created, err := disk.NormalizeCreate()
 	if err == nil || directory == "" || disk.Base == "" || disk.DiffTemplate != "" {
 		return created, err
+	}
+	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
+		ref, parseErr := manifest.ParseBaseRef(raw)
+		if parseErr != nil {
+			return DiskV1{}, parseErr
+		}
+		if ref.Scheme == manifest.RefSchemeFile && ref.Location == "" && !filepath.IsAbs(ref.Path) &&
+			(ref.Path == "." || ref.Path == ".." || strings.ContainsAny(ref.Path, `/\`)) {
+			return DiskV1{}, errors.New("disk bind: relative file references must be basenames")
+		}
 	}
 	return disk.ResolveCaptured(directory)
 }

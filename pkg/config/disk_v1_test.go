@@ -50,6 +50,12 @@ func TestBindDiskResolvesFrozenBasenamesOnlyWithDescriptorContext(t *testing.T) 
 	if _, err := ParseBindDisk(raw, ""); err == nil {
 		t.Fatal("accepted relative refs on stdin")
 	}
+	for _, path := range []string{".", "..", "nested/top.overlay", "../top.overlay"} {
+		if _, err := ParseBindDisk([]byte(strings.Replace(string(raw), "top.overlay", path, 1)), dir); err == nil {
+			t.Fatalf("accepted non-basename descriptor path %q", path)
+		}
+	}
+
 	for _, spec := range []string{`{"kind":"disk","version":1,"size":33554432}`, `{"kind":"disk","version":1,"diff_template":"file:///template"}`, `{"kind":"disk","version":1,"base":"file:///legacy-absolute"}`} {
 		got, err := ParseBindDisk([]byte(spec), dir)
 		var want DiskV1
