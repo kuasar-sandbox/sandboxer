@@ -141,6 +141,9 @@ func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resum
 	out.WallclockPauseMs = pausedAt.Sub(pauseStart).Milliseconds()
 	out.WallclockDumpMs = time.Since(dumpStart).Milliseconds()
 	if err := checkDiskCapture(ctx, sources.Diffs); err != nil {
+		if committed {
+			return out, errors.Join(ErrCaptureCommitted, err)
+		}
 		return nil, err
 	}
 	succeeded = true
