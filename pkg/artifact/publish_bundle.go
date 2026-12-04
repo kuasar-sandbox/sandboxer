@@ -20,6 +20,7 @@ import (
 )
 
 var errBundleCheckpoint = errors.New("bundle contains local Checkpoint")
+var errBundleRewrite = errors.New("bundle graph requires reference rewriting")
 
 func (p *Publisher) publishBundle(
 	ctx context.Context,
@@ -37,8 +38,9 @@ func (p *Publisher) publishBundle(
 	if snapshotOnly && (err == nil || errors.Is(err, errBundleCheckpoint)) && role != RoleSnapshot {
 		return PublishResult{}, errors.New("runtime declaration requires a Snapshot root")
 	}
-	if errors.Is(err, errBundleCheckpoint) {
-		return p.publishCheckpointBundle(ctx, rootRef, scope, snapshotOnly)
+	if errors.Is(err, errBundleCheckpoint) || errors.Is(err, errBundleRewrite) {
+		p.report.retainedSandbox = false
+		return p.publishBundleGraph(ctx, rootRef, scope, snapshotOnly)
 	}
 	if err != nil {
 		return PublishResult{}, err
@@ -272,6 +274,9 @@ func (p *Publisher) inspectBundleRoot(
 	if err != nil {
 		return "", nil, "", err
 	}
+	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
+		return RoleSnapshot, nil, "", err
+	}
 	p.report.retainedSandbox = parsedE.Scheme == manifest.RefSchemeFile
 	if p.report.retainedSandbox {
 		if err := p.retainedSandboxGroup(ctx, sandboxRoot.Portable, sandboxScope); err != nil {
@@ -281,9 +286,6 @@ func (p *Publisher) inspectBundleRoot(
 		p.sandboxGroup(sandboxRoot.Portable)
 	}
 	if err := p.retainLocatedDisks(sandboxRoot.Portable, sandboxScope); err != nil {
-		return "", nil, "", err
-	}
-	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
 		return "", nil, "", err
 	}
 	if parsedE.Scheme == manifest.RefSchemeManifest {
@@ -317,7 +319,7 @@ func appendManifestDependency(raw, label string, seen map[store.ContentKey]struc
 	}
 	if ref.Scheme == manifest.RefSchemeFile {
 		if ref.Location == "" {
-			return fmt.Errorf("publish Bundle: %s %q is node-local; exact publication requires a portable graph", label, raw)
+			return fmt.Errorf("%w: %s %q is node-local", errBundleRewrite, label, raw)
 		}
 		return nil
 	}
@@ -378,13 +380,12 @@ func selectedBundleCarrier(current, selected string) string {
 	return ref.Base().String()
 }
 
-func (p *Publisher) publishCheckpointBundle(ctx context.Context, raw string, scope publishScope, snapshotOnly bool) (PublishResult, error) {
-	// Materializing pinned DIFF versions changes E's logical contents. The
-	// snapshot must then reference that new E. Re-encode the graph in the
-	// input Bundle format when publishing to a named directory.
+func (p *Publisher) publishBundleGraph(ctx context.Context, raw string, scope publishScope, snapshotOnly bool) (PublishResult, error) {
+	// External local dependencies and fixed DIFFs require new references inside
+	// the roots. Use the graph writer for those objects and their parents.
 	if location, ok := p.target.(*locationPublishTarget); ok {
 		if p.storage.cfg == nil {
-			return PublishResult{}, errors.New("publish checkpoint Bundle: manifest configuration is required")
+			return PublishResult{}, errors.New("publish Bundle graph: manifest configuration is required")
 		}
 		admission, err := p.storage.cfg.WriteAdmission(ctx)
 		if err != nil {
