@@ -14,6 +14,9 @@ func TestCaptureWireRejectsRemovedAndIrrelevantFieldsBeforeAdmission(t *testing.
 		`{"type":"export_request","out_dir":"/unused","no_wait_for_previous_memory_save":false}`,
 		`{"type":"snapshot_request","out_dir":"/unused","disk_name":""}`,
 		`{"type":"export_request","out_dir":"/unused","disk_name":""}`,
+		`{"type":"export_request","out_dir":"/unused","DISK_NAME":""}`,
+		`{"type":"snapshot_request","out_dir":"/unused","CHECKPOINT_ID":""}`,
+		`{"type":"export_request","out_dir":"/unused","DROP_CACHES":false}`,
 	} {
 		var req Request
 		if err := json.Unmarshal([]byte(raw), &req); err == nil {

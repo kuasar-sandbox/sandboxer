@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // ValidateCaptureRequest checks the operation boundary before admission,
@@ -78,12 +79,22 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	if _, present := fields["disk_name"]; present && decoded.DiskName == "" {
+	// encoding/json matches struct tags case-insensitively. Apply the same
+	// match to explicit empty or false options before accepting the request.
+	present := func(tag string) bool {
+		for key := range fields {
+			if strings.EqualFold(key, tag) {
+				return true
+			}
+		}
+		return false
+	}
+	if present("disk_name") && decoded.DiskName == "" {
 		return errors.New("capture disk name cannot be empty")
 	}
 	reject := func(names ...string) error {
 		for _, name := range names {
-			if _, ok := fields[name]; ok {
+			if present(name) {
 				return errors.New("capture does not accept " + name)
 			}
 		}
