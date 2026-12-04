@@ -240,8 +240,12 @@ func (p *Publisher) inspectBundleRoot(
 			return "", nil, "", err
 		}
 	}
-	// Inspect every selected E before the exact-copy shortcut, including a
-	// located file outside this Bundle. A Checkpoint must always materialize.
+	// An unlocated file must be rewritten. Let the graph writer select and
+	// open it once, including when it contains a local Checkpoint.
+	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
+		return RoleSnapshot, nil, "", err
+	}
+	// Even a portable E may contain a Checkpoint that must materialize.
 	sandboxStream, sandboxScope, err := p.open(ctx, cfg.SandboxRef, rootScope)
 	if err != nil {
 		return "", nil, "", err
@@ -260,9 +264,6 @@ func (p *Publisher) inspectBundleRoot(
 	parsedE, err := manifest.ParseRef(cfg.SandboxRef)
 	if err != nil {
 		return "", nil, "", err
-	}
-	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
-		return RoleSnapshot, nil, "", err
 	}
 	p.report.retainedSandbox = parsedE.Scheme == manifest.RefSchemeFile
 	if p.report.retainedSandbox {

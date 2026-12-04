@@ -949,8 +949,18 @@ func TestBundlePublicationRewritesExternalLocalDiskAndSandbox(t *testing.T) {
 			requireDiskIO(t, err)
 			stream, child, err := op.open(ctx, raw, srcScope)
 			requireDiskIO(t, err)
+			// Inspection only chooses a transfer path. The graph writer owns
+			// the first open of a node-local dependency.
+			bundle := stream.(*OpenedFile)
+			rootKey, _ := bundle.RootManifestKey()
+			requireDiskIO(t, os.Rename(ePath, ePath+".away"))
+			role, _, _, err := op.inspectBundleRoot(ctx, child, borrowedBundle{bundle}, rootKey)
+			if role != RoleSnapshot || !errors.Is(err, errBundleRewrite) {
+				t.Fatalf("inspect local Sandbox dependency: role=%v err=%v", role, err)
+			}
+			requireDiskIO(t, os.Rename(ePath+".away", ePath))
 			requireDiskIO(t, os.Remove(sPath))
-			pinned, err := op.publishBundle(ctx, raw, srcScope, child, stream.(*OpenedFile), true)
+			pinned, err := op.publishBundle(ctx, raw, srcScope, child, bundle, true)
 			requireDiskIO(t, err)
 			if pinned.Ref != s.Ref {
 				t.Fatalf("pinned root changed from %s to %s", s.Ref, pinned.Ref)
