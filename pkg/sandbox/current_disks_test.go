@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -174,5 +175,96 @@ func TestCurrentDisksRetainsLocalLowersAfterMaterializationRemoval(t *testing.T)
 		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{want}, 8192)) {
 			t.Fatal("retained lower content changed", err)
 		}
+	}
+}
+
+func TestOrdinarySlotUpdateKeepsSealedTopologyUntilCommit(t *testing.T) {
+	ctx := t.Context()
+	directory := t.TempDir()
+	owner, err := diffstore.LockDirectory(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	storage, err := artifact.NewProcessStorage(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	slot := &config.DiskSlotConfig{}
+	cfg := &config.SandboxConfig{Boot: config.BootConfig{Disks: []config.DiskConfig{{Name: "data", Slot: slot}}}}
+	c0 := runFromDirectPortable(t)
+	c0.Version = 2
+	c0.Boot.Disks = []config.PortableDiskConfig{{Name: "data", Slot: slot}}
+	c0.Mounts = []config.MountConfig{{Type: "disk", Source: "data", Target: "/data"}}
+	bases, err := c0.Checkpointed("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PrepareCheckpointDiskPlan(cfg, bases, directory, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Ordinary = true
+	const size = 8192
+	rootPath := plan.Disks[0].Path
+	root, err := diffstore.OpenDisk(rootPath, nil, diffstore.DiffInit{CreateSize: size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WaitMaterialized(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	run := &artifact.CurrentRun{SandboxID: "unit", InstanceID: "node", RunID: "run"}
+	if err := RetainCurrentDiskPlan(ctx, storage, owner, run, cfg, c0, "", plan, []int64{size, 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SealCurrentDisks(owner, *run); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{diskStorage: storage, checkpointOwner: owner, spec: RuntimeSpec{CurrentRun: run, checkpointPlan: plan}, diskSnapshot: &SnapshotHandler{Cfg: cfg, PortableConfig: c0, Disks: []SnapDiskRef{{Size: size}, {Slot: true}}}}
+	bind, err := rt.planSlotBind(0, config.DiskV1{Kind: "disk", Version: 1}, "source", "bound", size, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := diffstore.OpenDisk(bind.DiffPath, nil, diffstore.DiffInit{CreateSize: size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	metadata := filepath.Join(directory, "current-disks.json")
+	before, err := os.ReadFile(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The new writer is initialized, but an existing writer is no longer
+	// available. Preparing the candidate must leave the sealed old set intact.
+	if err := os.Rename(rootPath, rootPath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind.Commit(ctx, disk); err == nil {
+		t.Fatal("committed a changed writer")
+	}
+	after, err := os.ReadFile(metadata)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed bind replaced sealed topology: %s (%v)", after, err)
+	}
+	if err := os.Rename(rootPath+".held", rootPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind.Commit(ctx, disk); err != nil {
+		t.Fatal(err)
+	}
+	var set artifact.CurrentDiskSet
+	raw, err := os.ReadFile(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &set); err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Disks) != 2 || set.Disks[0].Identity == "" || set.Disks[1].Identity == "" || set.Disks[1].File != filepath.Join("diffs", filepath.Base(bind.DiffPath)) {
+		t.Fatalf("unsealed bind result: %+v", set.Disks)
 	}
 }

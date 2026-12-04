@@ -3,12 +3,15 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -64,7 +67,17 @@ func TestSelectedCaptureUsesActualLocalDiskSources(t *testing.T) {
 				}
 				disks := bindCheckpointDisks([]SnapDiskRef{{}, {Size: 8192}}, []DiskBackend{{}, {Cow: cow}})
 				outDir := t.TempDir()
-				capture, _, err := prepareSelectedCapture(ctx, ctl.Request{DiskName: "data", OutDir: outDir, Mode: mode}, opts, disks)
+				receiverStorage, err := artifact.NewProcessStorageWithLocalAccess(manifestCfg, keyFn, nil, false, opts.Fetcher)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer receiverStorage.Close()
+				receiver, err := receiverStorage.NewLocalDiskCapture(ctx, artifact.LocalCaptureTarget{Directory: outDir, Mode: mode})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer receiver.Close()
+				capture, _, err := prepareSelectedCapture(ctx, ctl.Request{DiskName: "data", OutDir: outDir, Mode: mode}, opts, disks, receiver)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -128,5 +141,90 @@ func TestSelectedCaptureUsesActualLocalDiskSources(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSelectedCheckpointRollsBackOnlyBeforeRootSubmission(t *testing.T) {
+	for _, stage := range []string{"descriptor validation", "root submission", "success"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			owner, err := diffstore.LockDirectory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer owner.Close()
+			req := ctl.Request{DiskName: "data", CheckpointID: "choice", OutDir: dir}
+			disk := config.PortableDiskConfig{Name: "data", PureBlock: true}
+			cfg := &config.PortableSandboxConfig{Boot: config.PortableBootConfig{Disks: []config.PortableDiskConfig{disk}}}
+			opts := RunOptions{SandboxID: "unit", PortableConfig: cfg, Cfg: &config.SandboxConfig{Boot: config.BootConfig{Disks: []config.DiskConfig{{Name: "data"}}}}, runtime: &Runtime{checkpointOwner: owner}}
+			pinned := false
+			d := SnapDiskRef{Size: 4096, DiffID: "data", Export: func(context.Context) (snapshot.ExportView, error) {
+				t.Fatal("checkpoint exported active view")
+				return nil, nil
+			},
+				Checkpoint: func(context.Context, string) error { pinned = true; return nil }, WaitMaterialized: func(context.Context) error { return nil }, DeleteCheckpoint: func(context.Context, string) error { pinned = false; return nil }}
+			switch stage {
+			case "descriptor validation":
+				opts.CurrentRun = &artifact.CurrentRun{SandboxID: "other", InstanceID: "instance", RunID: "run"}
+			case "root submission":
+				path, err := artifact.WriteDiskCheckpoint(owner, nil, "unit", req.CheckpointID, "data", 4096, disk, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(path, []byte("foreign"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			capture, _, err := prepareSelectedCapture(t.Context(), req, opts, []SnapDiskRef{{}, d}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := capture(t.Context())
+			switch stage {
+			case "descriptor validation":
+				if err == nil || errors.Is(err, snapshot.ErrCaptureCommitted) || pinned || out != nil {
+					t.Fatalf("pre-submit outcome=%+v, err=%v, pinned=%v", out, err, pinned)
+				}
+				if err := artifact.CheckDiskCheckpointIDAvailable(dir, req.CheckpointID); err != nil {
+					t.Fatal(err)
+				}
+			case "root submission":
+				if !errors.Is(err, snapshot.ErrCaptureCommitted) || !pinned || out == nil || !out.Committed {
+					t.Fatalf("post-submit outcome=%+v, err=%v, pinned=%v", out, err, pinned)
+				}
+				data, e := os.ReadFile(out.DiskCheckpointPath)
+				if e != nil || string(data) != "foreign" {
+					t.Fatalf("replaced descriptor: %q, %v", data, e)
+				}
+			case "success":
+				if err != nil || !pinned || out == nil || !out.Committed {
+					t.Fatalf("committed outcome=%+v, err=%v, pinned=%v", out, err, pinned)
+				}
+				cp, e := artifact.ReadDiskCheckpoint(out.DiskCheckpointPath)
+				if e != nil || cp.CheckpointID != req.CheckpointID {
+					t.Fatalf("checkpoint=%+v err=%v", cp, e)
+				}
+			}
+		})
+	}
+}
+
+func TestSingleDiskExportRejectsBundleKeyBeforeOutputOrFreeze(t *testing.T) {
+	dir := t.TempDir()
+	portable := snapshotTestPortable(t)
+	portable.Version = 2
+	portable.Mounts = []config.MountConfig{{Type: "disk", Source: "data", Target: "/data"}}
+	portable.Boot.Root = config.PortableRootConfig{Base: "self"}
+	portable.Boot.Disks = []config.PortableDiskConfig{{Name: "data", PureBlock: true}}
+	injected := errors.New("key unavailable")
+	opts := RunOptions{SandboxID: "unit", Cfg: &config.SandboxConfig{Boot: config.BootConfig{Disks: []config.DiskConfig{{Name: "data"}}}}, PortableConfig: portable, ManifestCfg: runFromManifestConfig([32]byte{7}, ""), CustomerKeyFn: func() ([32]byte, error) { return [32]byte{}, injected }}
+	disks := []SnapDiskRef{{}, {Size: 4096, SnapshotView: func() (io.ReadSeeker, []sparse.Extent, error) { t.Fatal("disk frozen"); return nil, nil, nil }, Export: func(context.Context) (snapshot.ExportView, error) { t.Fatal("active view opened"); return nil, nil }}}
+	out := filepath.Join(dir, "out")
+	_, err := handleExportRequest(t.Context(), ctl.Request{Mode: ctl.SnapshotModeBundle, DiskName: "data", OutDir: out}, opts, disks, nil, filepath.Join(dir, "unused.sock"), dir, "", nil, nil, nil, nil, func() error { t.Fatal("VM entered capture recovery"); return nil }, nil, discardLogf)
+	if !errors.Is(err, injected) {
+		t.Fatalf("bundle key preflight = %v", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("preflight created output: %v", err)
 	}
 }

@@ -15,6 +15,12 @@ import (
 // It records even a not-yet-initialized set; only the offline opener decides if
 // a terminated run actually left complete, readable disks.
 func RetainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
+	return retainCurrentDiskPlan(ctx, storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
+}
+
+type retainDiskSet func(context.Context, *diffstore.DirectoryOwner, artifact.CurrentRun, *config.PortableSandboxConfig, []artifact.CurrentDisk, config.RefLocations) error
+
+func retainCurrentDiskPlan(ctx context.Context, retain retainDiskSet, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
 	if run == nil {
 		return nil
 	}
@@ -119,5 +125,5 @@ func RetainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage
 	}
 	// Every unlocated dependency now resolves in owner.Directory; remote and
 	// located dependencies retain their explicit access contract.
-	return storage.RetainCurrentDisks(ctx, owner, *run, bases, disks, locations)
+	return retain(ctx, owner, *run, bases, disks, locations)
 }

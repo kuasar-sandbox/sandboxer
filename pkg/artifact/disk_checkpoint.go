@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"golang.org/x/sys/unix"
 )
 
@@ -91,6 +92,12 @@ func managedDiskCheckpointName(name string) bool {
 	return true
 }
 func WriteDiskCheckpoint(owner *diffstore.DirectoryOwner, run *CurrentRun, sandboxID, id, diffID string, capacity int64, disk config.PortableDiskConfig, locations config.RefLocations) (string, error) {
+	return WriteDiskCheckpointContext(context.Background(), owner, run, sandboxID, id, diffID, capacity, disk, locations)
+}
+
+// WriteDiskCheckpointContext identifies errors after root submission with
+// ErrCaptureCommitted so the runtime retains the version only at that boundary.
+func WriteDiskCheckpointContext(ctx context.Context, owner *diffstore.DirectoryOwner, run *CurrentRun, sandboxID, id, diffID string, capacity int64, disk config.PortableDiskConfig, locations config.RefLocations) (string, error) {
 	if owner == nil {
 		return "", errors.New("disk checkpoint requires owner")
 	}
@@ -106,7 +113,15 @@ func WriteDiskCheckpoint(owner *diffstore.DirectoryOwner, run *CurrentRun, sandb
 		return "", err
 	}
 	name := diskCheckpointName(id)
-	return writeCaptureDescriptor(context.Background(), owner.Directory, name, raw)
+	path := filepath.Join(owner.Directory, name)
+	attempted, err := commitLocalCaptureDescriptor(ctx, path, raw)
+	if err != nil {
+		if attempted {
+			return path, errors.Join(snapshot.ErrCaptureCommitted, err)
+		}
+		return "", err
+	}
+	return path, nil
 }
 func ReadDiskCheckpoint(path string) (DiskCheckpoint, error) {
 	var d DiskCheckpoint
