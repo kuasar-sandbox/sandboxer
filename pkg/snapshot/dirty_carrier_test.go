@@ -202,7 +202,8 @@ func TestMemoryFallbackArtifactRolesThroughFileCarrier(t *testing.T) {
 			}
 			sink := NewFileSink(t.TempDir(), role, nil, false, nil)
 			defer sink.Close()
-			source, stats, err := buildCaptureSource(ctx, sink, required, nil, []byte("{}"), []byte("{}"), []byte("{}"), coverage, values, nil, nil, limit, memoryIndexBudget)
+			// A decorated local receiver must still apply its carrier's index budget.
+			source, stats, err := buildCaptureSource(ctx, struct{ *FileSink }{sink}, required, nil, []byte("{}"), []byte("{}"), []byte("{}"), coverage, values, nil, nil, limit, memoryIndexBudget)
 			if role == "false-self" {
 				if err == nil || !strings.Contains(err.Error(), "still exceeds") {
 					t.Fatalf("expanded false W to escape budget: %v", err)
