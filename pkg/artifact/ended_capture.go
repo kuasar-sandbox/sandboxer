@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
 // EndedCaptureRequest selects an exact parent-owned last state. It never
@@ -25,7 +27,7 @@ type EndedCaptureRequest struct {
 	Target       LocalCaptureTarget
 }
 type EndedCaptureResult struct {
-	Sandbox PublishResult
+	Sandbox CaptureReport
 	Disk    *DiskCaptureResult
 }
 
@@ -156,29 +158,14 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 		out.Disk = &disk
 		return out, nil
 	}
-	// Ordinary E is assembled from read-only upper views. A publisher supplies
-	// local carriers without persisting any hidden versions.
-	var p *Publisher
-	if req.Target.Mode == "" || req.Target.Mode == "local" {
-		p, err = NewDirectoryPublisher(s, req.Target.Directory, locations, nil)
-	} else if req.Target.Mode == "bundle" {
-		cfg := s.ManifestConfig()
-		if cfg == nil {
-			return out, errors.New("bundle capture requires manifest configuration")
-		}
-		admission, e := cfg.WriteAdmission(ctx)
-		if e != nil {
-			return out, e
-		}
-		p, err = NewBundleGraphPublisher(s, cfg, s.CustomerKeyFunc(), admission, "", req.Target.Directory, locations, nil)
-	} else {
-		return out, errors.New("capture mode must be local or bundle")
-	}
+	// Reuse dependency resolution on the locked final state, but commit the
+	// ordinary E through the same local receiver as an online export.
+	sink, err := s.newLocalCaptureSink(ctx, req.Target, set.Run.SandboxID)
 	if err != nil {
 		return out, err
 	}
-	defer func() { retErr = errors.Join(retErr, p.Close()) }()
-	p = p.operation()
+	defer func() { retErr = errors.Join(retErr, sink.Close()) }()
+	p := newPublisher(s, locations, endedSandboxSink{sink}, nil).operation()
 	scope := publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}
 	cfg, err = cfg.Clone()
 	if err != nil {
@@ -194,7 +181,7 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 				if e != nil {
 					return out, e
 				}
-				defer full.Close()
+				defer func() { retErr = errors.Join(retErr, full.Close()) }()
 				source = full
 				cfg.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
 			}
@@ -220,11 +207,38 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 	if err != nil {
 		return out, err
 	}
-	defer root.Close()
-	ref, err := p.publishSandboxRoot(ctx, "", publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}, root)
+	ref, err := p.publishSandboxRoot(ctx, "", scope, root)
 	if err != nil {
 		return out, err
 	}
-	out.Sandbox, err = p.result(RoleSandbox, ref, "")
-	return out, err
+	out.Sandbox = CaptureReport{SandboxRef: ref, RemovedRefs: []string{}}
+	return out, out.Sandbox.ValidateCapture(RoleSandbox)
+}
+
+// endedSandboxSink sends all selected dependencies to the same capture. A
+// Bundle returns internal manifest refs for its members, then exposes the
+// committed file and root selector to the caller.
+type endedSandboxSink struct{ snapshot.ArtifactSink }
+
+func (s endedSandboxSink) Put(ctx context.Context, role LogicalRole, src sparse.Source) (string, error) {
+	switch role {
+	case RoleImage:
+		ref, _, err := s.AbsorbImageSource(ctx, src)
+		return ref, err
+	case RoleOverlay:
+		ref, _, err := s.AbsorbOverlaySource(ctx, src)
+		return ref, err
+	case RoleSandbox:
+		ref, path, err := s.AbsorbSandbox(ctx, src)
+		if err != nil {
+			return "", err
+		}
+		if err := s.CommitSandbox(ctx, ref, path); err != nil {
+			return "", err
+		}
+		committed, _, err := snapshot.CommittedArtifactRef(s.ArtifactSink, ref, path)
+		return committed, err
+	default:
+		return "", fmt.Errorf("ended export: unexpected artifact role %q", role)
+	}
 }
