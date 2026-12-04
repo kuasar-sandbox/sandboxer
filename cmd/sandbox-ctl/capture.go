@@ -158,7 +158,15 @@ func captureCommand(operation string, args []string) int {
 		}
 		return 1
 	}
+	if response.CheckpointID != req.CheckpointID {
+		fmt.Fprintln(os.Stderr, "capture: runtime returned a different checkpoint ID")
+		return 1
+	}
 	if disk != "" {
+		if response.Type != ctl.TypeExportDone {
+			fmt.Fprintln(os.Stderr, "capture: unexpected disk response")
+			return 1
+		}
 		if checkpoint {
 			if response.DiskCheckpointPath == "" {
 				fmt.Fprintln(os.Stderr, "missing disk checkpoint result")
@@ -168,7 +176,7 @@ func captureCommand(operation string, args []string) int {
 				err = json.NewEncoder(os.Stdout).Encode(struct {
 					CheckpointID string `json:"checkpointId"`
 					Source       string `json:"source"`
-				}{id, response.DiskCheckpointPath})
+				}{response.CheckpointID, response.DiskCheckpointPath})
 			} else {
 				_, err = fmt.Fprintln(os.Stdout, response.DiskCheckpointPath)
 			}
@@ -197,7 +205,7 @@ func captureCommand(operation string, args []string) int {
 	}
 	if *jsonOutput {
 		fmt.Fprintf(os.Stderr, "capture: pause_ms=%d dump_ms=%d memory_resident=%d frozen_ms=%d\n", response.WallclockPauseMs, response.WallclockDumpMs, response.MemoryResident, response.WallclockFrozenMs)
-		return printCaptureJSON(response, role, id)
+		return printCaptureJSON(response, role)
 	}
 	response = captureHumanResponse(response)
 	if memory {

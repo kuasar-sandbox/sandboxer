@@ -1631,7 +1631,8 @@ func handleExportRequest(
 		}
 	}
 	resp = ctl.Response{
-		SandboxRef: out.SandboxRef, SandboxPath: out.SandboxPath,
+		CheckpointID: req.CheckpointID,
+		SandboxRef:   out.SandboxRef, SandboxPath: out.SandboxPath,
 		DiskPath: out.DiskPath, DiskCheckpointPath: out.DiskCheckpointPath,
 		DiskRefs: out.DataRefs, DiskPaths: out.DataPaths,
 		WallclockFrozenMs: out.WallclockFrozenMs,
@@ -2177,6 +2178,7 @@ func handleSnapshotRequest(
 	}
 
 	resp = ctl.Response{
+		CheckpointID:      req.CheckpointID,
 		MemorySize:        out.MemorySize,
 		MemoryResident:    out.MemoryResident,
 		WallclockFrozenMs: out.WallclockFrozenMs,
