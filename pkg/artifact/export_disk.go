@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -373,8 +374,11 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 		}
 		return refs, nil
 	}
-	// A local or named Bundle contains only newly materialized layers. Ingest
-	// each stream once so sequential checkpoint sources remain usable.
+	if req.Upload && len(req.ToRefLocation) == 1 {
+		return s.deliverDiskLayersToLocation(ctx, req.ToRefLocation, layers)
+	}
+	// A local Bundle contains only newly materialized layers. Ingest each
+	// stream once and commit through the ordinary local receiver.
 	// DiskV1 retains the complete ordered graph, including unchanged parents.
 	var materialized []string
 	var materializedIndexes []int
@@ -384,11 +388,7 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 			retErr = errors.Join(retErr, bundle.Close())
 		}
 	}()
-	directory, location := req.OutputDir, ""
-	for name, target := range req.ToRefLocation {
-		directory, location = target, name
-	}
-	dir, err := filepath.Abs(directory)
+	dir, err := filepath.Abs(req.OutputDir)
 	if err != nil {
 		return nil, err
 	}
@@ -421,12 +421,60 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 	if err != nil {
 		return nil, err
 	}
-	if location != "" {
-		path = filepath.Base(path)
-	}
 	for _, i := range materializedIndexes {
 		sel, _ := manifest.ParseRef(refs[i])
-		refs[i] = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path, DigestScheme: "manifest", Digest: sel.Path, Location: location}).String()
+		refs[i] = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path, DigestScheme: "manifest", Digest: sel.Path}).String()
+	}
+	return refs, nil
+}
+
+func (s *ProcessStorage) deliverDiskLayersToLocation(ctx context.Context, locations config.RefLocations, layers []savedDiskLayer) ([]string, error) {
+	refs := make([]string, len(layers))
+	var sources []sparse.Source
+	var indexes []int
+	for i, layer := range layers {
+		refs[i] = layer.portable
+		if layer.portable == "" {
+			sources = append(sources, layer.Stream)
+			indexes = append(indexes, i)
+		}
+	}
+	// Retained parents need neither source reads nor destination/configuration
+	// access. Only newly materialized layers enter the shared Bundle.
+	if len(sources) == 0 {
+		return refs, nil
+	}
+	cfg := s.ManifestConfig()
+	if cfg == nil {
+		return nil, errors.New("publish disk Bundle: manifest configuration is required")
+	}
+	admission, err := cfg.WriteAdmission(ctx)
+	if err != nil {
+		return nil, err
+	}
+	keyFn := s.CustomerKeyFunc()
+	if err := ValidateSingleRootBundlePublication(cfg, keyFn, admission); err != nil {
+		return nil, err
+	}
+	var location, directory string
+	for location, directory = range locations {
+		break
+	}
+	directory = filepath.Clean(directory)
+	if err := ensurePublishDirectory(directory); err != nil {
+		return nil, err
+	}
+	writer := &bundleSourceWriter{
+		cfg: cfg, keyFn: keyFn, admission: admission,
+		location: location, directory: directory, logf: func(string, ...any) {},
+		retry: defaultLocationRetryPolicy, fs: osLocationFileSystem{},
+	}
+	materialized, err := writer.PutDisk(ctx, sources)
+	if err != nil {
+		return nil, err
+	}
+	for i, index := range indexes {
+		refs[index] = materialized[i]
 	}
 	return refs, nil
 }

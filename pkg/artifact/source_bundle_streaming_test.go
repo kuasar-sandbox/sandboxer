@@ -31,7 +31,8 @@ func (s *bundleAuditSource) check() error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if len(name) != 64+len(".bundle") || !strings.HasSuffix(name, ".bundle") {
+		identity := strings.TrimPrefix(name, "disk-")
+		if len(identity) != 64+len(".bundle") || !strings.HasSuffix(identity, ".bundle") {
 			return fmt.Errorf("unexpected staging output: %s", name)
 		}
 	}
