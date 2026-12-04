@@ -54,7 +54,7 @@ func readExportedDisk(t *testing.T, st *ProcessStorage, d DiskV1, directory stri
 	return b
 }
 
-func TestExportDiskIndependentBundleEAndS(t *testing.T) {
+func TestExportDiskIndependentCarriersEAndS(t *testing.T) {
 	mc, key := sourceBundleConfig(manifestcrypto.LocalOff)
 	st, err := NewProcessStorageWithCustomerKey(mc, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
@@ -309,8 +309,10 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 		}
 	}
 	requireDiskIO(t, os.RemoveAll(src))
-	if !upload && disks[0].Base == disks[1].Base {
-		t.Fatal("same top but distinct parent reused wrong Bundle")
+	// Independent tarstream layers may share the identical top, but the
+	// distinct parent identities must survive in the complete disk graph.
+	if slices.Equal(disks[0].BaseFromRefs, disks[1].BaseFromRefs) {
+		t.Fatal("different disks reused the same parent graph")
 	}
 	for i, d := range disks {
 		b := readExportedDisk(t, st, d, dest)

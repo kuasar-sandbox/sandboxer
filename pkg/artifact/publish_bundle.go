@@ -20,6 +20,7 @@ import (
 )
 
 var errBundleCheckpoint = errors.New("bundle contains local Checkpoint")
+var errBundleRewrite = errors.New("bundle graph requires reference rewriting")
 
 func (p *Publisher) publishBundle(
 	ctx context.Context,
@@ -37,8 +38,9 @@ func (p *Publisher) publishBundle(
 	if snapshotOnly && (err == nil || errors.Is(err, errBundleCheckpoint)) && role != RoleSnapshot {
 		return PublishResult{}, errors.New("runtime declaration requires a Snapshot root")
 	}
-	if errors.Is(err, errBundleCheckpoint) {
-		return p.publishCheckpointBundle(ctx, rootRef, scope, snapshotOnly)
+	if errors.Is(err, errBundleCheckpoint) || errors.Is(err, errBundleRewrite) {
+		p.report.retainedSandbox = false
+		return p.publishBundleGraph(ctx, rootRef, scope, snapshotOnly)
 	}
 	if err != nil {
 		return PublishResult{}, err
@@ -317,7 +319,7 @@ func appendManifestDependency(raw, label string, seen map[store.ContentKey]struc
 	}
 	if ref.Scheme == manifest.RefSchemeFile {
 		if ref.Location == "" {
-			return fmt.Errorf("publish Bundle: %s %q is node-local; exact publication requires a portable graph", label, raw)
+			return fmt.Errorf("%w: %s %q is node-local", errBundleRewrite, label, raw)
 		}
 		return nil
 	}
@@ -378,32 +380,9 @@ func selectedBundleCarrier(current, selected string) string {
 	return ref.Base().String()
 }
 
-func (p *Publisher) publishCheckpointBundle(ctx context.Context, raw string, scope publishScope, snapshotOnly bool) (PublishResult, error) {
-	// Materializing pinned DIFF versions changes E's logical contents. The
-	// snapshot must then reference that new E. Re-encode the graph in the
-	// input Bundle format when publishing to a named directory.
-	if location, ok := p.target.(*locationPublishTarget); ok {
-		if p.storage.cfg == nil {
-			return PublishResult{}, errors.New("publish checkpoint Bundle: manifest configuration is required")
-		}
-		admission, err := p.storage.cfg.WriteAdmission(ctx)
-		if err != nil {
-			return PublishResult{}, err
-		}
-		key := p.storage.CustomerKeyFunc()
-		if err := ValidateSingleRootBundlePublication(p.storage.cfg, key, admission); err != nil {
-			return PublishResult{}, err
-		}
-		p.target = &bundleSourceWriter{
-			cfg: p.storage.cfg, keyFn: key, admission: admission,
-			location: location.location, directory: location.directory, logf: location.logf,
-			retry: location.retry, fs: location.fs,
-		}
-		// The same Publisher can also publish tarstream inputs. Cached
-		// references from that format must not enter this Bundle graph.
-		p.diskMemo = make(map[string]string)
-		p.memoryMemo = make(map[string]string)
-	}
+// Rewriting a Bundle graph selects each object's carrier independently. A
+// fixed disk version is new payload; its paired memory artifact is inherited.
+func (p *Publisher) publishBundleGraph(ctx context.Context, raw string, scope publishScope, snapshotOnly bool) (PublishResult, error) {
 	stream, child, err := p.open(ctx, raw, scope)
 	if err != nil {
 		return PublishResult{}, err

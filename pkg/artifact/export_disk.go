@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -28,6 +29,7 @@ var (
 )
 
 type diskPublishInput struct {
+	Mode                           string
 	checkpointPath                 string
 	disk                           *DiskV1
 	SourceRef, SourceDir, DiskName string
@@ -40,6 +42,7 @@ type savedDiskLayer struct {
 	// Published pure block layers need no open unless capacity must be read or
 	// the complete view must be compacted. A retained layer may have no Stream.
 	portable string
+	format   string // inherited file carrier; empty for a newly materialized layer
 	size     uint64
 }
 
@@ -61,6 +64,9 @@ func (s *ProcessStorage) publishDiskWithReport(ctx context.Context, req diskPubl
 }
 
 func (s *ProcessStorage) exportDisk(ctx context.Context, req diskPublishInput, before *[]string) (out DiskV1, retErr error) {
+	if _, err := (ctl.Request{Mode: req.Mode}).SnapshotMode(); err != nil {
+		return out, err
+	}
 	if req.disk == nil && req.checkpointPath == "" && (req.SourceRef == "" || req.DiskName == "") {
 		return out, errors.New("disk publication requires a frozen source and selected disk")
 	}
@@ -261,12 +267,12 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				layers = append(layers, layer)
 				continue
 			}
-			st, _, e := p.open(ctx, raw, scope)
+			st, child, e := p.open(ctx, raw, scope)
 			if e != nil {
 				return layers, e
 			}
 			ref, _ := manifest.ParseRef(raw)
-			layer := savedDiskLayer{Stream: st}
+			layer := savedDiskLayer{Stream: st, format: child.format}
 			if keep {
 				layer.portable = portable
 			}
@@ -277,6 +283,7 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				}
 				layer.Stream = payload
 				if wrapped {
+					layer.format = "" // extracting a disk from E creates a new disk payload
 					layer.portable = ""
 				}
 			}
@@ -379,47 +386,51 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req diskPublishI
 		}
 		return refs, nil
 	}
-	// Directory publication always uses the shared writer, including anonymous
-	// output. Only new selected layers are encoded; parents remain unchanged.
-	var sources []sparse.Source
-	var indexes []int
+	// Retained parents do not initialize a target, Store admission or encoder.
+	refs = make([]string, len(layers))
+	var pub *Publisher
+	defer func() { retErr = errors.Join(retErr, pub.Close()) }()
+	var bundles []sparse.Source
+	var bundleIndexes []int
 	for i, layer := range layers {
-		refs = append(refs, layer.portable)
-		if layer.portable == "" {
-			sources = append(sources, layer.Stream)
-			indexes = append(indexes, i)
+		refs[i] = layer.portable
+		if layer.portable != "" {
+			continue
+		}
+		if pub == nil {
+			var err error
+			pub, err = NewPublisher(s, req.Target, req.RefLocations, nil)
+			if err != nil {
+				return nil, err
+			}
+			pub, err = pub.WithMode(req.Mode)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if pub.outputFormat(layer.format) == "bundle" {
+			bundles = append(bundles, layer.Stream)
+			bundleIndexes = append(bundleIndexes, i)
+			continue
+		}
+		var err error
+		refs[i], err = pub.put(ctx, RoleOverlay, layer.Stream, layer.format)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if len(sources) == 0 {
-		return refs, nil
-	}
-	directory, location := req.Target.Directory, req.Target.Location
-	dir, err := filepath.Abs(directory)
-	if err != nil {
-		return nil, err
-	}
-	cfg := s.ManifestConfig()
-	if cfg == nil {
-		return nil, errors.New("disk Bundle publication requires manifest configuration")
-	}
-	admission, err := cfg.WriteAdmission(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := ValidateSingleRootBundlePublication(cfg, s.CustomerKeyFunc(), admission); err != nil {
-		return nil, err
-	}
-	writer := &bundleSourceWriter{
-		cfg: cfg, keyFn: s.CustomerKeyFunc(), admission: admission,
-		location: location, directory: dir, logf: func(string, ...any) {},
-		retry: defaultLocationRetryPolicy, fs: osLocationFileSystem{},
-	}
-	published, err := writer.PutDisk(ctx, sources)
-	if err != nil {
-		return nil, err
-	}
-	for i, position := range indexes {
-		refs[position] = published[i]
+	if len(bundles) != 0 {
+		writer, err := pub.directoryBundleWriter(ctx, pub.target.(*locationPublishTarget))
+		if err != nil {
+			return nil, err
+		}
+		published, err := writer.PutDisk(ctx, bundles)
+		if err != nil {
+			return nil, err
+		}
+		for i, position := range bundleIndexes {
+			refs[position] = published[i]
+		}
 	}
 	return refs, nil
 }

@@ -91,7 +91,7 @@ func (s *ProcessStorage) CaptureDisk(ctx context.Context, input DiskCaptureSourc
 	var refs []string
 	if target.Mode == ctl.SnapshotModeBundle {
 		var err error
-		refs, err = s.deliverDiskLayers(ctx, diskPublishInput{Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}, layers)
+		refs, err = s.deliverDiskLayers(ctx, diskPublishInput{Mode: target.Mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: target.Directory}, RefLocations: input.RefLocations}, layers)
 		if err != nil {
 			return out, err
 		}

@@ -13,6 +13,8 @@ func TestCaptureWireRejectsRemovedAndIrrelevantFieldsBeforeAdmission(t *testing.
 		`{"type":"export_request","out_dir":"/unused","merge_ref":true}`,
 		`{"type":"export_request","out_dir":"/unused","no_wait_for_previous_memory_save":false}`,
 		`{"type":"snapshot_request","out_dir":"/unused","disk_name":""}`,
+		`{"type":"checkpoint_export_request","checkpoint_id":"cp","mode":""}`,
+		`{"type":"checkpoint_export_request","checkpoint_id":"cp","mode":"bundle"}`,
 	} {
 		var req Request
 		if err := json.Unmarshal([]byte(raw), &req); err == nil {
@@ -34,6 +36,8 @@ func TestCaptureOperationMatrix(t *testing.T) {
 		}
 	}
 	invalid := []Request{
+		{Type: TypeCheckpointExportRequest, CheckpointID: "cp", Mode: "local"},
+		{Type: TypeCheckpointExportRequest, CheckpointID: "cp", Mode: "bundle"},
 		{Type: TypeSnapshotRequest, OutDir: "/output", CheckpointID: "cp"},
 		{Type: TypeCheckpointSnapshotRequest, CheckpointID: "cp", ResumeAfter: true},
 		{Type: TypeCheckpointSnapshotRequest, CheckpointID: "cp", DiskName: "workspace"},

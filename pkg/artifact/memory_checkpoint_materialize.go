@@ -13,7 +13,7 @@ import (
 // portable Snapshot semantics. Only the original current top can be W; all
 // internal history is a separate dirty H. This function is shared by normal
 // publication and the rewrite planner, before either emits the public root.
-func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *snapshotfile.Root) (_ *snapshotfile.Root, _ func() error, retErr error) {
+func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *snapshotfile.Root, inherited string) (_ *snapshotfile.Root, _ func() error, retErr error) {
 	local := root.LocalCheckpoint
 	if local == nil {
 		return root, func() error { return nil }, nil
@@ -29,6 +29,7 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 		}
 	}()
 	_, tarstreamCarrier := p.target.(*locationPublishTarget)
+	tarstreamCarrier = tarstreamCarrier && p.outputFormat(inherited) == "local"
 	mem, dirty := root.Memory, []byte(nil)
 	coverage, values := sparse.Source(local.Top), sparse.Source(local.Top)
 	if local.HistoryFull != nil {
@@ -46,7 +47,7 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 			if err != nil {
 				return nil, nil, err
 			}
-			raw, err := p.registerFrozenSource(ctx, RoleSnapshot, historySource)
+			raw, err := p.registerFrozenSource(ctx, RoleSnapshot, historySource, inherited)
 			if err != nil {
 				return nil, nil, err
 			}

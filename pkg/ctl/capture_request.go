@@ -24,8 +24,8 @@ func ValidateCaptureRequest(r Request) error {
 		if memory && r.ResumeAfter {
 			return errors.New("memory checkpoint does not support resume")
 		}
-		if r.DiskName != "" && r.Mode != "" {
-			return errors.New("single-disk checkpoint does not accept a carrier mode")
+		if !memory && r.Mode != "" {
+			return errors.New("disk checkpoint does not accept a carrier mode")
 		}
 	} else {
 		if r.CheckpointID != "" {
@@ -94,7 +94,7 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 				return err
 			}
 		}
-		if checkpoint && decoded.DiskName != "" {
+		if checkpoint && !memory {
 			if err := reject("mode"); err != nil {
 				return err
 			}

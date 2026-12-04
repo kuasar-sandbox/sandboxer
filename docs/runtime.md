@@ -1086,7 +1086,7 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 ## CLI mutual exclusion
 
 - Ordinary snapshot/export requires `--output` and accepts no upload or checkpoint-creation options.
-- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and single-disk checkpoints accept no mode.
+- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every disk-only checkpoint rejects mode.
 - Publish accepts frozen sources only; `--output` and `--to-ref-location` are exclusive. Assembly uses `--from` and `--config`.
 - Irrelevant options are rejected before I/O even when explicitly false, empty or equal to their default.
 

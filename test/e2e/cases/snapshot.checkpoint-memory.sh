@@ -364,9 +364,24 @@ a,b=run.lstat(),pid.lstat()
 json.dump({'run':[a.st_dev,a.st_ino], 'pid_file':[b.st_dev,b.st_ino], 'pid':pid.read_text()},open(sys.argv[3],'w'))
 PY
 # A portable publisher must consume the frozen view while the disk is blocked.
-"$BIN/sandbox-ctl" publish --json --manifest-config "$WORK/publish.yaml" \
+# Opposite publication mode keeps S's captured carrier and generates E's disk
+# payload independently. The portable restore below consumes this mixed pair.
+PUBLISH_FORMAT=local
+[ "$FIRST_FORMAT" != local ] || PUBLISH_FORMAT=bundle
+"$BIN/sandbox-ctl" publish --json --manifest-config "$WORK/publish.yaml" --mode "$PUBLISH_FORMAT" \
     --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
     --to-ref-location "portable=file://$WORK/published" "$S_FIRST" >"$OUT/published.json" 2>"$OUT/published.stderr"
+python3 - "$OUT/published.json" "$WORK/published" "$FIRST_FORMAT" "$PUBLISH_FORMAT" <<'PY_FORMAT'
+import json, pathlib, sys, zipfile
+report=json.load(open(sys.argv[1]))
+for field, mode in [('snapshotRef', sys.argv[3]), ('sandboxRef', sys.argv[4])]:
+    ref=report[field]
+    name=ref.removeprefix('file://').split('@', 1)[0]
+    assert name==pathlib.Path(name).name, ref
+    path=pathlib.Path(sys.argv[2], name)
+    assert path.is_file() and zipfile.is_zipfile(path)==(mode=='bundle'), (field, mode, ref)
+assert all('@location:' in ref or ref.startswith('manifest://') for ref in report['removedRefs']), report
+PY_FORMAT
 # The second pause creates a second holder while the first still cannot save.
 capture second "$SECOND_FORMAT" --no-wait-for-previous-memory-save
 S_SECOND="$(snapshot_path second)"

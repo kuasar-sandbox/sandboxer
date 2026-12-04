@@ -939,7 +939,7 @@ raw kernel 完整哈希一次；runtime identity 取自目标 Bundle footer。�
 ## CLI mutual exclusion
 
 - 普通 snapshot/export 必须提供 `--output`，不接受上传或创建 checkpoint 选项。
-- checkpoint create 默认不含内存，只在 `snapshot=true` 时接受内存策略；单盘不接受 mode。
+- checkpoint create 默认不含内存，只在 `snapshot=true` 时接受内存策略；所有不含内存的 checkpoint 都不接受 mode。
 - publish 仅接受冻结来源，`--output` 与 `--to-ref-location` 互斥；组装使用 `--from` 与 `--config`。
 - 不适用的选项即使显式传入 false、空值或默认值，也会在 I/O 前拒绝。
 

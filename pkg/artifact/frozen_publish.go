@@ -37,6 +37,8 @@ type PublicationTarget struct {
 }
 
 type PublishDiskRequest struct {
+	// Mode selects newly generated directory layers; existing carriers are inherited.
+	Mode         string
 	Source       FrozenPublishSource
 	Target       PublicationTarget
 	RefLocations config.RefLocations
@@ -50,7 +52,7 @@ func (s *ProcessStorage) PublishDisk(ctx context.Context, req PublishDiskRequest
 	if input.Directory != "" && !filepath.IsAbs(input.Directory) {
 		return DiskExportResult{}, errors.New("publish disk: source directory must be absolute")
 	}
-	internal := diskPublishInput{SourceRef: input.Reference, SourceDir: input.Directory, DiskName: input.DiskName, RefLocations: req.RefLocations, disk: input.Disk, Target: req.Target}
+	internal := diskPublishInput{Mode: req.Mode, SourceRef: input.Reference, SourceDir: input.Directory, DiskName: input.DiskName, RefLocations: req.RefLocations, disk: input.Disk, Target: req.Target}
 	if strings.HasSuffix(input.Reference, ".disk-checkpoint") {
 		if input.DiskName != "" {
 			return DiskExportResult{}, errors.New("disk checkpoint already selects its disk")

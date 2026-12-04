@@ -21,6 +21,7 @@ type preparedFrozenSource struct {
 	payload   string
 	digest    [32]byte
 	hasDigest bool
+	format    string
 }
 
 func (*preparedFrozenSource) Close() error { return nil }
@@ -37,7 +38,7 @@ func (s *preparedFrozenSource) PayloadCommitment() (uint64, [32]byte, bool) {
 // registerFrozenSource makes a logical view available to the graph planner.
 // The location exists only inside this operation, is never a filesystem
 // directory, and is always rewritten before any public root is emitted.
-func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
+func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, source sparse.Source, inherited ...string) (string, error) {
 	payload, err := locationPayloadName(role)
 	if err != nil {
 		return "", err
@@ -47,7 +48,12 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 	if identity, ok := source.(tarstream.IdentityProvider); ok {
 		digest, known = identity.TarStreamDigest(payload)
 	}
+	format := ""
+	if len(inherited) != 0 {
+		format = inherited[0]
+	}
 	_, needsTarIdentity := p.target.(*locationPublishTarget)
+	needsTarIdentity = needsTarIdentity && p.outputFormat(format) == "local"
 	if !known && needsTarIdentity {
 		_, encoded, err := tarstream.WriteTo(ctx, io.Discard, payload, source)
 		if err != nil {
@@ -79,6 +85,6 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 		p.frozenSources = make(map[string]fetch.Stream)
 	}
 	p.transientLocations[location] = true
-	p.frozenSources[ref.String()] = &preparedFrozenSource{Source: source, payload: payload, digest: digest, hasDigest: known}
+	p.frozenSources[ref.String()] = &preparedFrozenSource{Source: source, payload: payload, digest: digest, hasDigest: known, format: format}
 	return ref.String(), nil
 }
