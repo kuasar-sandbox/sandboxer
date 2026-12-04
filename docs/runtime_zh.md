@@ -602,7 +602,7 @@ sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.y
 
 `--drop-caches` 与 `--merge-ref` 仅用于内存捕获。`merge-ref=false` 保存当前工作集、必要的 Zero 和符合条件的历史层；默认 true 合并相应历史。磁盘归并独立处理。`PathID` 只定位控制 socket，同时提供 SandboxID 不增加身份一致性检查。
 
-受管理版本使用 `checkpoint create --checkpoint ID --snapshot=true`；创建目录由 owner 派生。内存 checkpoint 必须有可保留的冻结内存 holder，托管场景还需退役许可；不支持时在冻结前失败，不同步降级，也不接受 resume。普通临时 Builder 使用上述普通 snapshot。
+受管理版本使用 `checkpoint create --checkpoint ID --snapshot=true`；创建目录由 owner 派生。内存 checkpoint 必须有可保留的冻结内存 holder，托管场景还需退役许可；不支持时在冻结前失败，不同步降级，也不接受 resume。普通临时 Builder 使用上述普通 snapshot。 整机创建的 JSON 包含 `checkpointId` 和冷启动根引用，内存 checkpoint 还返回快照根引用。
 
 <a id="checkpoint-memory-save"></a>
 
@@ -848,7 +848,7 @@ Static/dynamic control 共用同一读取路径, usage 和 telemetry 可以独�
 检查 ctl 进程位于该 cgroup 之外, 并验证 usage 保持关闭、读取不修改资源控制.
 冻结仅属于测试操作, 生产 reader 不冻结 VM.
 
-Response 中不回显 secret。Remote Manifest upload 可以耗时较长。Local snapshot/live export 的 CLI `--timeout=0` 不给 ctl connection 设置 deadline；正数只限制该客户端的等待。两者都不是 wire request 中的服务端 deadline 字段。服务端 lifecycle context 仍控制支持取消的 I/O，CLI 超时不能证明没有 artifact 被 commit。Image-to-Sandbox-E assembly 则将正数 timeout 应用于自己的 operation context（[`sandbox-ctl export`](#export)）。
+Response 中不回显 secret。Remote Manifest upload 可以耗时较长。Local snapshot/live export 的 CLI `--timeout=0` 不给 ctl connection 设置 deadline；正数只限制该客户端的等待。两者都不是 wire request 中的服务端 deadline 字段。服务端 lifecycle context 仍控制支持取消的 I/O，CLI 超时不能证明没有 artifact 被 commit。离线镜像组装使用 `publish --from IMG --config CONFIG`。
 
 <a id="sdk-validation"></a>
 

@@ -254,3 +254,28 @@ func TestPublishDiskCLIRejectsInvalidNamedDestinationBeforeIO(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishRetainedDiskIgnoresUnusedStoreConfig(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "frozen.disk.json")
+	ref := "manifest://" + strings.Repeat("a", 64)
+	size := int64(4096)
+	data, err := json.Marshal(config.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(input, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MANIFEST_CONFIG", filepath.Join(dir, "missing.yaml"))
+	destination := filepath.Join(dir, "unused")
+	for _, args := range [][]string{{input}, {"--output", destination, input}} {
+		code, stdout, stderr := captureInfoOutput(t, func() int { return publishCmd(args) })
+		if code != 0 || !strings.Contains(stdout, ref) || !strings.Contains(stdout, `"removedRefs":[]`) {
+			t.Fatalf("exit %d %s %s", code, stdout, stderr)
+		}
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("created retained-only target: %v", err)
+	}
+}

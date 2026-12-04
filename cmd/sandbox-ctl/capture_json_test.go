@@ -178,7 +178,7 @@ func TestCaptureJSONRejectsTornOrWrongResponse(t *testing.T) {
 		{Type: good.Type, SnapshotRef: good.SnapshotRef, SandboxRef: "file://unidentified.sandbox"},
 	} {
 		code := 0
-		out := capturePairStdout(t, func() { code = printCaptureJSON(response, artifact.RoleSnapshot) })
+		out := capturePairStdout(t, func() { code = printCaptureJSON(response, artifact.RoleSnapshot, "") })
 		if code == 0 || len(out) != 0 {
 			t.Fatalf("torn capture returned success: code=%d out=%s", code, out)
 		}
@@ -225,4 +225,50 @@ func capturePairStdout(t *testing.T, call func()) []byte {
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestExplicitEmptyDiskCannotSelectWholeSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		args    []string
+	}{
+		{"publish", []string{"--disk=", "--skip-verify-ref=false", "missing.sandbox"}},
+		{"export", []string{"--path-id", "unused", "--disk=", "--output", "/unused"}},
+		{"checkpoint create", []string{"--path-id", "unused", "--checkpoint", "id", "--snapshot=true", "--disk="}},
+		{"checkpoint create", []string{"--path-id", "unused", "--checkpoint", "id", "--disk", "work", "--mode="}},
+	} {
+		code, out, errlog := captureInfoOutput(t, func() int {
+			if tc.command == "publish" {
+				return publishCmd(tc.args)
+			}
+			return captureCommand(tc.command, tc.args)
+		})
+		if code != 2 || out != "" {
+			t.Fatalf("%s %v: exit %d, stdout %q, stderr %q", tc.command, tc.args, code, out, errlog)
+		}
+	}
+}
+
+func TestManagedCaptureReportCarriesMatchingCheckpointID(t *testing.T) {
+	for _, role := range []artifact.LogicalRole{artifact.RoleSandbox, artifact.RoleSnapshot} {
+		r := ctl.Response{Type: ctl.TypeExportDone, SandboxRef: "file://e.sandbox@digest:" + strings.Repeat("a", 64)}
+		if role == artifact.RoleSnapshot {
+			r.Type = ctl.TypeSnapshotDone
+			r.SnapshotRef = "file://s.snapshot@digest:" + strings.Repeat("b", 64)
+		}
+		code, raw, errlog := captureInfoOutput(t, func() int { return printCaptureJSON(r, role, "cp") })
+		if code != 0 {
+			t.Fatalf("write: %s", errlog)
+		}
+		report, err := artifact.DecodeCheckpointCaptureReport([]byte(raw), role, "cp")
+		if err != nil || report.SandboxRef != r.SandboxRef || report.SnapshotRef != r.SnapshotRef || report.RemovedRefs == nil {
+			t.Fatalf("managed report %s: %+v %v", raw, report, err)
+		}
+		if _, err := artifact.DecodeCheckpointCaptureReport([]byte(raw), role, "other"); err == nil {
+			t.Fatal("accepted another checkpoint")
+		}
+		if _, err := artifact.DecodeCaptureReport([]byte(raw), role); err == nil {
+			t.Fatal("ordinary capture accepted managed report")
+		}
+	}
 }

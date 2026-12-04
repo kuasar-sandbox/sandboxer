@@ -174,6 +174,20 @@ func (d *DiskV1) UnmarshalJSON(raw []byte) error {
 	return err
 }
 
+// ParseBindDisk accepts creation requests and frozen disk descriptions.
+// Only a named descriptor supplies trusted context for local basename refs.
+func ParseBindDisk(raw []byte, directory string) (DiskV1, error) {
+	disk, err := decodeDiskV1(raw)
+	if err != nil {
+		return DiskV1{}, err
+	}
+	created, err := disk.NormalizeCreate()
+	if err == nil || directory == "" || disk.Base == "" || disk.DiffTemplate != "" {
+		return created, err
+	}
+	return disk.ResolveCaptured(directory)
+}
+
 // ParseCapturedDisk decodes a frozen disk without accepting creation requests.
 // The directory is the trusted source context, never the publication target.
 func ParseCapturedDisk(raw []byte, directory string) (DiskV1, error) {

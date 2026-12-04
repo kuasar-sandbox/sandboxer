@@ -53,6 +53,22 @@ func ValidateCaptureRequest(r Request) error {
 func (r *Request) UnmarshalJSON(raw []byte) error {
 	type wire Request
 	var decoded wire
+	var header struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return err
+	}
+	checkpoint := header.Type == TypeCheckpointSnapshotRequest || header.Type == TypeCheckpointExportRequest
+	memory := header.Type == TypeSnapshotRequest || header.Type == TypeCheckpointSnapshotRequest
+	capture := checkpoint || header.Type == TypeSnapshotRequest || header.Type == TypeExportRequest
+	if !capture {
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return err
+		}
+		*r = Request(decoded)
+		return nil
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&decoded); err != nil {
@@ -62,42 +78,40 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	checkpoint := decoded.Type == TypeCheckpointSnapshotRequest || decoded.Type == TypeCheckpointExportRequest
-	memory := decoded.Type == TypeSnapshotRequest || decoded.Type == TypeCheckpointSnapshotRequest
-	capture := checkpoint || decoded.Type == TypeSnapshotRequest || decoded.Type == TypeExportRequest
-	if capture {
-		reject := func(names ...string) error {
-			for _, name := range names {
-				if _, ok := fields[name]; ok {
-					return errors.New("capture does not accept " + name)
-				}
-			}
-			return nil
-		}
-		if !checkpoint {
-			if err := reject("checkpoint_id", "host_retirement", "no_wait_for_previous_memory_save"); err != nil {
-				return err
+	if _, present := fields["disk_name"]; present && decoded.DiskName == "" {
+		return errors.New("capture disk name cannot be empty")
+	}
+	reject := func(names ...string) error {
+		for _, name := range names {
+			if _, ok := fields[name]; ok {
+				return errors.New("capture does not accept " + name)
 			}
 		}
-		if checkpoint {
-			if err := reject("out_dir"); err != nil {
-				return err
-			}
+		return nil
+	}
+	if !checkpoint {
+		if err := reject("checkpoint_id", "host_retirement", "no_wait_for_previous_memory_save"); err != nil {
+			return err
 		}
-		if !memory {
-			if err := reject("drop_caches", "merge_ref", "no_wait_for_previous_memory_save", "host_retirement"); err != nil {
-				return err
-			}
+	}
+	if checkpoint {
+		if err := reject("out_dir"); err != nil {
+			return err
 		}
-		if memory {
-			if err := reject("disk_name"); err != nil {
-				return err
-			}
+	}
+	if !memory {
+		if err := reject("drop_caches", "merge_ref", "no_wait_for_previous_memory_save", "host_retirement"); err != nil {
+			return err
 		}
-		if checkpoint && decoded.DiskName != "" {
-			if err := reject("mode"); err != nil {
-				return err
-			}
+	}
+	if memory {
+		if err := reject("disk_name"); err != nil {
+			return err
+		}
+	}
+	if checkpoint && decoded.DiskName != "" {
+		if err := reject("mode"); err != nil {
+			return err
 		}
 	}
 	*r = Request(decoded)

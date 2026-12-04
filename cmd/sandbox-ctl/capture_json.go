@@ -11,7 +11,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
 
-func printCaptureJSON(resp ctl.Response, role artifact.LogicalRole) int {
+func printCaptureJSON(resp ctl.Response, role artifact.LogicalRole, checkpointID string) int {
 	want := ctl.TypeExportDone
 	root := resp.SandboxRef
 	if role == artifact.RoleSnapshot {
@@ -26,7 +26,11 @@ func printCaptureJSON(resp ctl.Response, role artifact.LogicalRole) int {
 		err = report.ValidateCapture(role)
 	}
 	if err == nil {
-		err = json.NewEncoder(os.Stdout).Encode(report)
+		var result any = report
+		if checkpointID != "" {
+			result = artifact.CheckpointCaptureReport{CaptureReport: report, CheckpointID: checkpointID}
+		}
+		err = json.NewEncoder(os.Stdout).Encode(result)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "capture: invalid runtime result: %v\n", err)

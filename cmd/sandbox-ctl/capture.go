@@ -58,6 +58,12 @@ func captureCommand(operation string, args []string) int {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	bad := func(err error) int { fmt.Fprintf(os.Stderr, "%s: %v\n", operation, err); return 2 }
+	if explicit["disk"] && disk == "" {
+		return bad(errors.New("disk name cannot be empty"))
+	}
+	if checkpoint && disk != "" && explicit["mode"] {
+		return bad(errors.New("single-disk checkpoint does not accept a carrier mode"))
+	}
 	if fs.NArg() != 0 || *timeout < 0 {
 		return bad(errors.New("unexpected arguments or negative timeout"))
 	}
@@ -191,7 +197,7 @@ func captureCommand(operation string, args []string) int {
 	}
 	if *jsonOutput {
 		fmt.Fprintf(os.Stderr, "capture: pause_ms=%d dump_ms=%d memory_resident=%d frozen_ms=%d\n", response.WallclockPauseMs, response.WallclockDumpMs, response.MemoryResident, response.WallclockFrozenMs)
-		return printCaptureJSON(response, role)
+		return printCaptureJSON(response, role, id)
 	}
 	response = captureHumanResponse(response)
 	if memory {
