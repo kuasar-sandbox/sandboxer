@@ -942,6 +942,19 @@ func TestBundlePublicationRewritesExternalLocalDiskAndSandbox(t *testing.T) {
 			if len(s.RemovedRefs) != 0 || len(e.RemovedRefs) != 0 {
 				t.Fatalf("unlocated input leaked into removed refs: %+v, %+v", e, s)
 			}
+			// The rewrite must finish from the already-open root if its original
+			// path is released after selection.
+			op := p.operation()
+			raw, srcScope, err := op.normalizeRoot(sPath)
+			requireDiskIO(t, err)
+			stream, child, err := op.open(ctx, raw, srcScope)
+			requireDiskIO(t, err)
+			requireDiskIO(t, os.Remove(sPath))
+			pinned, err := op.publishBundle(ctx, raw, srcScope, child, stream.(*OpenedFile), true)
+			requireDiskIO(t, err)
+			if pinned.Ref != s.Ref {
+				t.Fatalf("pinned root changed from %s to %s", s.Ref, pinned.Ref)
+			}
 			requireDiskIO(t, os.RemoveAll(input))
 			scope := publishScope{relativeDir: output, fetcher: storage.Fetcher()}
 			sFile, sScope, err := p.open(ctx, s.Ref, scope)
