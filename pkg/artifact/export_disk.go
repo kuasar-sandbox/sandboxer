@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -28,13 +29,15 @@ var (
 )
 
 type ExportDiskRequest struct {
+	// Mode selects new directory payloads; existing file carriers are inherited.
+	Mode         string
 	SourceRef    string
 	SourceDir    string
 	DiskName     string
 	RefLocations config.RefLocations
 	OutputDir    string
 	Upload       bool
-	// ToRefLocation selects one named Bundle destination instead of the
+	// ToRefLocation selects one named file destination instead of the
 	// Manifest Store when Upload is true. Values are absolute directories.
 	ToRefLocation config.RefLocations
 }
@@ -44,6 +47,7 @@ type savedDiskLayer struct {
 	// Published pure block layers need no open unless capacity must be read or
 	// the complete view must be compacted. A retained layer may have no Stream.
 	portable string
+	format   string // empty only for new payload or a Store source
 	size     uint64
 }
 
@@ -76,6 +80,9 @@ func (s *ProcessStorage) ExportDiskWithReport(ctx context.Context, req ExportDis
 }
 
 func (s *ProcessStorage) exportDisk(ctx context.Context, req ExportDiskRequest, before *[]string) (out DiskV1, retErr error) {
+	if _, err := (ctl.Request{Mode: req.Mode}).SnapshotMode(); err != nil {
+		return out, err
+	}
 	if req.SourceRef == "" || req.DiskName == "" || req.Upload == (req.OutputDir != "") {
 		return out, errors.New("disk export requires source, disk name and exactly one destination")
 	}
@@ -260,12 +267,12 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				layers = append(layers, layer)
 				continue
 			}
-			st, _, e := p.open(ctx, raw, scope)
+			st, child, e := p.open(ctx, raw, scope)
 			if e != nil {
 				return layers, e
 			}
 			ref, _ := manifest.ParseRef(raw)
-			layer := savedDiskLayer{Stream: st}
+			layer := savedDiskLayer{Stream: st, format: child.format}
 			if keep {
 				layer.portable = portable
 			}
@@ -365,7 +372,7 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 						return nil, err
 					}
 				}
-				ref, err = pub.target.Put(ctx, RoleOverlay, l.Stream)
+				ref, err = pub.put(ctx, RoleOverlay, l.Stream, l.format)
 				if err != nil {
 					return nil, err
 				}
@@ -374,107 +381,92 @@ func (s *ProcessStorage) deliverDiskLayers(ctx context.Context, req ExportDiskRe
 		}
 		return refs, nil
 	}
-	if req.Upload && len(req.ToRefLocation) == 1 {
-		return s.deliverDiskLayersToLocation(ctx, req.ToRefLocation, layers)
+	// Retained parents do not initialize a target, Store admission or encoder.
+	refs = make([]string, len(layers))
+	var pub *Publisher
+	defer func() { retErr = errors.Join(retErr, pub.Close()) }()
+	type bundleGroup struct {
+		writer  *bundleSourceWriter
+		sources []sparse.Source
+		indexes []int
 	}
-	// A local Bundle contains only newly materialized layers. Ingest each
-	// stream once and commit through the ordinary local receiver.
-	// DiskV1 retains the complete ordered graph, including unchanged parents.
-	var materialized []string
-	var materializedIndexes []int
-	var bundle *snapshot.BundleSink
-	defer func() {
-		if bundle != nil {
-			retErr = errors.Join(retErr, bundle.Close())
-		}
-	}()
-	dir, err := filepath.Abs(req.OutputDir)
-	if err != nil {
-		return nil, err
-	}
-	for i, l := range layers {
-		if l.portable != "" {
-			refs = append(refs, l.portable)
+	var groups []bundleGroup
+	for i, layer := range layers {
+		refs[i] = layer.portable
+		if layer.portable != "" {
 			continue
 		}
-		if bundle == nil {
-			if err = ensurePublishDirectory(dir); err != nil {
+		if pub == nil {
+			var err error
+			if req.Upload {
+				for location, directory := range req.ToRefLocation {
+					pub, err = NewLocationPublisher(s, location, directory, req.RefLocations, nil)
+				}
+			} else {
+				var directory string
+				directory, err = filepath.Abs(req.OutputDir)
+				if err == nil {
+					pub, err = NewDirectoryPublisher(s, directory, req.RefLocations, nil)
+				}
+			}
+			if err != nil {
 				return nil, err
 			}
-			bundle, err = snapshot.NewBundleSink(ctx, dir, "disk", s.ManifestConfig(), s.CustomerKeyFunc(), nil)
+			pub, err = pub.WithMode(req.Mode)
 			if err != nil {
 				return nil, err
 			}
 		}
-		r, _, e := bundle.AbsorbOverlaySource(ctx, l.Stream)
-		if e != nil {
-			return nil, e
+		if pub.outputFormat(layer.format) == "bundle" {
+			writer, err := pub.bundleWriterForSource(ctx, pub.target.(*locationPublishTarget), layer.Stream)
+			if err != nil {
+				return nil, err
+			}
+			group := -1
+			for j := range groups {
+				if groups[j].writer.admission == writer.admission {
+					group = j
+					break
+				}
+			}
+			if group < 0 {
+				group = len(groups)
+				groups = append(groups, bundleGroup{writer: writer})
+			}
+			groups[group].sources = append(groups[group].sources, layer.Stream)
+			groups[group].indexes = append(groups[group].indexes, i)
+			continue
 		}
-		refs = append(refs, r)
-		materialized = append(materialized, r)
-		materializedIndexes = append(materializedIndexes, i)
-	}
-	if bundle == nil {
-		return refs, nil
-	}
-	path, err := bundle.CommitDisk(ctx, materialized)
-	if err != nil {
-		return nil, err
-	}
-	for _, i := range materializedIndexes {
-		sel, _ := manifest.ParseRef(refs[i])
-		refs[i] = (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: path, DigestScheme: "manifest", Digest: sel.Path}).String()
-	}
-	return refs, nil
-}
-
-func (s *ProcessStorage) deliverDiskLayersToLocation(ctx context.Context, locations config.RefLocations, layers []savedDiskLayer) ([]string, error) {
-	refs := make([]string, len(layers))
-	var sources []sparse.Source
-	var indexes []int
-	for i, layer := range layers {
-		refs[i] = layer.portable
-		if layer.portable == "" {
-			sources = append(sources, layer.Stream)
-			indexes = append(indexes, i)
+		var err error
+		refs[i], err = pub.put(ctx, RoleOverlay, layer.Stream, layer.format)
+		if err != nil {
+			return nil, err
 		}
 	}
-	// Retained parents need neither source reads nor destination/configuration
-	// access. Only newly materialized layers enter the shared Bundle.
-	if len(sources) == 0 {
-		return refs, nil
+	for _, group := range groups {
+		published, err := group.writer.PutDisk(ctx, group.sources)
+		if err != nil {
+			return nil, err
+		}
+		for i, position := range group.indexes {
+			refs[position] = published[i]
+		}
 	}
-	cfg := s.ManifestConfig()
-	if cfg == nil {
-		return nil, errors.New("publish disk Bundle: manifest configuration is required")
-	}
-	admission, err := cfg.WriteAdmission(ctx)
-	if err != nil {
-		return nil, err
-	}
-	keyFn := s.CustomerKeyFunc()
-	if err := ValidateSingleRootBundlePublication(cfg, keyFn, admission); err != nil {
-		return nil, err
-	}
-	var location, directory string
-	for location, directory = range locations {
-		break
-	}
-	directory = filepath.Clean(directory)
-	if err := ensurePublishDirectory(directory); err != nil {
-		return nil, err
-	}
-	writer := &bundleSourceWriter{
-		cfg: cfg, keyFn: keyFn, admission: admission,
-		location: location, directory: directory, logf: func(string, ...any) {},
-		retry: defaultLocationRetryPolicy, fs: osLocationFileSystem{},
-	}
-	materialized, err := writer.PutDisk(ctx, sources)
-	if err != nil {
-		return nil, err
-	}
-	for i, index := range indexes {
-		refs[index] = materialized[i]
+	// ExportDisk's legacy anonymous result carries its physical output scope.
+	// Public JSON projection still emits basenames; named/retained refs are unchanged.
+	if !req.Upload && pub != nil {
+		directory := pub.target.(*locationPublishTarget).directory
+		for i, layer := range layers {
+			if layer.portable != "" {
+				continue
+			}
+			ref, err := manifest.ParseRef(refs[i])
+			if err != nil {
+				return nil, err
+			}
+			ref.Path = filepath.Join(directory, ref.Path)
+			refs[i] = ref.String()
+		}
 	}
 	return refs, nil
 }

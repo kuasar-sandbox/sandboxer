@@ -246,6 +246,8 @@ sandbox-ctl publish \
   ./s1.sandbox
 ```
 
+`publish --mode local|bundle` (default `local`) selects the file carrier for newly generated payloads: tarstream for `local`, Manifest Bundle for `bundle`. Copies and metadata/reference-only changes inherit each source's actual carrier. Extracting the existing disk payload from E also inherits its carrier. E and S are independent. Disk checkpoint creation only fixes DIFF versions; publishing those versions uses mode for new disk payloads. A memory Holder records the creation-time carrier, which later publication preserves even with the opposite mode. Manifest Store keeps native Manifests/Chunks without temporary file carriers. SDK callers use `Publisher.WithMode` and `ExportDiskRequest.Mode`. The maintenance CLI keeps its existing snapshot/export, upload and checkpoint entry points.
+
 <a id="reference-rewriting"></a>
 
 ### Reference rewriting and whole-chain reduction
@@ -334,13 +336,13 @@ newline. An output write failure is a command failure.
 Sandbox E:
 
 ```json
-{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
+{"refs":true,"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@location:old"]}
 ```
 
 Snapshot S:
 
 ```json
-{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","file://old.snapshot"]}
+{"refs":true,"snapshotRef":"manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","snapshotRefs":["manifest://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"sandboxRef":"manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sandboxRefs":["manifest://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"removedRefs":["file://old.sandbox@digest:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@location:old","file://old.snapshot@location:old"]}
 ```
 
 `refs:true` supplies every applicable complete reference set. `sandboxRefs`
@@ -380,6 +382,8 @@ capacity and layer order remain in `disk`. Only the selected disk participates
 in its difference: lookup S/E roots, unrelated disks and memory are excluded.
 `--output`, with or without `--json`, still returns a bare DiskV1. Consumers of
 the former bare single-disk `--upload --json` must read the new `disk` field.
+
+Only named file references and references known to belong to Manifest Store can enter `removedRefs`; unlocated local files are excluded.
 
 `removedRefs` is the original topology minus the retained final topology within
 the operation's existing parsing boundary. It includes old roots and known local
@@ -913,15 +917,17 @@ These use separate schemas. Re-snapshot can merge disk layers and memory layers 
 
 Snapshot/export dependency planning materializes only node-local dependencies that lack portable provenance. Remote `manifest://` refs remain unchanged, as do already located file refs. If a logical Manifest comes from a located Bundle, its ref becomes that Bundle's canonical located `@manifest` selector. Consequently a Manifest-backed immutable root image is not duplicated as a new `.overlay` every time a snapshot is saved or published, and located parent chains are not copied into the new publication directory. Unlocated local tarstream/Bundle dependencies are validated before freeze and materialized when the destination does not already own them so the portable root does not depend on the calling node's private paths. Immutable root carriers materialize as `.image`; only root/data writable layers that must be retained as separate dependencies materialize as `.overlay`. The current writable root top is carried by Sandbox E's payload and does not produce another `.overlay`.
 
-Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; a local output Bundle contains only the new layers. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding-and-directory-projections) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
+Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; directory output preserves existing private carriers and uses mode for newly generated payloads; any output Bundle contains only layers that need publication. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding-and-directory-projections) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
 
-With `--upload --to-ref-location`, the new layers share one `disk-<hash>.bundle`,
+For directory output, new payloads use tarstream with `--mode local` (the default)
+or Bundle with `--mode bundle`. Bundle layers with the same admission share one `disk-<hash>.bundle`,
 whose name is derived from their ordered Manifest keys. The shared-directory
 writer scans the frozen sources to determine the Bundle identity, then writes
 the final file exclusively and verifies it before returning references. It does
 not require rename or hardlink support and does not stage a complete temporary
 Bundle. Newly encoded layers therefore normally require two source passes;
-retained published parents keep their original references.
+retained published parents keep their original references. Tarstream uses the same
+final-path shared writer and preserves anonymous local versus named ref crypto policies.
 
 <a id="checkpoint-history"></a>
 
@@ -1139,7 +1145,7 @@ Fresh finals have mode `0644`. During the sole write, `tarstream.WriteTo` checks
 
 When the selected E in a Manifest Bundle already has a portable disk graph, publication uses its existing Manifest identity. Source selection keeps the current-Bundle, ordered-refs, then remote precedence. A remote Manifest reference is retained without fetching its payload. A selected named Bundle remains at its original location: selection may read its member index, but location publication does not verify or copy its payload merely to retain that binding. The location target verifies the selected Manifests that it actually copies, including recorded admission, physical keys, and crypto domain. It performs ordered exact-byte copying of same-directory dependency Bundles and publishes the root `<key>.bundle` last. Each shared final is written once, reopened, validated as a canonical Bundle/root, and compared byte-for-byte with its source; the copied selection is strictly reverified through the target fd. Uploading a selected Bundle to a Manifest store still reads and verifies the physical objects it transfers. This creates no `.snapshot`/`.sandbox` substitute and does not rewrite the Bundle's `snapshot.cfg`.
 
-When the selected E still contains a local disk Checkpoint, ordinary `publish --to-ref-location` reads the pinned DIFF versions and builds a portable E. It publishes each newly materialized disk dependency and E as a single-root Manifest Bundle. For S, it then writes the captured memory and the reference to that E into a Snapshot Bundle. The result reports each root as `file://<key>.bundle@manifest:<key>@location:<name>`. Existing located base references retain their original selectors. Publication returns an error if it cannot write or verify a required Bundle.
+When the selected E still contains a local disk Checkpoint, publication reads its pinned DIFF versions and generates portable disk payloads using `--mode`: role-specific tarstreams or Manifest Bundles for directory output, native Manifests/Chunks for Store. A selected S keeps its actual memory carrier while its `sandbox_ref` changes to the published E. Existing located bases retain their selectors. Required writes and reopened validation must complete before publication returns the root references.
 
 The final path is briefly visible before writing finishes. Normal consumers must use only a root ref returned successfully by the publisher, which continues to publish dependencies first and root last. A concurrent publisher encountering a partial final reopens and validates it with bounded, context-aware exponential backoff. If the writer completes within that window, the final is reused. A still-incomplete or invalid final after bounded retries fails closed with an explicit cleanup/repair requirement; the publisher does not delete another owner's path. Symlinks, directories, FIFOs, and other nonregular finals are also rejected and preserved. Cleanup removes only a failed write for which this publisher successfully acquired `O_EXCL` and whose path still identifies the recorded inode. Abandoned finals of unknown ownership need explicit cleanup or an owning retention/GC policy.
 

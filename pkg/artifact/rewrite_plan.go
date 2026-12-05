@@ -190,7 +190,7 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 		// coverage and the separate all-dirty historical layer.
 		_, reducing := plan.rules.reduction(raw, len(scfg.FromRefs) != 0)
 		if !reducing {
-			materialized, cleanup, err := plan.p.materializeMemoryCheckpointRoot(ctx, sroot)
+			materialized, cleanup, err := plan.p.materializeMemoryCheckpointRoot(ctx, sroot, child.format)
 			if err != nil {
 				return result, err
 			}
@@ -257,7 +257,13 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 		return result, err
 	}
 	plan.p.report.snapshotRefs = append([]string{}, scfg.FromRefs...)
-	ref, err := p.target.Put(ctx, RoleSnapshot, source)
+	format := child.format
+	if memory.automatic {
+		format = ""
+	} else if memory.target != nil {
+		format = memory.target.scope.format
+	}
+	ref, err := plan.p.put(ctx, RoleSnapshot, source, format)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -298,6 +304,7 @@ func (p *publicationRewrite) sandbox(ctx context.Context, raw string, scope publ
 		}
 		p.closes = append(p.closes, cleanup, materialized.Close)
 		root = materialized
+		scope.format = ""
 	}
 	cfg, err := root.Portable.Clone()
 	if err != nil {
@@ -596,7 +603,7 @@ func (p *publicationRewrite) emitValue(ctx context.Context, value *rewriteValue)
 		return value.raw, nil
 	}
 	var err error
-	ref, err = p.p.target.Put(ctx, value.role, value.source)
+	ref, err = p.p.put(ctx, value.role, value.source, value.scope.format)
 	if err == nil {
 		value.published = ref
 	}
@@ -611,7 +618,7 @@ func (p *publicationRewrite) emitChain(ctx context.Context, chain *rewriteChain)
 		var err error
 		switch {
 		case chain.automatic:
-			ref, err = p.p.target.Put(ctx, chain.role, chain.source)
+			ref, err = p.p.put(ctx, chain.role, chain.source, "")
 		case chain.target != nil:
 			ref, err = p.emitValue(ctx, chain.target)
 		default:
@@ -653,7 +660,18 @@ func (p *publicationRewrite) emitSandbox(ctx context.Context, e *sandboxRewrite)
 		return "", err
 	}
 	p.p.sandboxGroup(e.cfg)
-	ref, err := p.p.target.Put(ctx, RoleSandbox, source)
+	format := e.scope.format
+	for _, chain := range e.chains {
+		if !chain.embedded {
+			continue
+		}
+		if chain.automatic {
+			format = ""
+		} else if chain.target != nil {
+			format = chain.target.scope.format
+		}
+	}
+	ref, err := p.p.put(ctx, RoleSandbox, source, format)
 	return ref, err
 }
 

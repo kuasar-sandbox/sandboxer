@@ -65,11 +65,16 @@ func referenceDifference(before, after []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !final[ref.Base().String()] {
+		// Local files are caller-owned inputs, never shared-reference removals.
+		if removableReference(ref) && !final[ref.Base().String()] {
 			removed = append(removed, raw)
 		}
 	}
 	return canonicalReferences(removed)
+}
+
+func removableReference(ref manifest.Ref) bool {
+	return ref.Scheme == manifest.RefSchemeManifest || ref.Scheme == manifest.RefSchemeFile && ref.Location != ""
 }
 
 func (p *Publisher) sandboxGroup(cfg *config.PortableSandboxConfig) {

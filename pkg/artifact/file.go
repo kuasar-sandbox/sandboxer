@@ -20,6 +20,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
@@ -56,6 +57,13 @@ type OpenedFile struct {
 }
 
 func (f *OpenedFile) Format() FileFormat { return f.format }
+
+func (f *OpenedFile) ArtifactCarrier() carrier.Info {
+	if f.format == FileFormatManifestBundle {
+		return carrier.Info{Format: "bundle", Exact: &carrier.ExactManifest{Reader: f.bundleReader, Key: f.rootKey}}
+	}
+	return carrier.Info{Format: "local"}
+}
 
 // ResolvedPath is the absolute physical carrier path selected for this open.
 // It is the path used to open the stream/Bundle, not a later resolution of its

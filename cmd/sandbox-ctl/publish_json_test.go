@@ -198,19 +198,7 @@ func TestPublishJSONAliases(t *testing.T) {
 				if root == sPath && !slices.Equal(report.SnapshotRefs, []string{report.SnapshotRef}) {
 					t.Fatalf("incomplete fixture S group: %+v", report)
 				}
-				oldRoot, err := artifact.PublicRef("file://" + root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				wantRemoved := []string{oldRoot}
-				if root == sPath {
-					oldE, err := artifact.PublicRef(eRef)
-					if err != nil {
-						t.Fatal(err)
-					}
-					wantRemoved = append(wantRemoved, oldE)
-					slices.Sort(wantRemoved)
-				}
+				wantRemoved := []string{} // both source roots are caller-owned files
 				if !slices.Equal(report.RemovedRefs, wantRemoved) {
 					t.Fatalf("known input delta = %v, want %v", report.RemovedRefs, wantRemoved)
 				}

@@ -23,6 +23,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/ingest"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/runtimebundle"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -2432,8 +2433,11 @@ type dependencyPlanCopy struct {
 // materialization. The historical name is kept private to avoid widening the
 // lifecycle API. Every selected stream is opened and validated before guest
 // quiesce; Emit then writes leaves through the same role-specific sink used by
-// E/S capture.
+// E/S capture, except existing directory leaves retain their own carrier.
 type snapshotBundlePlan struct {
+	imageClass   bool // explicit product target owns all emitted carrier formats
+	directory    string
+	options      RunOptions
 	admission    store.WriteAdmission
 	refs         []string
 	replacements map[string]string
@@ -2483,6 +2487,21 @@ func (p *SandboxDependencyPlan) Emit(ctx context.Context, sink snapshot.Artifact
 	return p.plan.Emit(ctx, sink, logf)
 }
 
+// EmitImageClass preserves the explicit Store/Bundle sink policy used by the
+// maintenance Builder. checkpoint.mode and inherited file formats do not select
+// ImageClass output. Planning, exact-copy admission and ownership are unchanged.
+func (p *SandboxDependencyPlan) EmitImageClass(ctx context.Context, sink snapshot.ArtifactSink, logf func(string, ...any)) (map[string]string, error) {
+	if p == nil || p.plan == nil {
+		return nil, errors.New("Sandbox dependency plan is unavailable")
+	}
+	product := *p.plan
+	product.imageClass = true
+	if bundleSink, ok := sink.(*snapshot.BundleSink); ok {
+		return product.Ingest(ctx, bundleSink, logf)
+	}
+	return product.Emit(ctx, sink, logf)
+}
+
 func (p *SandboxDependencyPlan) Close() error {
 	if p == nil || p.plan == nil {
 		return nil
@@ -2517,7 +2536,38 @@ func (p *snapshotBundlePlan) Emit(ctx context.Context, sink snapshot.ArtifactSin
 	return p.emit(ctx, sink, logf)
 }
 
-func (p *snapshotBundlePlan) emit(ctx context.Context, sink snapshot.ArtifactSink, logf func(string, ...any)) (map[string]string, error) {
+func (p *snapshotBundlePlan) emit(ctx context.Context, sink snapshot.ArtifactSink, logf func(string, ...any)) (result map[string]string, retErr error) {
+	// New E/S payloads still belong to the capture sink. Existing leaves have
+	// independent carriers and use the shared directory publisher.
+	var publisher *artifact.Publisher
+	var storage *artifact.ProcessStorage
+	defer func() {
+		if publisher != nil {
+			retErr = errors.Join(retErr, publisher.Close())
+		}
+		if storage != nil {
+			retErr = errors.Join(retErr, storage.Close())
+		}
+		if retErr != nil {
+			result = nil
+		}
+	}()
+	directoryTarget := false
+	switch sink.(type) {
+	case *snapshot.FileSink, *snapshot.BundleSink, *snapshot.CheckpointBundleSink:
+		directoryTarget = true
+	}
+	if directoryTarget && !p.imageClass && len(p.imports) != 0 {
+		var err error
+		storage, err = borrowRunStorage(p.options)
+		if err != nil {
+			return nil, err
+		}
+		publisher, err = artifact.NewDirectoryPublisher(storage, p.directory, p.options.RefLocations, logf)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2544,15 +2594,32 @@ func (p *snapshotBundlePlan) emit(ctx context.Context, sink snapshot.ArtifactSin
 		}
 		var ref string
 		var absorbErr error
-		switch item.role {
-		case dependencyMemorySnapshot:
-			ref, _, absorbErr = sink.AbsorbSnapshot(ctx, item.stream)
-		case dependencyDiskLayer, dependencyPureBlock:
-			ref, _, absorbErr = sink.AbsorbOverlaySource(ctx, item.stream)
-		case dependencyRootImage:
-			ref, _, absorbErr = sink.AbsorbImageSource(ctx, item.stream)
-		default:
-			absorbErr = fmt.Errorf("unsupported dependency role %d", item.role)
+		if publisher != nil {
+			var role artifact.LogicalRole
+			switch item.role {
+			case dependencyMemorySnapshot:
+				role = artifact.RoleSnapshot
+			case dependencyDiskLayer, dependencyPureBlock:
+				role = artifact.RoleOverlay
+			case dependencyRootImage:
+				role = artifact.RoleImage
+			default:
+				absorbErr = fmt.Errorf("unsupported dependency role %d", item.role)
+			}
+			if absorbErr == nil {
+				ref, absorbErr = publisher.PublishLayer(ctx, role, item.stream)
+			}
+		} else {
+			switch item.role {
+			case dependencyMemorySnapshot:
+				ref, _, absorbErr = sink.AbsorbSnapshot(ctx, item.stream)
+			case dependencyDiskLayer, dependencyPureBlock:
+				ref, _, absorbErr = sink.AbsorbOverlaySource(ctx, item.stream)
+			case dependencyRootImage:
+				ref, _, absorbErr = sink.AbsorbImageSource(ctx, item.stream)
+			default:
+				absorbErr = fmt.Errorf("unsupported dependency role %d", item.role)
+			}
 		}
 		closeErr := item.stream.Close()
 		item.stream = nil
@@ -2625,7 +2692,7 @@ func prepareSnapshotDependencyPlan(
 		return nil, err
 	}
 
-	plan := &snapshotBundlePlan{admission: admission, replacements: make(map[string]string)}
+	plan := &snapshotBundlePlan{directory: outputDir, options: opts, admission: admission, replacements: make(map[string]string)}
 	wantReferences := len(reportReferences) != 0 && reportReferences[0]
 	defer func() {
 		if retErr != nil {
@@ -2664,6 +2731,10 @@ func prepareSnapshotDependencyPlan(
 		}
 		if wantReferences && original != "" {
 			plan.beforeRefs = append(plan.beforeRefs, original)
+		}
+		origin := carrier.Of(stream)
+		if reader != nil {
+			origin = carrier.Info{Format: "bundle", Exact: &carrier.ExactManifest{Reader: reader, Key: key}}
 		}
 		prepared, transformed, err := prepareSnapshotDependencyStream(ctx, stream, dependency.role, opts)
 		if err != nil {
@@ -2711,8 +2782,11 @@ func prepareSnapshotDependencyPlan(
 			})
 			continue
 		}
+		if transformed {
+			origin.Exact = nil
+		}
 		plan.imports = append(plan.imports, dependencyPlanImport{
-			raw: raw, label: label, role: dependency.role, stream: prepared,
+			raw: raw, label: label, role: dependency.role, stream: carrier.Stream(prepared, origin),
 		})
 	}
 	// Portable refs retain their own explicit provenance. Unlocated local

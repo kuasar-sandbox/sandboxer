@@ -1140,7 +1140,7 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 - `run --from` and `--restore` are mutually exclusive.
 - `run --replace-boot` is allowed only with `--from`, requires host configuration, and rejects `--restore`.
 - Ordinary export/snapshot without `--checkpoint` require exactly one of `--output` and `--upload`. Named checkpoint capture permits omitted output and rejects `--upload`; named export also rejects `--from`.
-- Explicit `--mode` and `--upload` are mutually exclusive.
+- Ordinary live snapshot/export keeps explicit `--mode` and `--upload` mutually exclusive. Offline selected-disk export (`export --from ... --disk NAME`) and `publish` accept mode; Store remains native Manifest/Chunks.
 - Live export rejects `--config`; image-to-Sandbox-E assembly requires `--from` plus `--config` or `SANDBOX_CONFIG`, and rejects `--resume`.
 - Snapshot has no memory toggle.
 - For `exec`, use `--` to separate host flags from the guest command. `--proxy` selects remote mode, which ignores `--sandbox-id`, `--path-id` and `--run-root`; without it, `--sandbox-id` or `--path-id` is required. `--proxy-header` requires `--proxy`.

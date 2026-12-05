@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -162,5 +163,5 @@ func AssembleSandboxE(ctx context.Context, image *sandboxfile.FlattenedImage, po
 	if err != nil {
 		return nil, fmt.Errorf("assemble Sandbox E: %w", err)
 	}
-	return source, nil
+	return carrier.Inherit(source, image.FullStream), nil
 }

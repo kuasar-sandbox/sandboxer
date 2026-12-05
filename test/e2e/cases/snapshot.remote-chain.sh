@@ -224,8 +224,37 @@ REDUCED_DIR="$OUT/reduced-location"
 REDUCED_LOCATION="reduced-chain"
 mkdir -p "$REDUCED_DIR"
 "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" "manifest://$SNAP3" >"$WORK/original.json"
-REDUCED_REF=$("$BIN/sandbox-ctl" publish --quiet --reduce-ref=any --manifest-config "$WORK/manifest.yaml" \
-    --to-ref-location "$REDUCED_LOCATION=file://$REDUCED_DIR" "manifest://$SNAP3")
+# First generate an actual Bundle reduction. Selecting that existing memory
+# target in local mode must keep S as Bundle while the paired E keeps its
+# local carrier. The final restore still loses all historical Store roots.
+TARGET_DIR="$OUT/reduction-target"
+TARGET_LOCATION="reduction-target"
+mkdir -p "$TARGET_DIR"
+TARGET_REF=$("$BIN/sandbox-ctl" publish --quiet --mode bundle --reduce-ref=any --manifest-config "$WORK/manifest.yaml" \
+    --to-ref-location "$TARGET_LOCATION=file://$TARGET_DIR" "manifest://$SNAP3")
+LOCAL_DIR="$OUT/reduction-local-source"
+LOCAL_LOCATION="reduction-local-source"
+mkdir -p "$LOCAL_DIR"
+LOCAL_REF=$("$BIN/sandbox-ctl" publish --quiet --mode local --reduce-ref=any --manifest-config "$WORK/manifest.yaml" \
+    --to-ref-location "$LOCAL_LOCATION=file://$LOCAL_DIR" "manifest://$SNAP3")
+REDUCED_REF=$("$BIN/sandbox-ctl" publish --quiet --mode local \
+    "--reduce-ref=$LOCAL_REF=$TARGET_REF" --manifest-config "$WORK/manifest.yaml" \
+    --ref-location "$TARGET_LOCATION=file://$TARGET_DIR" \
+    --ref-location "$LOCAL_LOCATION=file://$LOCAL_DIR" \
+    --to-ref-location "$REDUCED_LOCATION=file://$REDUCED_DIR" "$LOCAL_REF")
+case "$REDUCED_REF" in
+    file://*.bundle@*) ;;
+    *) e2e_fail "explicit memory reduction did not inherit its Bundle target: $REDUCED_REF" ;;
+esac
+# Remove only this case's two generated sources before the final restore.
+python3 - "$TARGET_DIR" "$LOCAL_DIR" "$OUT" <<'PY'
+import pathlib, shutil, sys
+target, local, output = (pathlib.Path(p).resolve() for p in sys.argv[1:])
+for directory, name in ((target, "reduction-target"), (local, "reduction-local-source")):
+    assert directory.parent == output and directory.name == name
+    assert not any(p.is_symlink() for p in directory.rglob("*"))
+    shutil.rmtree(directory)
+PY
 "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/manifest.yaml" \
     --ref-location "$REDUCED_LOCATION=file://$REDUCED_DIR" "$REDUCED_REF" >"$WORK/reduced.json"
 python3 - "$WORK/original.json" "$WORK/reduced.json" "$WORK/store-data/manifest" "$WORK/retired" "$SNAP3" <<'PY'

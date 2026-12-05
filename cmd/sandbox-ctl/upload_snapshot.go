@@ -10,6 +10,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
 
 type repeatedFlag []string
@@ -28,6 +29,7 @@ func uploadSnapshotCmd(args []string) int { return publishArtifactCmd("upload-sn
 
 func publishArtifactCmd(command string, args []string) int {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	mode := fs.String("mode", ctl.SnapshotModeLocal, "new directory payload carrier: local|bundle; existing carriers are inherited")
 	manifestPath := fs.String("manifest-config", "", "storage/Bundle config YAML (overrides MANIFEST_CONFIG env); $MANIFEST_KEY supplies the customer key")
 	toRefLocation := fs.String("to-ref-location", "", "publish to name=file:///absolute/path instead of the manifest store")
 	refLocations := config.RefLocations{}
@@ -43,9 +45,13 @@ func publishArtifactCmd(command string, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *mode != ctl.SnapshotModeLocal && *mode != ctl.SnapshotModeBundle {
+		fmt.Fprintf(os.Stderr, "%s: --mode %q invalid (want local|bundle)\n", command, *mode)
+		return 2
+	}
 	input := fs.Arg(0)
 	if input == "" || fs.NArg() != 1 {
-		fmt.Fprintf(os.Stderr, "usage: sandbox-ctl %s [--manifest-config <file>] [--to-ref-location name=file:///path] [--ref-location name=file:///path ...] [--replace-ref OLD=NEW ...] [--reduce-ref A[=X] ...|--reduce-ref=any] [--skip-verify-ref] [--quiet] [--json] <artifact>\n", command)
+		fmt.Fprintf(os.Stderr, "usage: sandbox-ctl %s [--mode local|bundle] [--manifest-config <file>] [--to-ref-location name=file:///path] [--ref-location name=file:///path ...] [--replace-ref OLD=NEW ...] [--reduce-ref A[=X] ...|--reduce-ref=any] [--skip-verify-ref] [--quiet] [--json] <artifact>\n", command)
 		return 2
 	}
 	var cleanupSources []artifact.Checkpoint
@@ -104,6 +110,12 @@ func publishArtifactCmd(command string, args []string) int {
 		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
 		return 1
 	}
+	configured, err := publisher.WithMode(*mode)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, errors.Join(err, publisher.Close(), storage.Close()))
+		return 1
+	}
+	publisher = configured
 	ctx, stopSignals := commandContext()
 	defer stopSignals()
 	result, publishErr := publisher.PublishWithOptions(ctx, input, rewrite)
