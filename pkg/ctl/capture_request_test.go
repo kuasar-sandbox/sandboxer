@@ -13,6 +13,10 @@ func TestCaptureWireRejectsRemovedAndIrrelevantFieldsBeforeAdmission(t *testing.
 		`{"type":"export_request","out_dir":"/unused","merge_ref":true}`,
 		`{"type":"export_request","out_dir":"/unused","no_wait_for_previous_memory_save":false}`,
 		`{"type":"snapshot_request","out_dir":"/unused","disk_name":""}`,
+		`{"type":"export_request","out_dir":"/unused","disk_name":""}`,
+		`{"type":"export_request","out_dir":"/unused","DISK_NAME":""}`,
+		`{"type":"snapshot_request","out_dir":"/unused","CHECKPOINT_ID":""}`,
+		`{"type":"export_request","out_dir":"/unused","DROP_CACHES":false}`,
 	} {
 		var req Request
 		if err := json.Unmarshal([]byte(raw), &req); err == nil {
@@ -44,6 +48,15 @@ func TestCaptureOperationMatrix(t *testing.T) {
 	for _, req := range invalid {
 		if err := ValidateCaptureRequest(req); err == nil {
 			t.Fatalf("accepted %+v", req)
+		}
+	}
+}
+
+func TestUnrelatedControlRequestsIgnoreUnknownExtensions(t *testing.T) {
+	for _, typ := range []string{TypeUsageRequest, TypeResourceStatsRequest} {
+		var req Request
+		if err := json.Unmarshal([]byte(`{"type":"`+typ+`","future_field":true}`), &req); err != nil || req.Type != typ {
+			t.Fatalf("decode %s: got %q, err %v", typ, req.Type, err)
 		}
 	}
 }

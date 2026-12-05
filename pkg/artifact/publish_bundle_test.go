@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -868,6 +869,126 @@ func TestLocationBundleOwnedPartialCleanupPreservesReplacement(t *testing.T) {
 				}
 			} else if _, statErr := os.Lstat(file.destination); !os.IsNotExist(statErr) {
 				t.Fatalf("owned partial Bundle remains: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestBundlePublicationRewritesExternalLocalDiskAndSandbox(t *testing.T) {
+	ctx := context.Background()
+	for _, target := range []string{"store", "named", "directory"} {
+		t.Run(target, func(t *testing.T) {
+			var cfg *config.ManifestConfig
+			var storage *ProcessStorage
+			if target == "store" {
+				cfg, storage = manifestPublisherFixture(t)
+			} else {
+				var key [32]byte
+				cfg, key = sourceBundleConfig(manifestcrypto.LocalOff)
+				var err error
+				storage, err = NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+				requireDiskIO(t, err)
+				defer storage.Close()
+			}
+			input, output := t.TempDir(), t.TempDir()
+			diskBytes := bytes.Repeat([]byte{0x32}, 4096)
+			files := snapshot.NewFileSink(input, "source", nil, false, nil)
+			diskRef, _, err := files.AbsorbOverlay(ctx, bytes.NewReader(diskBytes), nil)
+			requireDiskIO(t, err)
+			requireDiskIO(t, files.Close())
+			eSink, err := snapshot.NewBundleSink(ctx, input, "source-e", cfg, storage.CustomerKeyFunc(), nil)
+			requireDiskIO(t, err)
+			t.Cleanup(func() { _ = eSink.Close() })
+			runtimeCfg, _ := publishPortable(t, diskRef)
+			eSource, err := sandboxfile.BuildSource(publishSource(t, diskBytes), nil, runtimeCfg)
+			requireDiskIO(t, err)
+			eRef, _, err := eSink.AbsorbSandbox(ctx, eSource)
+			requireDiskIO(t, err)
+			requireDiskIO(t, eSink.CommitSandbox(ctx, eRef, ""))
+			eRef, ePath, err := snapshot.CommittedArtifactRef(eSink, eRef, "")
+			requireDiskIO(t, err)
+			requireDiskIO(t, eSink.Close())
+
+			sSink, err := snapshot.NewBundleSink(ctx, input, "source-s", cfg, storage.CustomerKeyFunc(), nil)
+			requireDiskIO(t, err)
+			t.Cleanup(func() { _ = sSink.Close() })
+			sCfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: snapshot.SnapshotConfigVersion, SandboxRef: eRef})
+			requireDiskIO(t, err)
+			sSource, err := snapshotfile.BuildSource(publishSource(t, diskBytes), []byte("{}"), []byte("{}"), sCfg)
+			requireDiskIO(t, err)
+			sRef, _, err := sSink.AbsorbSnapshot(ctx, sSource)
+			requireDiskIO(t, err)
+			requireDiskIO(t, sSink.CommitSnapshot(ctx, sRef, ""))
+			_, sPath, err := snapshot.CommittedArtifactRef(sSink, sRef, "")
+			requireDiskIO(t, err)
+			requireDiskIO(t, sSink.Close())
+
+			dest := PublicationTarget{Kind: PublicationStore}
+			locations := config.RefLocations{}
+			if target != "store" {
+				dest = PublicationTarget{Kind: PublicationDirectory, Directory: output}
+				if target == "named" {
+					dest.Location = "out"
+					locations["out"] = output
+				}
+			}
+			p, err := NewPublisher(storage, dest, locations, nil)
+			requireDiskIO(t, err)
+			defer p.Close()
+			e, err := p.Publish(ctx, ePath)
+			requireDiskIO(t, err)
+			s, err := p.Publish(ctx, sPath)
+			requireDiskIO(t, err)
+			if len(s.RemovedRefs) != 0 || len(e.RemovedRefs) != 0 {
+				t.Fatalf("unlocated input leaked into removed refs: %+v, %+v", e, s)
+			}
+			// The rewrite must finish from the already-open root if its original
+			// path is released after selection.
+			op := p.operation()
+			raw, srcScope, err := op.normalizeRoot(sPath)
+			requireDiskIO(t, err)
+			stream, child, err := op.open(ctx, raw, srcScope)
+			requireDiskIO(t, err)
+			// Inspection only chooses a transfer path. The graph writer owns
+			// the first open of a node-local dependency.
+			bundle := stream.(*OpenedFile)
+			rootKey, _ := bundle.RootManifestKey()
+			requireDiskIO(t, os.Rename(ePath, ePath+".away"))
+			role, _, _, err := op.inspectBundleRoot(ctx, child, borrowedBundle{bundle}, rootKey)
+			if role != RoleSnapshot || !errors.Is(err, errBundleRewrite) {
+				t.Fatalf("inspect local Sandbox dependency: role=%v err=%v", role, err)
+			}
+			requireDiskIO(t, os.Rename(ePath+".away", ePath))
+			requireDiskIO(t, os.Remove(sPath))
+			pinned, err := op.publishBundle(ctx, raw, srcScope, child, bundle, true)
+			requireDiskIO(t, err)
+			if pinned.Ref != s.Ref {
+				t.Fatalf("pinned root changed from %s to %s", s.Ref, pinned.Ref)
+			}
+			requireDiskIO(t, os.RemoveAll(input))
+			scope := publishScope{relativeDir: output, fetcher: storage.Fetcher()}
+			sFile, sScope, err := p.open(ctx, s.Ref, scope)
+			requireDiskIO(t, err)
+			sRoot, err := snapshotfile.ReadMetadata(ctx, sFile)
+			requireDiskIO(t, err)
+			meta, err := snapshot.ParseConfig(sRoot.SnapshotConfig)
+			requireDiskIO(t, err)
+			if meta.SandboxRef != s.SandboxRef || e.Ref != s.SandboxRef {
+				t.Fatalf("snapshot E=%s, report=%s, separately published E=%s", meta.SandboxRef, s.SandboxRef, e.Ref)
+			}
+			eFile, eScope, err := p.open(ctx, meta.SandboxRef, sScope)
+			requireDiskIO(t, err)
+			eRoot, err := sandboxfile.Open(ctx, eFile)
+			requireDiskIO(t, err)
+			parent, _, err := p.open(ctx, eRoot.Portable.Boot.Root.BaseFromRefs[0], eScope)
+			requireDiskIO(t, err)
+			body, err := readPublishSource(ctx, parent)
+			requireDiskIO(t, err)
+			requireDiskIO(t, parent.Close())
+			requireDiskIO(t, eRoot.Close())
+			requireDiskIO(t, sFile.Close())
+			if !bytes.Equal(body, diskBytes) {
+				t.Fatal("published parent lost its data after the source was removed")
 			}
 		})
 	}

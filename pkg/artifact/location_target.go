@@ -37,6 +37,9 @@ type locationPublishTarget struct {
 	validate locationValidator
 }
 
+// TarstreamMemoryBudget identifies the index limits used for a generated Snapshot.
+func (*locationPublishTarget) TarstreamMemoryBudget() bool { return true }
+
 type locationRetryPolicy struct {
 	window  time.Duration
 	initial time.Duration

@@ -20,6 +20,14 @@ import (
 )
 
 var errBundleCheckpoint = errors.New("bundle contains local Checkpoint")
+var errBundleRewrite = errors.New("bundle graph requires reference rewriting")
+
+// A typed logical opener consumes its input even on a role mismatch. Its
+// borrowed view keeps one Bundle and its scoped member readers pinned while
+// we inspect, rewrite or copy the selected graph.
+type borrowedBundle struct{ *OpenedFile }
+
+func (borrowedBundle) Close() error { return nil }
 
 func (p *Publisher) publishBundle(
 	ctx context.Context,
@@ -28,17 +36,23 @@ func (p *Publisher) publishBundle(
 	first *OpenedFile,
 	snapshotOnly bool,
 ) (result PublishResult, retErr error) {
+	defer func() {
+		retErr = errors.Join(retErr, first.Close())
+		if retErr != nil {
+			result = PublishResult{}
+		}
+	}()
 	root, ok := first.RootManifestKey()
 	if !ok {
-		_ = first.Close()
 		return PublishResult{}, errors.New("publish Bundle: carrier has no root Manifest")
 	}
-	role, dependencies, sandboxRef, err := p.inspectBundleRoot(ctx, rootRef, scope, rootScope, first, root)
+	role, dependencies, sandboxRef, err := p.inspectBundleRoot(ctx, rootScope, borrowedBundle{first}, root)
 	if snapshotOnly && (err == nil || errors.Is(err, errBundleCheckpoint)) && role != RoleSnapshot {
 		return PublishResult{}, errors.New("runtime declaration requires a Snapshot root")
 	}
-	if errors.Is(err, errBundleCheckpoint) {
-		return p.publishCheckpointBundle(ctx, rootRef, scope, snapshotOnly)
+	if errors.Is(err, errBundleCheckpoint) || errors.Is(err, errBundleRewrite) {
+		p.report.retainedSandbox = false
+		return p.publishBundleGraph(ctx, rootRef, rootScope, borrowedBundle{first}, snapshotOnly)
 	}
 	if err != nil {
 		return PublishResult{}, err
@@ -48,26 +62,7 @@ func (p *Publisher) publishBundle(
 	if !ok {
 		return PublishResult{}, errors.New("publish Bundle: target has no exact Bundle path")
 	}
-	stream, _, err := p.open(ctx, rootRef, scope)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	opened, ok := stream.(*OpenedFile)
-	if !ok || opened.Format() != FileFormatManifestBundle {
-		_ = stream.Close()
-		return PublishResult{}, errors.New("publish Bundle: carrier format changed during publication")
-	}
-	defer func() {
-		retErr = errors.Join(retErr, opened.Close())
-		if retErr != nil {
-			result = PublishResult{}
-		}
-	}()
-	currentRoot, ok := opened.RootManifestKey()
-	if !ok || currentRoot != root {
-		return PublishResult{}, errors.New("publish Bundle: root Manifest changed during publication")
-	}
-	exactRoot, exactDependencies, selectedSources, locatedExact, remoteDependencies, err := selectExactBundleSources(ctx, opened, root, dependencies)
+	exactRoot, exactDependencies, selectedSources, locatedExact, remoteDependencies, err := selectExactBundleSources(ctx, first, root, dependencies)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -95,7 +90,7 @@ func (p *Publisher) publishBundle(
 		return PublishResult{}, fmt.Errorf("publish Bundle: resolve source: %w", err)
 	}
 	ref, err := target.PutBundle(ctx, bundlePublishPlan{
-		path: sourcePath, role: role, root: root, opened: opened,
+		path: sourcePath, role: role, root: root, opened: first,
 		exactRoot: exactRoot, exactDependencies: exactDependencies,
 		selectedSources: selectedSources, locatedExact: locatedExact,
 		remoteDependencies: remoteDependencies,
@@ -194,9 +189,8 @@ func selectExactBundleSources(
 
 func (p *Publisher) inspectBundleRoot(
 	ctx context.Context,
-	rootRef string,
-	scope, rootScope publishScope,
-	first *OpenedFile,
+	rootScope publishScope,
+	first borrowedBundle,
 	rootKey store.ContentKey,
 ) (role LogicalRole, dependencies []store.ContentKey, sandboxRef string, retErr error) {
 	if sandboxRoot, err := sandboxfile.Open(ctx, first); err == nil {
@@ -214,15 +208,10 @@ func (p *Publisher) inspectBundleRoot(
 		return "", nil, "", err
 	}
 
-	stream, childScope, err := p.open(ctx, rootRef, scope)
+	snapshotRoot, err := snapshotfile.ReadMetadata(ctx, first)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, "", fmt.Errorf("publish Bundle: root is neither a strict Sandbox nor Snapshot: %w", err)
 	}
-	snapshotRoot, err := snapshotfile.ReadMetadata(ctx, stream)
-	if err != nil {
-		return "", nil, "", fmt.Errorf("publish Bundle: root is neither a strict Sandbox nor Snapshot: %w", errors.Join(err, stream.Close()))
-	}
-	defer func() { retErr = errors.Join(retErr, stream.Close()) }()
 	if snapshotRoot.LocalCheckpoint != nil {
 		return RoleSnapshot, nil, "", errBundleCheckpoint
 	}
@@ -240,7 +229,7 @@ func (p *Publisher) inspectBundleRoot(
 
 	p.report.snapshotRefs = append([]string{}, cfg.FromRefs...)
 	for _, raw := range cfg.FromRefs {
-		if err := p.retainLocated(raw, childScope); err != nil {
+		if err := p.retainLocated(raw, rootScope); err != nil {
 			return "", nil, "", err
 		}
 	}
@@ -251,9 +240,13 @@ func (p *Publisher) inspectBundleRoot(
 			return "", nil, "", err
 		}
 	}
-	// Inspect every selected E before the exact-copy shortcut, including a
-	// located file outside this Bundle. A Checkpoint must always materialize.
-	sandboxStream, sandboxScope, err := p.open(ctx, cfg.SandboxRef, childScope)
+	// An unlocated file must be rewritten. Let the graph writer select and
+	// open it once, including when it contains a local Checkpoint.
+	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
+		return RoleSnapshot, nil, "", err
+	}
+	// Even a portable E may contain a Checkpoint that must materialize.
+	sandboxStream, sandboxScope, err := p.open(ctx, cfg.SandboxRef, rootScope)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -265,7 +258,7 @@ func (p *Publisher) inspectBundleRoot(
 	if sandboxRoot.Checkpoint != nil {
 		return RoleSnapshot, nil, "", errBundleCheckpoint
 	}
-	if err := p.retainLocated(cfg.SandboxRef, childScope); err != nil {
+	if err := p.retainLocated(cfg.SandboxRef, rootScope); err != nil {
 		return "", nil, "", err
 	}
 	parsedE, err := manifest.ParseRef(cfg.SandboxRef)
@@ -281,9 +274,6 @@ func (p *Publisher) inspectBundleRoot(
 		p.sandboxGroup(sandboxRoot.Portable)
 	}
 	if err := p.retainLocatedDisks(sandboxRoot.Portable, sandboxScope); err != nil {
-		return "", nil, "", err
-	}
-	if err := appendManifestDependency(cfg.SandboxRef, "snapshot sandbox_ref", seen, &dependencies); err != nil {
 		return "", nil, "", err
 	}
 	if parsedE.Scheme == manifest.RefSchemeManifest {
@@ -317,7 +307,7 @@ func appendManifestDependency(raw, label string, seen map[store.ContentKey]struc
 	}
 	if ref.Scheme == manifest.RefSchemeFile {
 		if ref.Location == "" {
-			return fmt.Errorf("publish Bundle: %s %q is node-local; exact publication requires a portable graph", label, raw)
+			return fmt.Errorf("%w: %s %q is node-local", errBundleRewrite, label, raw)
 		}
 		return nil
 	}
@@ -378,13 +368,12 @@ func selectedBundleCarrier(current, selected string) string {
 	return ref.Base().String()
 }
 
-func (p *Publisher) publishCheckpointBundle(ctx context.Context, raw string, scope publishScope, snapshotOnly bool) (PublishResult, error) {
-	// Materializing pinned DIFF versions changes E's logical contents. The
-	// snapshot must then reference that new E. Re-encode the graph in the
-	// input Bundle format when publishing to a named directory.
+func (p *Publisher) publishBundleGraph(ctx context.Context, raw string, scope publishScope, stream borrowedBundle, snapshotOnly bool) (PublishResult, error) {
+	// External local dependencies and fixed DIFFs require new references inside
+	// the roots. Use the graph writer for those objects and their parents.
 	if location, ok := p.target.(*locationPublishTarget); ok {
 		if p.storage.cfg == nil {
-			return PublishResult{}, errors.New("publish checkpoint Bundle: manifest configuration is required")
+			return PublishResult{}, errors.New("publish Bundle graph: manifest configuration is required")
 		}
 		admission, err := p.storage.cfg.WriteAdmission(ctx)
 		if err != nil {
@@ -404,30 +393,25 @@ func (p *Publisher) publishCheckpointBundle(ctx context.Context, raw string, sco
 		p.diskMemo = make(map[string]string)
 		p.memoryMemo = make(map[string]string)
 	}
-	stream, child, err := p.open(ctx, raw, scope)
-	if err != nil {
-		return PublishResult{}, err
-	}
 	root, err := sandboxfile.Open(ctx, stream)
 	if err == nil {
 		if snapshotOnly {
 			return PublishResult{}, errors.Join(errors.New("runtime declaration requires a Snapshot root"), root.Close())
 		}
-		ref, err := p.publishSandboxRoot(ctx, raw, child, root)
+		ref, err := p.publishSandboxRoot(ctx, raw, scope, root)
 		if err != nil {
 			return PublishResult{}, err
 		}
 		return p.result(RoleSandbox, ref, ref)
 	}
-	stream, child, err = p.open(ctx, raw, scope)
+	if readretry.IsTerminal(err) || readerr.IsPermanent(err) {
+		return PublishResult{}, err
+	}
+	snap, err := p.openSnapshot(ctx, stream, scope)
 	if err != nil {
 		return PublishResult{}, err
 	}
-	snap, err := p.openSnapshot(ctx, stream, child)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	ref, e, err := p.publishSnapshotRoot(ctx, raw, child, snap)
+	ref, e, err := p.publishSnapshotRoot(ctx, raw, scope, snap)
 	if err != nil {
 		return PublishResult{}, err
 	}

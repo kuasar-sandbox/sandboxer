@@ -55,6 +55,9 @@ func publishArtifactCmd(command string, args []string) int {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	bad := func(e error) int { fmt.Fprintln(os.Stderr, e); return 2 }
+	if explicit["disk"] && *diskName == "" {
+		return bad(errors.New("publish disk name cannot be empty"))
+	}
 	if fs.NArg() > 1 || (*from == "") == (fs.NArg() == 0) || (*from != "") != (*configPaths != "") {
 		return bad(errors.New("publish requires SOURCE or --from IMG --config CONFIG"))
 	}
@@ -117,12 +120,6 @@ func publishArtifactCmd(command string, args []string) int {
 				fmt.Fprintln(os.Stderr, e)
 				return 1
 			}
-			if len(raw) > config.MaxPortableConfigBytes {
-				return bad(errors.New("disk descriptor exceeds size limit"))
-			}
-			if *diskName != "" || hasRewrite {
-				return bad(errors.New("Disk descriptor does not accept disk selection or rewrite"))
-			}
 			disk, e := config.ParseCapturedDisk(raw, filepath.Dir(path))
 			if e != nil {
 				return bad(e)
@@ -130,10 +127,12 @@ func publishArtifactCmd(command string, args []string) int {
 			input = artifact.FrozenPublishSource{Disk: &disk, Directory: filepath.Dir(path)}
 		}
 	}
-	cfg, err := config.LoadManifestConfig(*manifestPath)
-	if errors.Is(err, manifest.ErrConfigNotProvided) {
-		cfg = nil
-		err = nil
+	var cfg *config.ManifestConfig
+	if !retainsEntireDisk(input.Disk) {
+		cfg, err = config.LoadManifestConfig(*manifestPath)
+		if errors.Is(err, manifest.ErrConfigNotProvided) {
+			err = nil
+		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -144,11 +143,11 @@ func publishArtifactCmd(command string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	defer storage.Close()
 	ctx, cancel := commandContext()
 	defer cancel()
 	if input.Disk != nil || input.DiskName != "" || strings.HasSuffix(input.Reference, ".disk-checkpoint") {
 		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Source: input, Target: target, RefLocations: locations})
+		e = errors.Join(e, storage.Close())
 		if e == nil {
 			report, re := result.Report()
 			e = re
@@ -172,7 +171,7 @@ func publishArtifactCmd(command string, args []string) int {
 	}
 	publisher, err := artifact.NewPublisher(storage, target, locations, logf)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
 		return 1
 	}
 	var result artifact.PublishResult
@@ -181,7 +180,7 @@ func publishArtifactCmd(command string, args []string) int {
 	} else {
 		result, err = publisher.PublishFrozen(ctx, input, rewrite)
 	}
-	err = errors.Join(err, publisher.Close())
+	err = errors.Join(err, publisher.Close(), storage.Close())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -196,9 +195,28 @@ func publishArtifactCmd(command string, args []string) int {
 			return 1
 		}
 	} else {
-		fmt.Fprintln(os.Stdout, result.Ref)
+		if _, err := fmt.Fprintln(os.Stdout, result.Ref); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	return 0
+}
+
+// A validated standalone Disk with known capacity and only portable layers
+// needs neither source I/O nor a publication target. Other inputs may need
+// local encryption policy even if they ultimately retain all selected layers.
+func retainsEntireDisk(disk *artifact.DiskV1) bool {
+	if disk == nil || disk.Size == nil {
+		return false
+	}
+	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
+		ref, err := manifest.ParseBaseRef(raw)
+		if err != nil || !ref.Portable() {
+			return false
+		}
+	}
+	return true
 }
 
 func publishAssembly(ctx context.Context, publisher *artifact.Publisher, storage *artifact.ProcessStorage, raw, paths string, locations config.RefLocations) (artifact.PublishResult, error) {

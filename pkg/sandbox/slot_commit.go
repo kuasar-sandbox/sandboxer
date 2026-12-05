@@ -122,13 +122,9 @@ func (r *Runtime) retainSlotTopology(ctx context.Context, cfg *config.SandboxCon
 	if h.SourceBinding != nil {
 		parent = h.SourceBinding.SandboxRef
 	}
-	err := RetainCurrentDiskPlan(ctx, r.diskStorage, r.checkpointOwner, r.spec.CurrentRun, cfg, c0, parent, plan, caps, locations, RunOptions{
+	return retainCurrentDiskPlan(ctx, r.diskStorage.UpdateCurrentDisks, r.checkpointOwner, r.spec.CurrentRun, cfg, c0, parent, plan, caps, locations, RunOptions{
 		SourceBinding: h.SourceBinding, BundleReader: h.BundleReader, BundleFetcher: h.BundleFetcher, Fetcher: h.Fetcher,
 	})
-	if err == nil && plan.Ordinary {
-		err = r.diskStorage.SealCurrentDisks(r.checkpointOwner, *r.spec.CurrentRun)
-	}
-	return err
 }
 
 func syncDiskDirectory(path string) error {

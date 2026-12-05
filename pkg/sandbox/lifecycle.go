@@ -1339,10 +1339,6 @@ func handleExportRequest(
 		return ctl.Response{}, errors.New("export: stdio MUX re-attach is unavailable and capture recovery cannot be guaranteed")
 	}
 
-	if err := ensureSnapshotDir(req.OutDir); err != nil {
-		return ctl.Response{}, fmt.Errorf("export output directory: %w", err)
-	}
-
 	for i := range disks {
 		if req.DiskName != "" && (i == 0 || opts.PortableConfig.Boot.Disks[i-1].Name != req.DiskName) {
 			continue
@@ -1353,6 +1349,24 @@ func handleExportRequest(
 		if disks[i].SnapshotView == nil || disks[i].Size <= 0 {
 			return ctl.Response{}, fmt.Errorf("export: disk %d has invalid SnapshotView/size", i)
 		}
+	}
+
+	var receiver *artifact.LocalDiskCapture
+	if req.DiskName != "" && req.CheckpointID == "" {
+		var storage *artifact.ProcessStorage
+		storage, err = artifact.NewProcessStorageWithLocalAccess(opts.ManifestCfg, opts.CustomerKeyFn, opts.LocalCodec, opts.LocalRequired, opts.Fetcher)
+		if err != nil {
+			return resp, err
+		}
+		defer func() { err = errors.Join(err, storage.Close()) }()
+		receiver, err = storage.NewLocalDiskCapture(ctx, artifact.LocalCaptureTarget{Directory: req.OutDir, Mode: mode})
+		if err != nil {
+			return resp, err
+		}
+		defer func() { err = errors.Join(err, receiver.Close()) }()
+	}
+	if err := ensureSnapshotDir(req.OutDir); err != nil {
+		return ctl.Response{}, fmt.Errorf("export output directory: %w", err)
 	}
 
 	var diffs []snapshot.DiskDiff
@@ -1470,7 +1484,7 @@ func handleExportRequest(
 		}
 
 	} else {
-		frozenCapture, diffs, err = prepareSelectedCapture(ctx, req, opts, disks)
+		frozenCapture, diffs, err = prepareSelectedCapture(ctx, req, opts, disks, receiver)
 		if err != nil {
 			return resp, err
 		}
@@ -1617,7 +1631,8 @@ func handleExportRequest(
 		}
 	}
 	resp = ctl.Response{
-		SandboxRef: out.SandboxRef, SandboxPath: out.SandboxPath,
+		CheckpointID: req.CheckpointID,
+		SandboxRef:   out.SandboxRef, SandboxPath: out.SandboxPath,
 		DiskPath: out.DiskPath, DiskCheckpointPath: out.DiskCheckpointPath,
 		DiskRefs: out.DataRefs, DiskPaths: out.DataPaths,
 		WallclockFrozenMs: out.WallclockFrozenMs,
@@ -2163,6 +2178,7 @@ func handleSnapshotRequest(
 	}
 
 	resp = ctl.Response{
+		CheckpointID:      req.CheckpointID,
 		MemorySize:        out.MemorySize,
 		MemoryResident:    out.MemoryResident,
 		WallclockFrozenMs: out.WallclockFrozenMs,
