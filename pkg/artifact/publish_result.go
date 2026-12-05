@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 )
 
 // PublishReport is the public S/E publication contract. Refs distinguishes a
@@ -434,6 +435,7 @@ func (p *Publisher) operation() *Publisher {
 	if op.memoryMemo == nil {
 		op.memoryMemo = make(map[string]string)
 	}
+	op.frozenSources = make(map[string]fetch.Stream)
 	op.visiting = make(map[string]struct{})
 	op.report = &publicationReport{}
 	return &op

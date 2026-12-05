@@ -81,7 +81,19 @@ EOF
 
 ROOT_IMAGE="$WORK/root.img"
 docker save "$E2E_IMAGE" | "$BIN/flatten-ctl" export --output "$ROOT_IMAGE" --no-progress
-BLK0_REF="$(plaintext_tarstream_ref "$ROOT_IMAGE")"
+# The exact-copy graph below starts with an existing Bundle. Mixed tarstream
+# inheritance and independent E/S are exercised by checkpoint-memory and SDK matrices.
+"$BIN/manifest-ctl" load --manifest-config "$WORK/manifest.yaml" --output-mode=bundle \
+    --output "$WORK/root.bundle" "$(plaintext_tarstream_ref "$ROOT_IMAGE")"
+ROOT_KEY=$(python3 - "$WORK/root.bundle" <<'PY'
+import sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    manifests=[n.removeprefix('manifest/') for n in z.namelist() if n.startswith('manifest/')]
+assert len(manifests)==1, manifests
+print(manifests[0])
+PY
+)
+BLK0_REF="file://$WORK/root.bundle@manifest:$ROOT_KEY"
 truncate -s 512M "$WORK/root-upper.ext4.template"
 mkfs.ext4 -q -F -O ^has_journal "$WORK/root-upper.ext4.template"
 truncate -s 256M "$WORK/scratch-template.ext4"

@@ -32,8 +32,9 @@ sandbox-ctl snapshot --path-id worker --checkpoint cp-001 --json
 操作，会在启动前失败。
 
 启用后端不会改变默认捕获：不带 `--checkpoint` 的 snapshot/export 仍复制磁盘内容。
-非空 `--checkpoint` 在同一捕获屏障内为全部可写磁盘创建这个 ID。允许
-`--mode local|bundle`，不允许与 `--upload` 或 `export --from` 组合。省略
+非空 `--checkpoint` 在同一捕获屏障内为全部可写磁盘创建这个 ID。内存转储使用
+`--mode local|bundle`；纯磁盘捕获只固定版本，不生成 payload，因此节点不传 mode；
+发布这些版本时才按 mode 生成新磁盘载体。不允许与 `--upload` 或 `export --from` 组合。省略
 `--output` 时由运行 owner 提供目录；显式输出必须是同一派生目录。普通捕获仍必须
 指定 `--output` 或 `--upload`。默认结束 VM；`--resume` 继续原运行基线。
 运行实例不支持该能力时，CLI 返回专用状态码 **78**。

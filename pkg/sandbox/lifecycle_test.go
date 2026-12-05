@@ -659,12 +659,9 @@ func TestPrepareSnapshotBundlePlanCopiesReachableParentManifest(t *testing.T) {
 		t.Fatalf("exact-copy replacement = %q, want %q", replacements[parentRef], parentRef)
 	}
 	publishedImage, err := manifest.ParseRef(replacements[imageRefRaw])
-	if err != nil || publishedImage.Scheme != manifest.RefSchemeManifest {
-		t.Fatalf("Bundle root image replacement = %q, err=%v", replacements[imageRefRaw], err)
-	}
-	imageKey, err := manifest.ParseKeyRef(publishedImage.String())
-	if err != nil {
-		t.Fatal(err)
+	originalImage, parseErr := manifest.ParseRef(imageRefRaw)
+	if err != nil || parseErr != nil || publishedImage.Scheme != manifest.RefSchemeFile || publishedImage.DigestScheme != originalImage.DigestScheme || publishedImage.Digest != originalImage.Digest {
+		t.Fatalf("copied image changed carrier/identity: %q -> %q (%v, %v)", imageRefRaw, replacements[imageRefRaw], err, parseErr)
 	}
 	if overlays, _ := child.Results(); len(overlays) != 0 {
 		t.Fatalf("Bundle root image was counted as %d writable overlays", len(overlays))
@@ -685,10 +682,31 @@ func TestPrepareSnapshotBundlePlanCopiesReachableParentManifest(t *testing.T) {
 	if !reader.HasManifest(parentKey) {
 		t.Fatal("child did not copy the reachable parent Manifest")
 	}
-	if !reader.HasManifest(imageKey) {
-		t.Fatal("child did not ingest the root image Manifest")
+	if err := os.RemoveAll(imageDir); err != nil {
+		t.Fatal(err)
+	}
+	imageCopy, err := artifact.OpenFile(context.Background(), filepath.Join(childDir, publishedImage.Path), publishedImage, childCfg, keyFn, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imageCopy.Format() != artifact.FileFormatTarstream {
+		t.Fatal("image dependency changed format")
+	}
+	imageBytes := make([]byte, 4096)
+	if _, err = imageCopy.ReadAt(context.Background(), imageBytes, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = imageCopy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(imageBytes, lifecycleEROFSFixture()) {
+		t.Fatal("image dependency payload changed")
 	}
 
+	// The next capture starts from the published image after source removal.
+	reboundImage := publishedImage
+	reboundImage.Path = filepath.Join(childDir, publishedImage.Path)
+	runOpts.PortableConfig.Boot.Root.Base = reboundImage.String()
 	mergedPlan, err := prepareSnapshotBundlePlan(context.Background(), runOpts,
 		nil, []bool{true}, t.TempDir(), admission)
 	if err != nil {
@@ -1035,7 +1053,7 @@ func TestBundleMemoryMergeUsesSnapshotBundleProvenance(t *testing.T) {
 	}
 }
 
-func TestPrepareSnapshotBundlePlanIngestsTarstreamParentIntoCurrentAdmission(t *testing.T) {
+func TestPrepareSnapshotBundlePlanPreservesTarstreamParentAcrossAdmission(t *testing.T) {
 	parentDir := t.TempDir()
 	snapshotConfig := []byte("version: 1\nsandbox_ref: manifest://" + strings.Repeat("a", 64) + "\n")
 	parentRef, parentPath, err := snapshot.NewFileSink(parentDir, "tar-parent", nil, false, nil).AbsorbSnapshot(
@@ -1084,9 +1102,34 @@ func TestPrepareSnapshotBundlePlanIngestsTarstreamParentIntoCurrentAdmission(t *
 		t.Fatal(err)
 	}
 	importedRef := replacements[parentRef]
-	importedKey, err := manifest.ParseKeyRef(importedRef)
+	copied, err := manifest.ParseRef(importedRef)
+	if err != nil || importedRef != parentRef {
+		t.Fatalf("tarstream identity changed: %q -> %q (%v)", parentRef, importedRef, err)
+	}
+	if err := os.RemoveAll(parentDir); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := artifact.OpenFile(context.Background(), filepath.Join(outputDir, copied.Path), copied, manifestCfg, keyFn, nil, nil, false)
 	if err != nil {
-		t.Fatalf("tarstream replacement = %q: %v", importedRef, err)
+		t.Fatal(err)
+	}
+	if opened.Format() != artifact.FileFormatTarstream {
+		t.Fatal("memory parent changed carrier")
+	}
+	parent, err := snapshotfile.Open(context.Background(), opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 8192)
+	_, err = parent.Memory.ReadAt(context.Background(), data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = parent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, bytes.Repeat([]byte{0x56}, 8192)) {
+		t.Fatal("memory parent changed values")
 	}
 	_, childPath := lifecycleBundleSnapshot(t, sink, outputDir,
 		bytes.Repeat([]byte{0x57}, 8192), snapshotConfig)
@@ -1098,8 +1141,8 @@ func TestPrepareSnapshotBundlePlanIngestsTarstreamParentIntoCurrentAdmission(t *
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	if reader.Admission() != admission || !reader.HasManifest(importedKey) {
-		t.Fatalf("tar parent was not ingested under current admission %v", admission)
+	if reader.Admission() != admission {
+		t.Fatalf("new Snapshot did not use current admission %v", admission)
 	}
 }
 

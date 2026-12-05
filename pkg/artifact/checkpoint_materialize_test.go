@@ -110,6 +110,8 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				p, err = p.WithMode("bundle")
+				requireDiskIO(t, err)
 				var result PublishResult
 				if rewrite {
 					result, err = p.PublishWithOptions(ctx, path, RewriteOptions{ReduceAny: true})
@@ -122,7 +124,9 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 				if !rewrite {
 					// A subsequent tarstream input on the very same publisher
 					// still selects the original named tarstream target.
-					plain, err := p.Publish(ctx, f.path)
+					local, err := p.WithMode("local")
+					requireDiskIO(t, err)
+					plain, err := local.Publish(ctx, f.path)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -161,6 +165,8 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
+						ePub, err = ePub.WithMode("bundle")
+						requireDiskIO(t, err)
 						disk, err := ePub.Publish(ctx, "file://"+path+"@manifest:"+manifest.HexKey(eKey))
 						if err := errors.Join(err, ePub.Close()); err != nil {
 							t.Fatal(err)

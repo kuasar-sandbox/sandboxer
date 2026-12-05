@@ -40,8 +40,10 @@ directory, or a filesystem without the required locking, fails before launch.
 
 Enabling the backend does not change the default capture: without `--checkpoint`,
 snapshot/export still copies disk contents. A nonempty `--checkpoint` creates that
-ID on every writable disk at the same capture barrier. It accepts `--mode local`
-or `--mode bundle`, but not `--upload` or `export --from`. The running owner supplies
+ID on every writable disk at the same capture barrier. Memory checkpoint saving
+uses `--mode local|bundle`; disk-only capture fixes versions without generating a
+payload, so the node omits mode. Publishing those versions selects new disk
+payload carriers with mode. Neither accepts `--upload` or `export --from`. The running owner supplies
 its directory when `--output` is omitted; an explicit output must name that same
 derived directory. Ordinary captures still require `--output` or `--upload`.
 The default stops the VM; `--resume` retains the original running baseline.

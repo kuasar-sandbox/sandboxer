@@ -37,7 +37,7 @@ func checkpointPageBytes(values string) []byte {
 	return out
 }
 
-func writeLocalMemory(t *testing.T, directory, id, eRef string, parents, suffix []string, values string, materialized, dirty, released byte, workingSet bool) (string, string, memorycheckpoint.Descriptor) {
+func writeLocalMemory(t *testing.T, directory, id, eRef string, parents, suffix []string, values string, materialized, dirty, released byte, workingSet bool, sinks ...snapshot.ArtifactSink) (string, string, memorycheckpoint.Descriptor) {
 	t.Helper()
 	// The real producer establishes GC protection before publishing a record.
 	pin, err := memorycheckpoint.PinDirectory(directory)
@@ -46,7 +46,10 @@ func writeLocalMemory(t *testing.T, directory, id, eRef string, parents, suffix 
 	}
 	defer pin.Close()
 	ctx := context.Background()
-	sink := snapshot.NewFileSink(directory, "sid", nil, false, nil)
+	var sink snapshot.ArtifactSink = snapshot.NewFileSink(directory, "sid", nil, false, nil)
+	if len(sinks) != 0 {
+		sink = sinks[0]
+	}
 	defer sink.Close()
 	view := &memory.CaptureView{Size: localMemorySize, Materialized: []byte{materialized}, Dirty: []byte{dirty}, Released: []byte{released}}
 	encoded, err := memorycheckpoint.EncodeMap(view)

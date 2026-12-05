@@ -16,6 +16,7 @@ import (
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -52,6 +53,10 @@ func exportCmd(args []string) int {
 		fmt.Fprintln(os.Stderr, "export: unexpected positional arguments")
 		return 2
 	}
+	if *mode != ctl.SnapshotModeLocal && *mode != ctl.SnapshotModeBundle {
+		fmt.Fprintf(os.Stderr, "export: --mode %q invalid (want local|bundle)\n", *mode)
+		return 2
+	}
 	toRefLocationSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "to-ref-location" {
@@ -59,7 +64,7 @@ func exportCmd(args []string) int {
 		}
 	})
 	if *sourceRef != "" || *sourceDir != "" || *diskName != "" {
-		allowed := map[string]bool{"source-ref": true, "source-dir": true, "disk": true, "upload": true, "output": true, "manifest-config": true, "json": true, "ref-location": true, "to-ref-location": true, "timeout": true}
+		allowed := map[string]bool{"source-ref": true, "source-dir": true, "disk": true, "upload": true, "output": true, "manifest-config": true, "json": true, "ref-location": true, "to-ref-location": true, "timeout": true, "mode": true}
 		var incompatible string
 		fs.Visit(func(f *flag.Flag) {
 			if !allowed[f.Name] {
@@ -98,7 +103,7 @@ func exportCmd(args []string) int {
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(*timeoutS)*time.Second)
 			defer cancel()
 		}
-		req := artifact.ExportDiskRequest{SourceRef: *sourceRef, SourceDir: *sourceDir, DiskName: *diskName, OutputDir: *outDir, Upload: *upload, RefLocations: refLocations, ToRefLocation: target}
+		req := artifact.ExportDiskRequest{Mode: *mode, SourceRef: *sourceRef, SourceDir: *sourceDir, DiskName: *diskName, OutputDir: *outDir, Upload: *upload, RefLocations: refLocations, ToRefLocation: target}
 		var result any
 		if *upload && *jsonOutput {
 			var exported artifact.DiskExportResult
@@ -138,10 +143,6 @@ func exportCmd(args []string) int {
 	})
 	if toRefLocationSet {
 		fmt.Fprintln(os.Stderr, "export: --to-ref-location is supported only for offline disk export with --upload")
-		return 2
-	}
-	if *mode != ctl.SnapshotModeLocal && *mode != ctl.SnapshotModeBundle {
-		fmt.Fprintf(os.Stderr, "export: --mode %q invalid (want local|bundle)\n", *mode)
 		return 2
 	}
 	if *upload && modeSet {
@@ -349,6 +350,11 @@ func assembleSandboxEExport(raw, configPaths, sandboxID, outDir string, upload b
 	}
 	if sandboxID == "" {
 		sandboxID = "assembly"
+	}
+	// Assembling E changes metadata around the existing image payload. Its
+	// file carrier is inherited independently of the requested generation mode.
+	if format := carrier.Of(image.FullStream).Format; !upload && format != "" {
+		mode = format
 	}
 	bundleTarget := !upload && mode == ctl.SnapshotModeBundle
 	var admission store.WriteAdmission

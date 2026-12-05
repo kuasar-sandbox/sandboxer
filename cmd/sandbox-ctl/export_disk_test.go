@@ -56,7 +56,7 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := manifest.ParseRef(spec.Base)
-	if err != nil || !filepath.IsAbs(r.Path) || r.DigestScheme != "manifest" || *spec.Size != int64(len(body)) {
+	if err != nil || !filepath.IsAbs(r.Path) || r.DigestScheme != "digest" || filepath.Ext(r.Path) != ".overlay" || *spec.Size != int64(len(body)) {
 		t.Fatalf("output %q: %v", stdout, err)
 	}
 	namedDir := filepath.Join(t.TempDir(), "named")
@@ -70,7 +70,7 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	namedRef, err := manifest.ParseRef(namedSpec.Base)
-	if err != nil || namedRef.Location != "named" || namedRef.DigestScheme != "manifest" || namedRef.Scheme != manifest.RefSchemeFile || filepath.IsAbs(namedRef.Path) || !strings.HasSuffix(namedRef.Path, ".bundle") {
+	if err != nil || namedRef.Location != "named" || namedRef.DigestScheme != "hmac" || namedRef.Scheme != manifest.RefSchemeFile || filepath.IsAbs(namedRef.Path) || !strings.HasSuffix(namedRef.Path, ".overlay") {
 		t.Fatalf("named output %q: %v", stdout, err)
 	}
 	if _, err := os.Stat(filepath.Join(namedDir, namedRef.Path)); err != nil {
@@ -90,8 +90,7 @@ func TestExportDiskCLIProducesBindableJSON(t *testing.T) {
 	if err := namedResult.DiskReport.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	oldLayer, _ := artifact.PublicRef(layer)
-	if !slices.Equal(namedResult.DiskRefs, []string{namedResult.Disk.Base}) || !slices.Equal(namedResult.RemovedRefs, []string{oldLayer}) {
+	if !slices.Equal(namedResult.DiskRefs, []string{namedResult.Disk.Base}) || namedResult.RemovedRefs == nil || len(namedResult.RemovedRefs) != 0 {
 		t.Fatalf("named upload report lost the selected disk delta: %s", stdout)
 	}
 	rc, stdout, _ = captureInfoOutput(t, func() int { return exportCmd(append(args, "--resume")) })
@@ -230,7 +229,7 @@ func TestExportDiskCLIRejectsInvalidNamedDestinationBeforeIO(t *testing.T) {
 		{"checkpoint", []string{"--sandbox-id", "live", "--checkpoint", "saved"}, "result=file://" + target, "only for offline disk export"},
 		{"image-assembly", []string{"--from", "file:///missing.erofs", "--config", "missing.yaml", "--upload"}, "result=file://" + target, "only for offline disk export"},
 		{"offline-checkpoint", append(slices.Clone(offline), "--upload", "--checkpoint", "saved"), "result=file://" + target, "incompatible option: checkpoint"},
-		{"offline-mode", append(slices.Clone(offline), "--upload", "--mode", "bundle"), "result=file://" + target, "incompatible option: mode"},
+		{"offline-mode", append(slices.Clone(offline), "--upload", "--mode", "invalid"), "result=file://" + target, "invalid (want local|bundle)"},
 		{"offline-resume", append(slices.Clone(offline), "--upload", "--resume"), "result=file://" + target, "incompatible option: resume"},
 		{"empty", append(slices.Clone(offline), "--upload"), "", "want name=file:///absolute/path"},
 		{"invalid-name", append(slices.Clone(offline), "--upload"), "bad/name=file://" + target, "ref location"},

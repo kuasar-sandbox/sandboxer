@@ -54,7 +54,7 @@ func readExportedDisk(t *testing.T, st *ProcessStorage, d DiskV1, locations ...c
 	return b
 }
 
-func TestExportDiskIndependentBundleEAndS(t *testing.T) {
+func TestExportDiskIndependentCarriersEAndS(t *testing.T) {
 	mc, key := sourceBundleConfig(manifestcrypto.LocalOff)
 	st, err := NewProcessStorageWithCustomerKey(mc, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
@@ -213,56 +213,54 @@ func TestExportDiskRejectsInvalidNamedDestinationBeforeSourceIO(t *testing.T) {
 	}
 }
 
-// The local receiver keeps its single-pass encoding behavior. This probe is
-// deliberately stricter than the random-access fetch.Stream contract.
-type singlePassDiskStream struct {
+// Shared directory publication computes a stable identity before writing the
+// final file. The immutable source permits that bounded second pass without a
+// complete temporary carrier.
+type identityDiskStream struct {
 	sparse.Source
-	next   uint64
+	read   uint64
 	closed bool
 }
 
-func (s *singlePassDiskStream) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
-	if off < s.next {
-		return 0, errors.New("disk source payload was read twice")
-	}
+func (s *identityDiskStream) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
 	n, err := s.Source.ReadAt(ctx, b, off)
-	s.next = off + uint64(n)
+	s.read += uint64(n)
 	return n, err
 }
 
-func (s *singlePassDiskStream) RunAt(off, limit uint64) (sparse.Run, error) {
+func (s *identityDiskStream) RunAt(off, limit uint64) (sparse.Run, error) {
 	run, err := s.Source.RunAt(off, limit)
 	if err != nil {
 		return nil, err
 	}
-	return singlePassDiskRun{Run: run, source: s}, nil
+	return identityDiskRun{Run: run, source: s}, nil
 }
 
-func (s *singlePassDiskStream) Close() error { s.closed = true; return nil }
+func (s *identityDiskStream) Close() error { s.closed = true; return nil }
 
-type singlePassDiskRun struct {
+type identityDiskRun struct {
 	sparse.Run
-	source *singlePassDiskStream
+	source *identityDiskStream
 }
 
-func (r singlePassDiskRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+func (r identityDiskRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
 	return r.source.ReadAt(ctx, b, r.Offset()+off)
 }
 
-func TestExportDiskLocalDestinationConsumesPayloadOnce(t *testing.T) {
+func TestExportDiskLocalDestinationComputesIdentityWithoutStaging(t *testing.T) {
 	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
 	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
 	requireDiskIO(t, err)
 	defer storage.Close()
 	want := bytes.Repeat([]byte{0x73}, 3*4096)
-	stream := &singlePassDiskStream{Source: publishSource(t, want)}
+	stream := &identityDiskStream{Source: publishSource(t, want)}
 	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{OutputDir: t.TempDir()}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
 	requireDiskIO(t, err)
-	if !stream.closed || stream.next != uint64(len(want)) {
-		t.Fatalf("source not fully consumed and closed: %+v", stream)
+	if !stream.closed || stream.read != 2*uint64(len(want)) {
+		t.Fatalf("source did not complete its identity/write passes and close: %+v", stream)
 	}
 	if !bytes.Equal(readExportedDisk(t, storage, disk), want) {
-		t.Fatal("single-pass local output changed payload")
+		t.Fatal("shared-directory local output changed payload")
 	}
 }
 
@@ -329,7 +327,7 @@ func TestExportDiskNamedDestinationWritesOnlyFinalBundle(t *testing.T) {
 	directory := t.TempDir()
 	stream := &namedDiskAuditStream{Source: publishSource(t, want), directory: directory}
 	target := config.RefLocations{"out": directory}
-	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{Upload: true, ToRefLocation: target}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
+	disk, err := storage.publishSavedDisk(context.Background(), ExportDiskRequest{Upload: true, ToRefLocation: target, Mode: "bundle"}, []savedDiskLayer{{Stream: stream, size: uint64(len(want))}})
 	requireDiskIO(t, err)
 	if !stream.closed {
 		t.Fatal("publication did not close the source")
@@ -375,7 +373,7 @@ func TestExportDiskNamedDestinationReusesLocalBundle(t *testing.T) {
 				layers = append(layers, savedDiskLayer{Stream: &sourceBundleStream{Source: source}, size: source.Size()})
 			}
 			target := config.RefLocations{"out": directory}
-			disk, err := storage.publishSavedDisk(ctx, ExportDiskRequest{Upload: true, ToRefLocation: target}, layers)
+			disk, err := storage.publishSavedDisk(ctx, ExportDiskRequest{Upload: true, ToRefLocation: target, Mode: "bundle"}, layers)
 			requireDiskIO(t, err)
 			publishedRefs := append([]string{disk.Base}, disk.BaseFromRefs...)
 			if len(publishedRefs) != len(oldRefs) {
@@ -462,11 +460,9 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 			report, e := result.Report()
 			requireDiskIO(t, e)
 			requireReferenceSet(t, report.DiskRefs, out.Base, out.BaseFromRefs[0])
-			publicTop, e := PublicRef(top)
-			requireDiskIO(t, e)
-			publicBase, e := PublicRef(base)
-			requireDiskIO(t, e)
-			requireReferenceSet(t, report.RemovedRefs, publicTop, publicBase)
+			if report.RemovedRefs == nil || len(report.RemovedRefs) != 0 {
+				t.Fatalf("private disk layers entered removedRefs: %v", report.RemovedRefs)
+			}
 		} else {
 			out, e = st.ExportDisk(ctx, req)
 			requireDiskIO(t, e)
@@ -479,8 +475,10 @@ func compareExportedDisks(t *testing.T, st *ProcessStorage, upload bool) {
 		}
 	}
 	requireDiskIO(t, os.RemoveAll(src))
-	if !upload && disks[0].Base == disks[1].Base {
-		t.Fatal("same top but distinct parent reused wrong Bundle")
+	// Separate inherited tarstream layers may share the top identity; their
+	// distinct parents must remain in each complete graph.
+	if slices.Equal(disks[0].BaseFromRefs, disks[1].BaseFromRefs) {
+		t.Fatal("different disks reused the same parent graph")
 	}
 	for i, d := range disks {
 		b := readExportedDisk(t, st, d)

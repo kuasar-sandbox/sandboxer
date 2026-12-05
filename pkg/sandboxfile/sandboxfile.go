@@ -26,6 +26,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
@@ -830,6 +831,14 @@ func (s *payloadStream) RootManifestKey() (store.ContentKey, bool) {
 		return selected.RootManifestKey()
 	}
 	return store.ContentKey{}, false
+}
+
+func (s *sectionStream) ArtifactCarrier() carrier.Info {
+	info := carrier.Of(s.owner.stream)
+	if s.base != 0 || s.size != s.owner.stream.Size() {
+		info.Exact = nil
+	}
+	return info
 }
 
 func (s *sectionStream) Size() uint64 { return s.size }

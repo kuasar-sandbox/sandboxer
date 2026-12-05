@@ -983,7 +983,7 @@ raw kernel 完整哈希一次；runtime identity 取自目标 Bundle footer。�
 - `run --from` 与 `--restore` 互斥.
 - `run --replace-boot` 仅允许与`--from`一起使用，要求host config，并拒绝`--restore`.
 - 不带 `--checkpoint` 的普通 export/snapshot 要求 `--output` 与 `--upload` 二选一。命名 checkpoint capture 可省略 output，拒绝 `--upload`；命名 export 还拒绝 `--from`。
-- Explicit `--mode` 与 `--upload`互斥.
+- 普通在线 snapshot/export 仍禁止显式 `--mode` 与 `--upload` 组合。离线选盘导出（`export --from ... --disk NAME`）与 `publish` 接受 mode；Store 仍使用原生 Manifest/Chunks。
 - Live export拒绝`--config`;image-to-Sandbox-E assembly 要求 `--from` 加 `--config` 或 `SANDBOX_CONFIG`，且拒绝 `--resume`。
 - Snapshot没有memory toggle.
 - `exec` 使用 `--` 分隔 Host flags 与 Guest 命令。`--proxy` 选择 remote mode，此时忽略 `--sandbox-id`、`--path-id` 和 `--run-root`；未指定它时，必须提供 `--sandbox-id` 或 `--path-id`。`--proxy-header` 要求 `--proxy`。
