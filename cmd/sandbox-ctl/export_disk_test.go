@@ -62,7 +62,7 @@ func TestPublishDiskCLIProducesBindableJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := manifest.ParseRef(spec.Base)
-	if err != nil || !filepath.IsAbs(r.Path) || strings.Contains(stdout, out) || r.DigestScheme != "manifest" || *spec.Size != int64(len(body)) {
+	if err != nil || !filepath.IsAbs(r.Path) || strings.Contains(stdout, out) || r.DigestScheme != "digest" || filepath.Ext(r.Path) != ".overlay" || *spec.Size != int64(len(body)) {
 		t.Fatalf("output %q: %v", stdout, err)
 	}
 	namedDir := filepath.Join(t.TempDir(), "named")
@@ -78,7 +78,7 @@ func TestPublishDiskCLIProducesBindableJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	namedRef, err := manifest.ParseRef(namedEnvelope.Disk.Base)
-	if err != nil || namedRef.Location != "named" || namedRef.DigestScheme != "manifest" || namedRef.Scheme != manifest.RefSchemeFile || filepath.IsAbs(namedRef.Path) || !strings.HasSuffix(namedRef.Path, ".bundle") {
+	if err != nil || namedRef.Location != "named" || namedRef.DigestScheme != "hmac" || namedRef.Scheme != manifest.RefSchemeFile || filepath.IsAbs(namedRef.Path) || !strings.HasSuffix(namedRef.Path, ".overlay") {
 		t.Fatalf("named output %q: %v", stdout, err)
 	}
 	if _, err := os.Stat(filepath.Join(namedDir, namedRef.Path)); err != nil {
@@ -231,7 +231,7 @@ func TestPublishDiskCLIRejectsInvalidNamedDestinationBeforeIO(t *testing.T) {
 		{"live", []string{"--sandbox-id", "live"}, "result=file://" + target, "flag provided but not defined"},
 		{"checkpoint", append(slices.Clone(offline), "--checkpoint", "saved"), "result=file://" + target, "flag provided but not defined"},
 		{"upload", append(slices.Clone(offline), "--upload=false"), "result=file://" + target, "flag provided but not defined"},
-		{"mode", append(slices.Clone(offline), "--mode", "bundle"), "result=file://" + target, "flag provided but not defined"},
+		{"mode", append(slices.Clone(offline), "--mode", "invalid"), "result=file://" + target, "mode must be local or bundle"},
 		{"resume", append(slices.Clone(offline), "--resume=false"), "result=file://" + target, "flag provided but not defined"},
 		{"rewrite", append(slices.Clone(offline), "--skip-verify-ref=false"), "result=file://" + target, "do not accept rewrite"},
 		{"empty", offline, "", "target cannot be empty"},

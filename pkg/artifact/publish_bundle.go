@@ -371,28 +371,7 @@ func selectedBundleCarrier(current, selected string) string {
 func (p *Publisher) publishBundleGraph(ctx context.Context, raw string, scope publishScope, stream borrowedBundle, snapshotOnly bool) (PublishResult, error) {
 	// External local dependencies and fixed DIFFs require new references inside
 	// the roots. Use the graph writer for those objects and their parents.
-	if location, ok := p.target.(*locationPublishTarget); ok {
-		if p.storage.cfg == nil {
-			return PublishResult{}, errors.New("publish Bundle graph: manifest configuration is required")
-		}
-		admission, err := p.storage.cfg.WriteAdmission(ctx)
-		if err != nil {
-			return PublishResult{}, err
-		}
-		key := p.storage.CustomerKeyFunc()
-		if err := ValidateSingleRootBundlePublication(p.storage.cfg, key, admission); err != nil {
-			return PublishResult{}, err
-		}
-		p.target = &bundleSourceWriter{
-			cfg: p.storage.cfg, keyFn: key, admission: admission,
-			location: location.location, directory: location.directory, logf: location.logf,
-			retry: location.retry, fs: location.fs,
-		}
-		// The same Publisher can also publish tarstream inputs. Cached
-		// references from that format must not enter this Bundle graph.
-		p.diskMemo = make(map[string]string)
-		p.memoryMemo = make(map[string]string)
-	}
+	// Keep each existing object's carrier; only newly materialized payloads use mode.
 	root, err := sandboxfile.Open(ctx, stream)
 	if err == nil {
 		if snapshotOnly {

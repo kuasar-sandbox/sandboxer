@@ -38,6 +38,7 @@ type DiskCaptureResult struct {
 type LocalDiskCapture struct {
 	storage   *ProcessStorage
 	directory string
+	mode      string
 	sink      snapshot.ArtifactSink
 }
 
@@ -80,7 +81,7 @@ func (s *ProcessStorage) NewLocalDiskCapture(ctx context.Context, target LocalCa
 	if err != nil {
 		return nil, err
 	}
-	return &LocalDiskCapture{storage: s, directory: target.Directory, sink: sink}, nil
+	return &LocalDiskCapture{storage: s, directory: target.Directory, mode: target.Mode, sink: sink}, nil
 }
 
 func (c *LocalDiskCapture) Close() error { return c.sink.Close() }
@@ -125,38 +126,33 @@ func (c *LocalDiskCapture) Capture(ctx context.Context, input DiskCaptureSource)
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, closeDiskLayers(layers)) }()
-	refs := make([]string, len(layers))
-	var materialized []string
-	for i, l := range layers {
-		if l.portable != "" {
-			refs[i] = l.portable
-			continue
-		}
-		refs[i], _, err = c.sink.AbsorbOverlaySource(ctx, l.Stream)
-		if err != nil {
-			return out, err
-		}
-		materialized = append(materialized, refs[i])
+	// The new frozen upper uses the prepared ordinary receiver once. Existing
+	// parents are independent artifacts and retain their own carrier/identity.
+	ref, _, err := c.sink.AbsorbOverlaySource(ctx, layers[0].Stream)
+	if err != nil {
+		return out, err
+	}
+	parents, err := c.storage.deliverDiskLayers(ctx, diskPublishInput{
+		Mode: c.mode, Target: PublicationTarget{Kind: PublicationDirectory, Directory: c.directory},
+		RefLocations: input.RefLocations,
+	}, layers[1:])
+	if err != nil {
+		return out, err
 	}
 	if bundle, ok := c.sink.(*snapshot.BundleSink); ok {
-		if _, err := bundle.CommitDisk(ctx, materialized); err != nil {
+		if _, err := bundle.CommitDisk(ctx, []string{ref}); err != nil {
 			return out, err
 		}
-		for i, l := range layers {
-			if l.portable == "" {
-				refs[i], _, err = snapshot.CommittedArtifactRef(bundle, refs[i], "")
-				if err != nil {
-					return out, err
-				}
-			}
-		}
-	}
-	for i, ref := range refs {
-		refs[i], err = PublicRef(ref)
+		ref, _, err = snapshot.CommittedArtifactRef(bundle, ref, "")
 		if err != nil {
 			return out, err
 		}
 	}
+	ref, err = PublicRef(ref)
+	if err != nil {
+		return out, err
+	}
+	refs := append([]string{ref}, parents...)
 	size := int64(input.Upper.Size())
 	out.Disk = DiskV1{Kind: "disk", Version: 1, Size: &size, Base: refs[0], BaseFromRefs: refs[1:]}
 	data, err := json.Marshal(out.Disk)

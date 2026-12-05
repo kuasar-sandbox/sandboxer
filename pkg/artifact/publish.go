@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	storeclient "github.com/kuasar-sandbox/accelerator/pkg/store/client"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -55,6 +56,7 @@ type Publisher struct {
 	storage   *ProcessStorage
 	locations config.RefLocations
 	target    publishTarget
+	mode      string
 	logf      func(string, ...any)
 
 	memoMu             *sync.Mutex
@@ -99,6 +101,7 @@ type bundlePublishTarget interface {
 }
 
 type manifestPublishTarget struct {
+	cfg    *config.ManifestConfig
 	ing    ingest.Ingester
 	client *storeclient.Client
 	logf   func(string, ...any)
@@ -275,11 +278,11 @@ func NewManifestPublisher(storage *ProcessStorage, cfg *config.ManifestConfig, l
 		return nil, errors.Join(err, client.Close())
 	}
 	return newPublisher(storage, locations, &manifestPublishTarget{
-		ing: ing, client: client, logf: logf,
+		cfg: cfg, ing: ing, client: client, logf: logf,
 	}, logf), nil
 }
 
-// NewLocationPublisher writes content-addressed tarstreams into one trusted
+// NewLocationPublisher writes content-addressed file carriers into one trusted
 // named location using the configured ref crypto policy.
 func NewLocationPublisher(storage *ProcessStorage, location, directory string, locations config.RefLocations, logf func(string, ...any)) (*Publisher, error) {
 	if location == "" {
@@ -354,6 +357,7 @@ func (p *Publisher) Close() error {
 }
 
 type publishScope struct {
+	format      string // actual carrier of the selected object; empty for new payload/Store
 	fetcher     fetch.Fetcher
 	relativeDir string
 	carrier     string
@@ -400,7 +404,7 @@ func (p *Publisher) PublishSource(ctx context.Context, role LogicalRole, source 
 	} else if len(sandboxRef) != 0 {
 		return PublishResult{}, errors.New("publish source: sandbox ref metadata is only valid for Snapshot")
 	}
-	ref, err := p.target.Put(ctx, role, source)
+	ref, err := p.put(ctx, role, source, "")
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -484,6 +488,7 @@ func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, sco
 			return "", err
 		}
 		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+		scope.format = "" // fixed DIFF versions generate a new payload
 		return p.publishSandboxRoot(ctx, identity, scope, materialized)
 	}
 	refs := portableDiskRefs(root.Portable)
@@ -530,7 +535,7 @@ func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, sco
 		return "", err
 	}
 	p.sandboxGroup(rewritten)
-	return p.target.Put(ctx, RoleSandbox, source)
+	return p.put(ctx, RoleSandbox, source, scope.format)
 }
 
 func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, scope publishScope, root *snapshotfile.Root) (ref string, e string, retErr error) {
@@ -541,7 +546,7 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 		}
 	}()
 	if root.LocalCheckpoint != nil {
-		materialized, cleanup, err := p.materializeMemoryCheckpointRoot(ctx, root)
+		materialized, cleanup, err := p.materializeMemoryCheckpointRoot(ctx, root, scope.format)
 		if err != nil {
 			return "", "", err
 		}
@@ -608,7 +613,7 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 		return "", "", err
 	}
 	p.report.snapshotRefs = append([]string{}, cfg.FromRefs...)
-	ref, err = p.target.Put(ctx, RoleSnapshot, source)
+	ref, err = p.put(ctx, RoleSnapshot, source, scope.format)
 	return ref, cfg.SandboxRef, err
 }
 
@@ -626,7 +631,7 @@ func (p *Publisher) publishDisk(ctx context.Context, raw string, scope publishSc
 	if cached != "" {
 		return cached, nil
 	}
-	stream, _, err := p.open(ctx, raw, scope)
+	stream, child, err := p.open(ctx, raw, scope)
 	if err != nil {
 		return "", err
 	}
@@ -658,7 +663,7 @@ func (p *Publisher) publishDisk(ctx context.Context, raw string, scope publishSc
 			p.memoMu.Unlock()
 		}
 	}()
-	return p.target.Put(ctx, role, payload)
+	return p.put(ctx, role, payload, child.format)
 }
 
 func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope publishScope) (ref string, retErr error) {
@@ -729,10 +734,10 @@ func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope pu
 		if err != nil {
 			return "", err
 		}
-		ref, err := p.target.Put(ctx, RoleSnapshot, portable)
+		ref, err := p.put(ctx, RoleSnapshot, portable, child.format)
 		return ref, err
 	}
-	ref, err = p.target.Put(ctx, RoleSnapshot, root.FullStream)
+	ref, err = p.put(ctx, RoleSnapshot, root.FullStream, child.format)
 	return ref, err
 }
 
@@ -746,6 +751,7 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 		raw = ref.String()
 	}
 	if source := p.frozenSources[raw]; source != nil {
+		scope.format = source.(*preparedFrozenSource).format
 		return source, scope, nil
 	}
 	ref, err := manifest.ParseRef(raw)
@@ -766,6 +772,7 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 			return nil, scope, err
 		}
 		child := scope
+		child.format = ""
 		stream, err := readretry.Open(ctx, func() (fetch.Stream, error) {
 			if local, ok := fetcher.(*manifestbundle.ManifestFetcher); ok {
 				selected, err := local.SelectManifest(ctx, key)
@@ -773,6 +780,9 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 					return nil, err
 				}
 				scope.rememberSelection(raw, selected)
+				if selected.Reader != nil {
+					child.format = "bundle"
+				}
 				if selected.Reader != nil && selected.Ref != "" {
 					carrier, err := manifest.ParseBaseRef(selected.Ref)
 					if err != nil {
@@ -788,7 +798,14 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 					}
 					child.relativeDir = filepath.Dir(path)
 				}
-				return selected.OpenManifest(ctx, key)
+				selectedStream, err := selected.OpenManifest(ctx, key)
+				if err != nil {
+					return nil, err
+				}
+				if selected.Reader != nil {
+					selectedStream = carrier.Stream(selectedStream, carrier.Info{Format: "bundle", Exact: &carrier.ExactManifest{Reader: selected.Reader, Key: key}})
+				}
+				return selectedStream, nil
 			}
 			return fetcher.OpenManifest(ctx, key)
 		})
@@ -812,7 +829,9 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 		}
 		child := scope
 		child.relativeDir = filepath.Dir(opened.ResolvedPath())
+		child.format = "local"
 		if _, bundle := opened.RootManifestKey(); bundle {
+			child.format = "bundle"
 			child.fetcher = opened.ScopedFetcher()
 			child.carrier = scopedRef(raw, scope)
 			child.current = opened.BundleReader()

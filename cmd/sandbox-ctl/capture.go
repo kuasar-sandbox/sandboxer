@@ -87,6 +87,9 @@ func captureCommand(operation string, args []string) int {
 	default:
 		req.Type = ctl.TypeExportRequest
 	}
+	if checkpoint && !memory && explicit["mode"] {
+		return bad(errors.New("disk checkpoint does not accept a carrier mode"))
+	}
 	if !memory && explicit["no-wait-for-previous-memory-save"] {
 		return bad(errors.New("memory-save options require --snapshot=true"))
 	}

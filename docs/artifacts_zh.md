@@ -221,6 +221,8 @@ sandbox-ctl publish \
 
 匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
+`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用创建时的 mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
+
 <a id="reference-rewriting"></a>
 
 ### 引用改写与整链归并
@@ -804,7 +806,7 @@ freeze前完整校验，在目标目录尚未拥有依赖时物化，避免产�
 root carrier物化为`.image`;只有需要作为独立dependency保存的root/data writable layer物化为
 `.overlay`. 当前root writable top由Sandbox E payload承载,不生成第二份`.overlay`.
 
-单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；本地输出 Bundle 只包含新层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#延迟绑定与子目录挂载)。
+单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；目录输出继承既有私有载体，新生成 payload 才使用 mode；输出 Bundle 只包含需要发布的层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#延迟绑定与子目录挂载)。
 
 <a id="checkpoint-history"></a>
 
@@ -977,7 +979,7 @@ Fresh final固定`0644`. `tarstream.WriteTo`在唯一一次写入过程中检查
 
 当 Manifest Bundle 中选定的 E 已经具有可移植的磁盘引用时，发布沿用其既有 Manifest 身份。来源选择保持当前 Bundle、按序 refs、最后 remote 的优先级。远端 Manifest 引用原样保留，不获取其 payload。选中的命名 Bundle 保留在原位置：来源选择可能读取成员索引，但 location 发布不会仅为保留该绑定而验证或复制其 payload。Location target 验证本次实际复制的所选 Manifest，包括 recorded admission、physical keys 和 crypto domain，再按顺序精确复制同目录依赖 Bundle，最后发布 root `<key>.bundle`。每个共享 final 仍只写一次；复制后重新打开，验证 canonical Bundle/root 并与 source 逐字节比较，最后通过 target fd 再次严格验证复制的所选内容。将选中的 Bundle 上传到 Manifest store 时，仍读取并验证实际传输的物理对象。该路径不创建 `.snapshot`/`.sandbox` 替身，也不改写 Bundle 内的 `snapshot.cfg`。
 
-当选定的 E 仍含本地磁盘 Checkpoint 时，普通 `publish --to-ref-location` 会读取固定的 DIFF 版本，生成可移植的 E。每个新物化的磁盘依赖和 E 都以单根 Manifest Bundle 发布。对于 S，随后将捕获的内存和指向该 E 的引用写入 Snapshot Bundle。返回结果以 `file://<key>.bundle@manifest:<key>@location:<name>` 标识各自的根。已有具名位置的底盘保留原选择器。任一所需 Bundle 写入或校验失败时，发布返回错误。
+当选定的 E 仍含本地磁盘 Checkpoint 时，发布读取固定的 DIFF 版本，按 `--mode` 生成可移植的磁盘 payload：目录输出使用对应角色的 tarstream 或 Manifest Bundle，Store 输出直接使用 Manifest/Chunks。选定的 S 保留实际内存载体，只将 `sandbox_ref` 改为已发布的 E。已有具名位置的底盘保留原选择器。所需写入及重开验证完成后，发布才返回根引用。
 
 Final path在write完成前会短暂可见. 正常consumer只能使用publisher成功返回的root ref;publisher仍按dependencies first、root last顺序发布. Concurrent publisher遇到partial final时重新打开并做有限、context-aware exponential-backoff验证;若writer在窗口内完成则复用. bounded retry后仍不完整或invalid时fail closed并提示显式cleanup/repair,不会删除unknown owner的path. Symlink、directory、FIFO和其他non-regular final同样拒绝且不删除. Publisher只在自身`O_EXCL`成功且path仍指向所记录inode时清理自己的失败写入;abandoned unknown final由显式cleanup/GC处理.
 

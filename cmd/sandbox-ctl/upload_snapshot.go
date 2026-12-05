@@ -37,6 +37,7 @@ func publishArtifactCmd(command string, args []string) int {
 	manifestPath := fs.String("manifest-config", "", "storage configuration")
 	toLocation := fs.String("to-ref-location", "", "named target: name=file:///absolute/path")
 	output := fs.String("output", "", "anonymous output directory")
+	mode := fs.String("mode", "local", "new directory payload carrier: local|bundle; existing artifacts retain their format")
 	sourceDir := fs.String("source-dir", "", "trusted directory for relative source references")
 	diskName := fs.String("disk", "", "select one named data disk from E/S")
 	from := fs.String("from", "", "assemble E from a flattened image")
@@ -55,6 +56,9 @@ func publishArtifactCmd(command string, args []string) int {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	bad := func(e error) int { fmt.Fprintln(os.Stderr, e); return 2 }
+	if *mode != "local" && *mode != "bundle" {
+		return bad(errors.New("publish mode must be local or bundle"))
+	}
 	if explicit["disk"] && *diskName == "" {
 		return bad(errors.New("publish disk name cannot be empty"))
 	}
@@ -146,7 +150,7 @@ func publishArtifactCmd(command string, args []string) int {
 	ctx, cancel := commandContext()
 	defer cancel()
 	if input.Disk != nil || input.DiskName != "" || strings.HasSuffix(input.Reference, ".disk-checkpoint") {
-		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Source: input, Target: target, RefLocations: locations})
+		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Mode: *mode, Source: input, Target: target, RefLocations: locations})
 		e = errors.Join(e, storage.Close())
 		if e == nil {
 			report, re := result.Report()
@@ -174,6 +178,13 @@ func publishArtifactCmd(command string, args []string) int {
 		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
 		return 1
 	}
+	configured, err := publisher.WithMode(*mode)
+	if err != nil {
+		_ = publisher.Close()
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	publisher = configured
 	var result artifact.PublishResult
 	if *from != "" {
 		result, err = publishAssembly(ctx, publisher, storage, *from, *configPaths, locations)

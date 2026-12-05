@@ -141,13 +141,13 @@ func testExportDiskMaterializesOnlyPrivateLayers(t *testing.T, named bool) {
 	requireDiskIO(t, err)
 	path, err := locations.ResolveFile(base, output)
 	requireDiskIO(t, err)
-	if filepath.Dir(path) != output || base.DigestScheme != "manifest" || named && base.Location != "output" {
+	if filepath.Dir(path) != output || filepath.Ext(base.Path) != ".overlay" || named && base.Location != "output" {
 		t.Fatalf("new top was not published to the selected output: %s", disk.Base)
 	}
 	files, err := os.ReadDir(output)
 	requireDiskIO(t, err)
 	if len(files) != 1 {
-		t.Fatalf("materialized %d files, want only the private top Bundle", len(files))
+		t.Fatalf("materialized %d files, want only the inherited private top tarstream", len(files))
 	}
 	requireDiskIO(t, os.RemoveAll(sourceDir))
 	got := readExportedDisk(t, storage, disk, output, locations)

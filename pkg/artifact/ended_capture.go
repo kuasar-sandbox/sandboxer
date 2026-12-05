@@ -165,7 +165,16 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 		return out, err
 	}
 	defer func() { retErr = errors.Join(retErr, sink.Close()) }()
-	p := newPublisher(s, locations, endedSandboxSink{sink}, nil).operation()
+	dependencies, err := NewDirectoryPublisher(s, req.Target.Directory, locations, nil)
+	if err != nil {
+		return out, err
+	}
+	defer func() { retErr = errors.Join(retErr, dependencies.Close()) }()
+	dependencies, err = dependencies.WithMode(req.Target.Mode)
+	if err != nil {
+		return out, err
+	}
+	p := newPublisher(s, locations, endedSandboxSink{ArtifactSink: sink, inherited: dependencies}, nil).operation()
 	scope := publishScope{relativeDir: owner.Directory, fetcher: s.Fetcher()}
 	cfg, err = cfg.Clone()
 	if err != nil {
@@ -215,10 +224,12 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 	return out, out.Sandbox.ValidateCapture(RoleSandbox)
 }
 
-// endedSandboxSink sends all selected dependencies to the same capture. A
-// Bundle returns internal manifest refs for its members, then exposes the
-// committed file and root selector to the caller.
-type endedSandboxSink struct{ snapshot.ArtifactSink }
+// endedSandboxSink commits new streams through the ordinary capture receiver.
+// Existing leaves use independent directory publication through Publisher.put.
+type endedSandboxSink struct {
+	snapshot.ArtifactSink
+	inherited *Publisher
+}
 
 func (s endedSandboxSink) Put(ctx context.Context, role LogicalRole, src sparse.Source) (string, error) {
 	switch role {
