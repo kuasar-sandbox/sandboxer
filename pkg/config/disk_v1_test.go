@@ -38,3 +38,29 @@ func TestDiskV1StrictSourceAndIdentity(t *testing.T) {
 		t.Fatal("parent not included in identity")
 	}
 }
+
+func TestBindDiskResolvesFrozenBasenamesOnlyWithDescriptorContext(t *testing.T) {
+	digest := "@digest:" + strings.Repeat("1", 64)
+	raw := []byte(`{"kind":"disk","version":1,"base":"file://top.overlay` + digest + `","base_from_refs":["file://parent.overlay` + digest + `"]}`)
+	dir := t.TempDir()
+	got, err := ParseBindDisk(raw, dir)
+	if err != nil || got.Base != "file://"+dir+"/top.overlay"+digest || len(got.BaseFromRefs) != 1 || got.BaseFromRefs[0] != "file://"+dir+"/parent.overlay"+digest {
+		t.Fatalf("resolved %+v: %v", got, err)
+	}
+	if _, err := ParseBindDisk(raw, ""); err == nil {
+		t.Fatal("accepted relative refs on stdin")
+	}
+	for _, path := range []string{".", "..", "nested/top.overlay", "../top.overlay"} {
+		if _, err := ParseBindDisk([]byte(strings.Replace(string(raw), "top.overlay", path, 1)), dir); err == nil {
+			t.Fatalf("accepted non-basename descriptor path %q", path)
+		}
+	}
+
+	for _, spec := range []string{`{"kind":"disk","version":1,"size":33554432}`, `{"kind":"disk","version":1,"diff_template":"file:///template"}`, `{"kind":"disk","version":1,"base":"file:///legacy-absolute"}`} {
+		got, err := ParseBindDisk([]byte(spec), dir)
+		var want DiskV1
+		if e := json.Unmarshal([]byte(spec), &want); e != nil || err != nil || got.Identity() != want.Identity() {
+			t.Fatalf("creation %s: got %+v vs %+v: %v %v", spec, got, want, err, e)
+		}
+	}
+}

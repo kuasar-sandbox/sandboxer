@@ -116,7 +116,7 @@ func TestEndedExportInheritsParentCarrier(t *testing.T) {
 				result, err := st.ExportEnded(t.Context(), EndedCaptureRequest{Directory: f.dir, RunID: run.RunID, Target: LocalCaptureTarget{Directory: output, Mode: mode}})
 				requireDiskIO(t, err)
 				p := modePublisher(t, st, output, "", mode)
-				opened, _ := modeOpen(t, p, output, result.Sandbox.Ref, mode)
+				opened, _ := modeOpen(t, p, output, result.Sandbox.SandboxRef, mode)
 				root, err := sandboxfile.Open(t.Context(), opened)
 				requireDiskIO(t, err)
 				if len(root.Portable.Boot.Root.BaseFromRefs) != 1 {

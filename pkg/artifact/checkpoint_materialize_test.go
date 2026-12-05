@@ -20,8 +20,8 @@ import (
 )
 
 func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
-	for _, external := range []bool{false, true} {
-		t.Run(map[bool]string{false: "contained", true: "external"}[external], func(t *testing.T) {
+	for _, layout := range []string{"contained", "external", "sibling"} {
+		t.Run(layout, func(t *testing.T) {
 			ctx := context.Background()
 			cfg, customerKey := sourceBundleConfig(manifestcrypto.LocalOff)
 			storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return customerKey, nil })
@@ -39,7 +39,7 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 				t.Fatal(err)
 			}
 			bundleDir := f.dir
-			if external {
+			if layout == "external" {
 				bundleDir = t.TempDir()
 			}
 			sink, err := snapshot.NewPlannedBundleSink(bundleDir, "bundle", cfg, storage.CustomerKeyFunc(), admission, nil, nil)
@@ -55,10 +55,13 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 				t.Fatal(err)
 			}
 			capturedE := e
-			if external {
+			switch layout {
+			case "external":
 				ref, _ := manifest.ParseRef(f.ref)
 				ref.Location = "source"
 				e = ref.String()
+			case "sibling":
+				e = f.ref
 			}
 			raw, err := snapshot.MarshalConfig(&snapshot.Config{Version: snapshot.SnapshotConfigVersion, SandboxRef: e})
 			if err != nil {
@@ -154,7 +157,7 @@ func TestCheckpointBundleSnapshotPublishesOrdinaryArtifacts(t *testing.T) {
 					if err := s.Close(); err != nil {
 						t.Fatal(err)
 					}
-					if !external {
+					if layout == "contained" {
 						// Select E directly, as a disk-only export does. The result must
 						// also agree with the E linked from the materialized Snapshot.
 						eKey, err := manifest.ParseKeyRef(capturedE)

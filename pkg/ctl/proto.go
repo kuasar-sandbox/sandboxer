@@ -112,6 +112,8 @@ type Response struct {
 	DiskPaths           []string `json:"disk_paths,omitempty"`
 	// DiskPath locates a bounded local DiskV1 result, keeping large graphs out
 	// of the control frame. DiskCheckpointPath is a managed source descriptor.
+	// CheckpointID identifies a successfully created managed capture (E/S or Disk).
+	CheckpointID       string                 `json:"checkpoint_id,omitempty"`
 	DiskPath           string                 `json:"disk_path,omitempty"`
 	DiskCheckpointPath string                 `json:"disk_checkpoint_path,omitempty"`
 	DropCachesResult   proto.DropCachesResult `json:"drop_caches_result,omitempty"`

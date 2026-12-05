@@ -47,13 +47,9 @@ func exportEndedState(stateDir, runID, disk, output, mode, manifestPath string, 
 	if result.Disk != nil {
 		err = json.NewEncoder(os.Stdout).Encode(result.Disk.Disk)
 	} else if jsonOutput {
-		var report artifact.CaptureReport
-		report, err = result.Sandbox.CaptureReport()
-		if err == nil {
-			err = json.NewEncoder(os.Stdout).Encode(report)
-		}
+		err = json.NewEncoder(os.Stdout).Encode(result.Sandbox)
 	} else {
-		fmt.Println(result.Sandbox.Ref)
+		_, err = fmt.Fprintln(os.Stdout, result.Sandbox.SandboxRef)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

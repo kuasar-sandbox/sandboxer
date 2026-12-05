@@ -208,9 +208,8 @@ to SandboxID; it must be one safe path component.
 export creates a runnable Sandbox E. Live export freezes the guest and all
 block backends but does not call Cloud Hypervisor's snapshot API or read RAM.
 It reuses the storage and ref-location bindings owned by the running process.
-Image-to-Sandbox-E assembly wraps one flattened EROFS image without starting a
-VM and accepts storage/ref-location flags; assembly --resume is invalid. In
-both modes --timeout=0 is unbounded.
+Live export uses --timeout=0 for an unbounded wait. To assemble a cold E
+from a flattened EROFS image, use publish --from IMG --config CONFIG.
 
 snapshot always captures memory execution state. At one freeze point it emits
 the current Sandbox E first and Snapshot S last; S points to E. Local output

@@ -78,6 +78,16 @@ type CurrentDiskSet struct {
 // a materialization or RunDir cannot destroy a dependency. No disk is created,
 // opened or awaited here: an interrupted initializer must fail offline Reset.
 func (s *ProcessStorage) RetainCurrentDisks(ctx context.Context, owner *diffstore.DirectoryOwner, run CurrentRun, cfg *config.PortableSandboxConfig, disks []CurrentDisk, locations config.RefLocations) error {
+	return s.retainCurrentDisks(ctx, owner, run, cfg, disks, locations, false)
+}
+
+// UpdateCurrentDisks commits an initialized run's new topology in one
+// replacement. An interrupted update must leave a complete old or new set.
+func (s *ProcessStorage) UpdateCurrentDisks(ctx context.Context, owner *diffstore.DirectoryOwner, run CurrentRun, cfg *config.PortableSandboxConfig, disks []CurrentDisk, locations config.RefLocations) error {
+	return s.retainCurrentDisks(ctx, owner, run, cfg, disks, locations, true)
+}
+
+func (s *ProcessStorage) retainCurrentDisks(ctx context.Context, owner *diffstore.DirectoryOwner, run CurrentRun, cfg *config.PortableSandboxConfig, disks []CurrentDisk, locations config.RefLocations, update bool) error {
 	if s == nil || owner == nil || owner.Identity == "" {
 		return errors.New("current disks require storage and directory ownership")
 	}
@@ -103,6 +113,30 @@ func (s *ProcessStorage) RetainCurrentDisks(ctx context.Context, owner *diffstor
 	set := CurrentDiskSet{Version: version, Run: run, DirectoryID: owner.Identity, Config: string(raw), Disks: disks, Locations: locations}
 	if _, err := set.validate(); err != nil {
 		return err
+	}
+	if update && version == 3 {
+		var previous CurrentDiskSet
+		if _, err := readCurrentJSON(filepath.Join(owner.Directory, currentDisksName), &previous); err != nil {
+			return err
+		}
+		if _, err := previous.validate(); err != nil {
+			return err
+		}
+		if previous.Run != run || previous.DirectoryID != owner.Identity || len(previous.Disks) != len(disks) {
+			return errors.New("current disk update owner or topology changed")
+		}
+		set.Disks = append([]CurrentDisk(nil), disks...)
+		for i, old := range previous.Disks {
+			if old.Format == "single" {
+				if old.Identity == "" || old.File != set.Disks[i].File || old.Name != set.Disks[i].Name {
+					return errors.New("initialized current writer is missing or changed")
+				}
+				set.Disks[i].Identity = old.Identity
+			}
+		}
+		if err := set.sealWriterIdentities(owner.Directory); err != nil {
+			return err
+		}
 	}
 	seen := map[string]bool{}
 	for _, dep := range portableDiskRefs(cfg) {
@@ -564,11 +598,18 @@ func (s *ProcessStorage) SealCurrentDisks(owner *diffstore.DirectoryOwner, run C
 	if _, err := set.validate(); err != nil {
 		return err
 	}
+	if err := set.sealWriterIdentities(owner.Directory); err != nil {
+		return err
+	}
+	return writeCurrentJSON(path, &set)
+}
+
+func (set *CurrentDiskSet) sealWriterIdentities(directory string) error {
 	for i, d := range set.Disks {
 		if d.Format != "single" {
 			continue
 		}
-		identity, err := currentFileIdentity(filepath.Join(owner.Directory, d.File))
+		identity, err := currentFileIdentity(filepath.Join(directory, d.File))
 		if err != nil {
 			return err
 		}
@@ -577,5 +618,5 @@ func (s *ProcessStorage) SealCurrentDisks(owner *diffstore.DirectoryOwner, run C
 		}
 		set.Disks[i].Identity = identity
 	}
-	return writeCurrentJSON(path, &set)
+	return nil
 }

@@ -237,3 +237,88 @@ func TestDiskCheckpointRejectsModeBeforeRuntimeIO(t *testing.T) {
 		}
 	}
 }
+
+func TestExplicitEmptyDiskCannotSelectWholeSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		args    []string
+	}{
+		{"publish", []string{"--disk=", "--skip-verify-ref=false", "missing.sandbox"}},
+		{"export", []string{"--path-id", "unused", "--disk=", "--output", "/unused"}},
+		{"checkpoint create", []string{"--path-id", "unused", "--checkpoint", "id", "--snapshot=true", "--disk="}},
+		{"checkpoint create", []string{"--path-id", "unused", "--checkpoint", "id", "--disk", "work", "--mode="}},
+	} {
+		code, out, errlog := captureInfoOutput(t, func() int {
+			if tc.command == "publish" {
+				return publishCmd(tc.args)
+			}
+			return captureCommand(tc.command, tc.args)
+		})
+		if code != 2 || out != "" {
+			t.Fatalf("%s %v: exit %d, stdout %q, stderr %q", tc.command, tc.args, code, out, errlog)
+		}
+	}
+}
+
+func TestManagedCaptureReportCarriesMatchingCheckpointID(t *testing.T) {
+	for _, role := range []artifact.LogicalRole{artifact.RoleSandbox, artifact.RoleSnapshot} {
+		r := ctl.Response{Type: ctl.TypeExportDone, CheckpointID: "cp", SandboxRef: "file://e.sandbox@digest:" + strings.Repeat("a", 64)}
+		if role == artifact.RoleSnapshot {
+			r.Type = ctl.TypeSnapshotDone
+			r.SnapshotRef = "file://s.snapshot@digest:" + strings.Repeat("b", 64)
+		}
+		code, raw, errlog := captureInfoOutput(t, func() int { return printCaptureJSON(r, role) })
+		if code != 0 {
+			t.Fatalf("write: %s", errlog)
+		}
+		report, err := artifact.DecodeCheckpointCaptureReport([]byte(raw), role, "cp")
+		if err != nil || report.SandboxRef != r.SandboxRef || report.SnapshotRef != r.SnapshotRef || report.RemovedRefs == nil {
+			t.Fatalf("managed report %s: %+v %v", raw, report, err)
+		}
+		if _, err := artifact.DecodeCheckpointCaptureReport([]byte(raw), role, "other"); err == nil {
+			t.Fatal("accepted another checkpoint")
+		}
+		if _, err := artifact.DecodeCaptureReport([]byte(raw), role); err == nil {
+			t.Fatal("ordinary capture accepted managed report")
+		}
+	}
+}
+
+func TestCheckpointCreateRejectsUnmatchedOwnerResult(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ctl-cp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Mkdir(filepath.Join(dir, "owner"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", filepath.Join(dir, "owner", "ctl.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	done := make(chan error, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.Close()
+		var req ctl.Request
+		if err = ctl.ReadMessage(c, &req); err == nil {
+			err = ctl.WriteMessage(c, ctl.Response{Type: ctl.TypeExportDone, CheckpointID: "another", DiskCheckpointPath: "/other/selected.disk-checkpoint"})
+		}
+		done <- err
+	}()
+	code, stdout, stderr := captureInfoOutput(t, func() int {
+		return captureCommand("checkpoint create", []string{"--run-root", dir, "--path-id", "owner", "--disk", "data", "--checkpoint", "expected", "--json"})
+	})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "checkpoint ID") {
+		t.Fatalf("mismatched result: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}

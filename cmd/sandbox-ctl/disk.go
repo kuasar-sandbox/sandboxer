@@ -60,9 +60,15 @@ func runDisk(args []string) error {
 	if name == "" || source == "" {
 		return errors.New("disk bind requires --disk and --disk-spec")
 	}
+	var directory string
 	file := os.Stdin
 	if source != "-" {
-		f, err := os.Open(source)
+		path, err := filepath.Abs(source)
+		if err != nil {
+			return err
+		}
+		directory = filepath.Dir(path)
+		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
@@ -76,8 +82,8 @@ func runDisk(args []string) error {
 	if len(b) > config.MaxPortableConfigBytes {
 		return errors.New("disk definition exceeds size limit")
 	}
-	var disk config.DiskV1
-	if err := json.Unmarshal(b, &disk); err != nil {
+	disk, err := config.ParseBindDisk(b, directory)
+	if err != nil {
 		return err
 	}
 	return ctl.BindDisk(ctx, path, ctl.BindDiskRequest{SlotName: name, Disk: disk, RefLocations: loc})

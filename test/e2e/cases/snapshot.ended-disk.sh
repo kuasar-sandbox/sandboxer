@@ -162,6 +162,18 @@ assert open(os.path.join(sys.argv[2],name), "rb").read(4) != b"PK" + bytes([3,4]
 PY
     start "$backend-ended-read" "$backend-ended-read-run" --config "$WORK/read.yaml" --from "$E"
     guest /bin/sh -c 'test "$(cat /work/value)" = ended'
+    published="$WORK/$backend-published-disk"
+    "$BIN/sandbox-ctl" publish --manifest-config "$WORK/manifest.yaml" --output "$published" \
+        --json "$WORK/$backend-live-local/"*.disk.json >"$OUT/$backend-published.json"
+    python3 - "$OUT/$backend-published.json" "$published/selection.disk.json" <<'PY_DISK'
+import json, pathlib, sys
+disk = json.loads(pathlib.Path(sys.argv[1]).read_text())["disk"]
+assert disk["base"].startswith("file://") and "/" not in disk["base"][7:], disk
+pathlib.Path(sys.argv[2]).write_text(json.dumps(disk))
+PY_DISK
+    (cd "$OUT" && "$BIN/sandbox-ctl" disk bind --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
+        --disk empty --disk-spec "$published/selection.disk.json")
+    guest /bin/sh -c 'test "$(cat /empty/value)" = before'
     stop
     S=$(resolve_capture "$OUT/$backend-snapshot.json" snapshotRef "$snapshot_dir")
     start "$backend-restored" "$backend-restored-run" --config "$WORK/host.yaml" --restore "$S"

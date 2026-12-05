@@ -188,6 +188,14 @@ func DataCoverage(source sparse.Source) sparse.Source {
 	return out
 }
 
+// RequiresTarstreamMemoryBudget reports whether the destination needs the
+// tarstream extent and index limits. A sink wrapper can forward this capability
+// without exposing its concrete writer. Manifest ingesters need neither limit.
+func RequiresTarstreamMemoryBudget(carrier any) bool {
+	c, ok := carrier.(interface{ TarstreamMemoryBudget() bool })
+	return ok && c.TarstreamMemoryBudget()
+}
+
 // BuildCaptureSource is exclusively for new capture artifacts. Equivalent
 // publication continues using BuildSourceWithDirty and never drops metadata.
 func BuildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Source, dirty, config, state, cfg []byte, coverage, values, proofCandidates sparse.Source, logf func(string, ...any)) (sparse.Source, MemoryStorage, error) {
@@ -197,7 +205,7 @@ func BuildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Sourc
 // The production entry point fixes both limits. Explicit internal limits let
 // carrier integration tests exercise full outputs at tractable payload sizes.
 func buildCaptureSource(ctx context.Context, sink ArtifactSink, mem sparse.Source, dirty, config, state, cfg []byte, coverage, values, proofCandidates sparse.Source, logf func(string, ...any), extentLimit, indexLimit uint64) (sparse.Source, MemoryStorage, error) {
-	_, tarstreamCarrier := sink.(*FileSink)
+	tarstreamCarrier := RequiresTarstreamMemoryBudget(sink)
 	return buildCaptureSourceForCarrier(ctx, tarstreamCarrier, mem, dirty, config, state, cfg, coverage, values, proofCandidates, logf, extentLimit, indexLimit)
 }
 

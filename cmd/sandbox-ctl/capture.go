@@ -58,6 +58,12 @@ func captureCommand(operation string, args []string) int {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	bad := func(err error) int { fmt.Fprintf(os.Stderr, "%s: %v\n", operation, err); return 2 }
+	if explicit["disk"] && disk == "" {
+		return bad(errors.New("disk name cannot be empty"))
+	}
+	if checkpoint && disk != "" && explicit["mode"] {
+		return bad(errors.New("single-disk checkpoint does not accept a carrier mode"))
+	}
 	if fs.NArg() != 0 || *timeout < 0 {
 		return bad(errors.New("unexpected arguments or negative timeout"))
 	}
@@ -155,7 +161,15 @@ func captureCommand(operation string, args []string) int {
 		}
 		return 1
 	}
+	if response.CheckpointID != req.CheckpointID {
+		fmt.Fprintln(os.Stderr, "capture: runtime returned a different checkpoint ID")
+		return 1
+	}
 	if disk != "" {
+		if response.Type != ctl.TypeExportDone {
+			fmt.Fprintln(os.Stderr, "capture: unexpected disk response")
+			return 1
+		}
 		if checkpoint {
 			if response.DiskCheckpointPath == "" {
 				fmt.Fprintln(os.Stderr, "missing disk checkpoint result")
@@ -165,7 +179,7 @@ func captureCommand(operation string, args []string) int {
 				err = json.NewEncoder(os.Stdout).Encode(struct {
 					CheckpointID string `json:"checkpointId"`
 					Source       string `json:"source"`
-				}{id, response.DiskCheckpointPath})
+				}{response.CheckpointID, response.DiskCheckpointPath})
 			} else {
 				_, err = fmt.Fprintln(os.Stdout, response.DiskCheckpointPath)
 			}

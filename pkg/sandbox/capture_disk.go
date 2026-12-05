@@ -32,7 +32,7 @@ func selectedCaptureDisk(opts RunOptions, disks []SnapDiskRef, name string) (int
 	}
 	return 0, fmt.Errorf("%w: %s", artifact.ErrDiskNotFound, name)
 }
-func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOptions, disks []SnapDiskRef) (func(context.Context) (*snapshot.SandboxOutput, error), []snapshot.DiskDiff, error) {
+func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOptions, disks []SnapDiskRef, receiver *artifact.LocalDiskCapture) (func(context.Context) (*snapshot.SandboxOutput, error), []snapshot.DiskDiff, error) {
 	i, err := selectedCaptureDisk(opts, disks, req.DiskName)
 	if err != nil {
 		return nil, nil, err
@@ -87,11 +87,6 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 	d := disks[i]
 	diff := snapshot.DiskDiff{Export: d.Export, SnapshotView: d.SnapshotView, WaitReady: d.WaitReady, WaitMaterialized: d.WaitMaterialized, CheckError: d.CheckError}
 	capture := func(ctx context.Context) (*snapshot.SandboxOutput, error) {
-		storage, err := artifact.NewProcessStorageWithLocalAccess(opts.ManifestCfg, opts.CustomerKeyFn, opts.LocalCodec, opts.LocalRequired, opts.Fetcher)
-		if err != nil {
-			return nil, err
-		}
-		defer storage.Close()
 		if req.CheckpointID != "" {
 			if opts.runtime == nil || opts.runtime.checkpointOwner == nil {
 				return nil, errors.New("single-disk checkpoint requires directory ownership")
@@ -102,11 +97,14 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 			if err := d.WaitMaterialized(ctx); err != nil {
 				return nil, errors.Join(err, d.DeleteCheckpoint(context.Background(), req.CheckpointID))
 			}
-			path, err := artifact.WriteDiskCheckpoint(opts.runtime.checkpointOwner, opts.CurrentRun, opts.SandboxID, req.CheckpointID, d.DiffID, d.Size, disk, opts.RefLocations)
+			path, err := artifact.WriteDiskCheckpointContext(ctx, opts.runtime.checkpointOwner, opts.CurrentRun, opts.SandboxID, req.CheckpointID, d.DiffID, d.Size, disk, opts.RefLocations)
 			// Once descriptor publication is attempted, preserve the version even if
 			// the filesystem's final response is uncertain.
 			if err != nil {
-				return &snapshot.SandboxOutput{Committed: true, DiskCheckpointPath: path}, errors.Join(snapshot.ErrCaptureCommitted, err)
+				if errors.Is(err, snapshot.ErrCaptureCommitted) {
+					return &snapshot.SandboxOutput{Committed: true, DiskCheckpointPath: path}, err
+				}
+				return nil, errors.Join(err, d.DeleteCheckpoint(context.Background(), req.CheckpointID))
 			}
 			return &snapshot.SandboxOutput{Committed: true, DiskCheckpointPath: path}, nil
 		}
@@ -115,7 +113,7 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 			return nil, err
 		}
 		defer view.Close()
-		result, err := storage.CaptureDisk(ctx, artifact.DiskCaptureSource{Upper: view, Disk: disk, Directory: parent, RefLocations: opts.RefLocations}, artifact.LocalCaptureTarget{Directory: req.OutDir, Mode: req.Mode})
+		result, err := receiver.Capture(ctx, artifact.DiskCaptureSource{Upper: view, Disk: disk, Directory: parent, RefLocations: opts.RefLocations})
 		if err != nil {
 			return nil, err
 		}

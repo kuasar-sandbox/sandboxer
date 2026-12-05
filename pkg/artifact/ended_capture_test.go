@@ -13,6 +13,7 @@ import (
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
 func TestEndedDiskUsesExactActiveStateWithoutCreatingVersion(t *testing.T) {
@@ -63,6 +64,57 @@ func TestEndedDiskUsesExactActiveStateWithoutCreatingVersion(t *testing.T) {
 		}
 	}
 }
+func TestEndedSandboxUsesLocalReceiverAndCaptureReport(t *testing.T) {
+	ctx := context.Background()
+	f, _, run := retainedCurrentFixture(t)
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+	requireDiskIO(t, err)
+	defer storage.Close()
+
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) {
+			output := t.TempDir()
+			result, err := storage.ExportEnded(ctx, EndedCaptureRequest{
+				Directory: f.dir, RunID: run.RunID, Target: LocalCaptureTarget{Directory: output, Mode: mode},
+			})
+			requireDiskIO(t, err)
+			requireDiskIO(t, result.Sandbox.ValidateCapture(RoleSandbox))
+			if result.Sandbox.RemovedRefs == nil || result.Disk != nil {
+				t.Fatalf("expected a roots-only Sandbox capture: %+v", result)
+			}
+			ref, err := manifest.ParseRef(result.Sandbox.SandboxRef)
+			requireDiskIO(t, err)
+			alias, err := os.Readlink(filepath.Join(output, run.SandboxID+".sandbox"))
+			requireDiskIO(t, err)
+			if alias != ref.Path {
+				t.Fatalf("local alias %q does not name the captured root %q", alias, ref.Path)
+			}
+			reader := newPublisher(storage, nil, nil, nil)
+			stream, scope, err := reader.open(ctx, result.Sandbox.SandboxRef, publishScope{relativeDir: output})
+			requireDiskIO(t, err)
+			root, err := sandboxfile.Open(ctx, stream)
+			requireDiskIO(t, err)
+			defer root.Close()
+			disk, _, err := reader.open(ctx, root.Portable.Boot.Disks[0].Base, scope)
+			requireDiskIO(t, err)
+			payload, err := readPublishSource(ctx, disk)
+			requireDiskIO(t, err)
+			requireDiskIO(t, disk.Close())
+			if !bytes.Equal(payload[:4096], bytes.Repeat([]byte{11}, 4096)) {
+				t.Fatal("captured E lost the final disk state")
+			}
+			if mode == "bundle" {
+				files, err := os.ReadDir(output)
+				requireDiskIO(t, err)
+				if ref.DigestScheme != "manifest" || len(files) != 2 {
+					t.Fatalf("ordinary Bundle export should contain one Bundle and its alias, got %v", files)
+				}
+			}
+		})
+	}
+}
+
 func TestEndedOrdinaryWritersRequireInitializedIdentity(t *testing.T) {
 	fixture := newDiffCheckpointFixture(t)
 	ctx := context.Background()

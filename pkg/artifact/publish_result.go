@@ -39,6 +39,12 @@ type CaptureReport struct {
 	RemovedRefs []string `json:"removedRefs"`
 }
 
+// CheckpointCaptureReport identifies a managed E or paired E/S created by the owner.
+type CheckpointCaptureReport struct {
+	CaptureReport
+	CheckpointID string `json:"checkpointId"`
+}
+
 func (r CaptureReport) ValidateCapture(role LogicalRole) error {
 	return (PublishReport{SnapshotRef: r.SnapshotRef, SandboxRef: r.SandboxRef, RemovedRefs: r.RemovedRefs}).ValidateCapture(role)
 }
@@ -345,6 +351,29 @@ func DecodeCaptureReport(data []byte, role LogicalRole) (PublishReport, error) {
 	if err != nil {
 		return PublishReport{}, err
 	}
+	return decodeCaptureFields(fields, role)
+}
+
+// DecodeCheckpointCaptureReport verifies the response belongs to this creation
+// before its frozen roots can be registered by the caller.
+func DecodeCheckpointCaptureReport(data []byte, role LogicalRole, expectedID string) (CaptureReport, error) {
+	fields, err := decodeReportFields(data)
+	if err != nil {
+		return CaptureReport{}, err
+	}
+	var id string
+	if err := json.Unmarshal(fields["checkpointId"], &id); err != nil || id == "" || id != expectedID {
+		return CaptureReport{}, errors.New("checkpoint capture: missing or mismatched checkpointId")
+	}
+	delete(fields, "checkpointId")
+	report, err := decodeCaptureFields(fields, role)
+	if err != nil {
+		return CaptureReport{}, err
+	}
+	return CaptureReport{SandboxRef: report.SandboxRef, SnapshotRef: report.SnapshotRef, RemovedRefs: report.RemovedRefs}, nil
+}
+
+func decodeCaptureFields(fields map[string]json.RawMessage, role LogicalRole) (PublishReport, error) {
 	out, err := decodeLegacyReport(fields, role, true)
 	if err == nil {
 		err = out.ValidateCapture(role)

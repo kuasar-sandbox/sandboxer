@@ -695,7 +695,7 @@ Read the frozen source from the first command's JSON `snapshotRef`; `sandboxRef`
 
 `--drop-caches` and `--merge-ref` apply only to memory capture. `merge-ref=false` keeps the current working set, necessary explicit Zero, and eligible history as a separate layer; the default true merges eligible history. Disk compaction is independent. PathID selects the control socket; providing SandboxID as well does not add an identity consistency check.
 
-Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the owner-derived directory. A memory checkpoint requires a retained frozen-memory holder and, when managed, a retirement permit. Unsupported instances fail before quiesce without synchronous fallback; memory checkpoints cannot resume. Temporary Builder phases use ordinary snapshot.
+Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the owner-derived directory. A memory checkpoint requires a retained frozen-memory holder and, when managed, a retirement permit. Unsupported instances fail before quiesce without synchronous fallback; memory checkpoints cannot resume. Temporary Builder phases use ordinary snapshot. The JSON result identifies the creation with `checkpointId` alongside its cold root and, for memory checkpoints, its snapshot root.
 
 <a id="checkpoint-memory-save"></a>
 
@@ -994,7 +994,7 @@ actual cgroup files, checks that the ctl process is outside that cgroup, and
 verifies usage remains off and the reads do not modify resource controls.
 Freezing belongs only to the test; the production reader does not freeze VMs.
 
-Responses do not echo secret values. Remote Manifest uploads may take a long time. For local snapshot/live export, CLI `--timeout=0` leaves the ctl connection without a deadline; a positive value bounds that client's wait. Neither value sets a server-side deadline field in the wire request. Server lifecycle contexts still govern cancellable I/O, and callers must not interpret a timed-out CLI as proof that no artifact was committed. Image-to-Sandbox-E assembly instead applies a positive timeout to its own operation context ([`sandbox-ctl export`](#export)).
+Responses do not echo secret values. Remote Manifest uploads may take a long time. For local snapshot/live export, CLI `--timeout=0` leaves the ctl connection without a deadline; a positive value bounds that client's wait. Neither value sets a server-side deadline field in the wire request. Server lifecycle contexts still govern cancellable I/O, and callers must not interpret a timed-out CLI as proof that no artifact was committed. Offline image assembly uses `publish --from IMG --config CONFIG`.
 
 <a id="sdk-validation"></a>
 

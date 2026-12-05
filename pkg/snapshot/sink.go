@@ -143,6 +143,9 @@ func (s *FileSink) CommitSnapshot(ctx context.Context, _, path string) error {
 
 func (*FileSink) Close() error { return nil }
 
+// TarstreamMemoryBudget identifies the index limits used by this local receiver.
+func (*FileSink) TarstreamMemoryBudget() bool { return true }
+
 func (s *FileSink) commitAlias(ctx context.Context, role, path string) error {
 	return commitArtifactAlias(ctx, s.outDir, s.sandboxID, role, path)
 }

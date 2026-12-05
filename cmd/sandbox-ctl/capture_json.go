@@ -26,7 +26,11 @@ func printCaptureJSON(resp ctl.Response, role artifact.LogicalRole) int {
 		err = report.ValidateCapture(role)
 	}
 	if err == nil {
-		err = json.NewEncoder(os.Stdout).Encode(report)
+		var result any = report
+		if resp.CheckpointID != "" {
+			result = artifact.CheckpointCaptureReport{CaptureReport: report, CheckpointID: resp.CheckpointID}
+		}
+		err = json.NewEncoder(os.Stdout).Encode(result)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "capture: invalid runtime result: %v\n", err)

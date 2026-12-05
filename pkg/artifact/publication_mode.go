@@ -63,6 +63,9 @@ func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Sou
 	if inherited == "" {
 		inherited = carrier.Of(source).Format
 	}
+	if target, ok := p.target.(endedSandboxSink); ok && role != RoleSandbox && inherited != "" {
+		return target.inherited.put(ctx, role, source, inherited)
+	}
 	if target, ok := p.target.(*manifestPublishTarget); ok {
 		if exact := carrier.Of(source).Exact; exact != nil {
 			cfg := p.storage.ManifestConfig()

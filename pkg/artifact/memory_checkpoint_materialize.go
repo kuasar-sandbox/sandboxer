@@ -28,8 +28,7 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 			retErr = errors.Join(retErr, cleanup())
 		}
 	}()
-	_, tarstreamCarrier := p.target.(*locationPublishTarget)
-	tarstreamCarrier = tarstreamCarrier && p.outputFormat(inherited) == "local"
+	tarstreamCarrier := snapshot.RequiresTarstreamMemoryBudget(p.target) && p.outputFormat(inherited) == "local"
 	mem, dirty := root.Memory, []byte(nil)
 	coverage, values := sparse.Source(local.Top), sparse.Source(local.Top)
 	if local.HistoryFull != nil {
