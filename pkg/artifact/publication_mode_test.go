@@ -371,7 +371,7 @@ func TestDiskPublicationExtractedPayloadInheritsCarrier(t *testing.T) {
 				for _, named := range []bool{false, true} {
 					t.Run(fmt.Sprintf("parent-%s/mode-%s/snapshot-%t/named-%t", parentMode, mode, snapshotRoot, named), func(t *testing.T) {
 						st := modeStorage(t)
-						input, output := t.TempDir(), t.TempDir()
+						input, output := t.TempDir(), filepath.Join(t.TempDir(), "missing", "disk-export")
 						body, _ := publishPortable(t, "")
 						want := bytes.Repeat([]byte{0x31}, 8192)
 						parentSource, err := sandboxfile.BuildSource(publishSource(t, want), nil, body)

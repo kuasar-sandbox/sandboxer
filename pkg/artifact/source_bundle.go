@@ -257,6 +257,9 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 		}
 		return nil
 	}
+	if err := ensurePublishDirectory(t.directory); err != nil {
+		return nil, err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
