@@ -260,6 +260,8 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	format := child.format
 	if memory.automatic {
 		format = ""
+	} else if memory.target != nil {
+		format = memory.target.scope.format
 	}
 	ref, err := plan.p.put(ctx, RoleSnapshot, source, format)
 	if err != nil {
@@ -660,8 +662,13 @@ func (p *publicationRewrite) emitSandbox(ctx context.Context, e *sandboxRewrite)
 	p.p.sandboxGroup(e.cfg)
 	format := e.scope.format
 	for _, chain := range e.chains {
-		if chain.embedded && chain.automatic {
+		if !chain.embedded {
+			continue
+		}
+		if chain.automatic {
 			format = ""
+		} else if chain.target != nil {
+			format = chain.target.scope.format
 		}
 	}
 	ref, err := p.p.put(ctx, RoleSandbox, source, format)

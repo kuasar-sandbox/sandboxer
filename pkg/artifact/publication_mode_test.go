@@ -517,3 +517,103 @@ func TestBorrowedBundleUsesExplicitStoreConfiguration(t *testing.T) {
 		})
 	}
 }
+
+// An explicit reduction reuses the selected target's existing payload. Its
+// carrier follows that target, independently of the original root and mode.
+func TestPublicationExplicitReductionInheritsPayloadCarrier(t *testing.T) {
+	for _, memory := range []bool{false, true} {
+		for _, rootMode := range []string{"local", "bundle"} {
+			targetMode := "bundle"
+			if rootMode == "bundle" {
+				targetMode = "local"
+			}
+			for _, mode := range []string{"local", "bundle"} {
+				for _, skip := range []bool{false, true} {
+					for _, named := range []bool{false, true} {
+						t.Run(fmt.Sprintf("memory-%t/root-%s/target-%s/mode-%s/skip-%t/named-%t", memory, rootMode, targetMode, mode, skip, named), func(t *testing.T) {
+							st := modeStorage(t)
+							input, output := t.TempDir(), t.TempDir()
+							lowerBytes := bytes.Repeat([]byte{0x31}, 8192)
+							upperBytes := bytes.Repeat([]byte{0x42}, 8192)
+							want := append([]byte(nil), upperBytes...)
+							copy(want[4096:], lowerBytes[4096:])
+							upper := rewriteSparse(t, upperBytes, sparse.Extent{Offset: 4096, Size: 4096})
+							var original string
+							if memory {
+								body, _ := publishPortable(t, "")
+								eSource, err := sandboxfile.BuildSource(publishSource(t, lowerBytes), nil, body)
+								requireDiskIO(t, err)
+								e := modeSource(t, st, input, rootMode, RoleSandbox, eSource)
+								makeSnapshot := func(payload sparse.Source, parents []string) string {
+									cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: e, FromRefs: parents})
+									requireDiskIO(t, err)
+									source, err := snapshotfile.BuildSource(payload, []byte(`{"fixture":true}`), []byte(`{"ticks":42}`), cfg)
+									requireDiskIO(t, err)
+									return modeSource(t, st, input, rootMode, RoleSnapshot, source)
+								}
+								lower := makeSnapshot(publishSource(t, lowerBytes), nil)
+								original = makeSnapshot(upper, []string{lower})
+							} else {
+								lower := modeSource(t, st, input, rootMode, RoleOverlay, publishSource(t, lowerBytes))
+								body, _ := publishPortable(t, lower)
+								source, err := sandboxfile.BuildSource(upper, nil, body)
+								requireDiskIO(t, err)
+								original = modeSource(t, st, input, rootMode, RoleSandbox, source)
+							}
+							target := modeSource(t, st, input, targetMode, RoleOverlay, publishSource(t, want))
+							absolute := func(raw string) string {
+								ref, err := manifest.ParseRef(raw)
+								requireDiskIO(t, err)
+								ref.Path = filepath.Join(input, ref.Path)
+								return ref.String()
+							}
+							location := ""
+							if named {
+								location = "published"
+							}
+							p := modePublisher(t, st, output, location, mode)
+							p.locations = config.RefLocations{"published": output}
+							rootRef := absolute(original)
+							result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: rootRef}, RewriteOptions{Reductions: []RefReduction{{Top: rootRef, Target: absolute(target)}}, SkipVerify: skip})
+							requireDiskIO(t, err)
+							report, err := result.Report()
+							requireDiskIO(t, err)
+							if len(report.RemovedRefs) != 0 {
+								t.Fatalf("local inputs entered removedRefs: %+v", report)
+							}
+							requireDiskIO(t, os.RemoveAll(input))
+							opened, _ := modeOpen(t, p, output, result.Ref, targetMode)
+							var payload sparse.Source
+							if memory {
+								root, err := snapshotfile.Open(t.Context(), opened)
+								requireDiskIO(t, err)
+								defer root.Close()
+								cfg, err := snapshot.ParseConfig(root.SnapshotConfig)
+								requireDiskIO(t, err)
+								if len(cfg.FromRefs) != 0 || cfg.SandboxRef != result.SandboxRef || string(root.StateJSON) != `{"ticks":42}` || string(root.ConfigJSON) != `{"fixture":true}` {
+									t.Fatalf("snapshot state or references changed: %+v", cfg)
+								}
+								e, _ := modeOpen(t, p, output, result.SandboxRef, rootMode)
+								requireDiskIO(t, e.Close())
+								payload = root.Memory
+							} else {
+								root, err := sandboxfile.Open(t.Context(), opened)
+								requireDiskIO(t, err)
+								defer root.Close()
+								if len(root.Portable.Boot.Root.BaseFromRefs) != 0 {
+									t.Fatal("explicit reduction kept parents")
+								}
+								payload = root.Payload
+							}
+							got, err := readPublishSource(t.Context(), payload)
+							requireDiskIO(t, err)
+							if !bytes.Equal(got, want) {
+								t.Fatal("explicit reduction changed payload bytes")
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
