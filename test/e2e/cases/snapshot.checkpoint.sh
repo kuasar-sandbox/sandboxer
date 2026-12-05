@@ -7,6 +7,7 @@ set -euo pipefail
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
 source "$E2E_LIB/sandboxer/tarstream.sh"
 source "$E2E_LIB/sandboxer/case_timing.sh"
+export PYTHONPATH="$E2E_LIB/sandboxer${PYTHONPATH:+:$PYTHONPATH}"
 : "${E2E_WORKSPACE:?E2E_WORKSPACE is required}"
 : "${WORK:?WORK is required}"
 : "${OUT:?OUT is required}"
@@ -143,7 +144,8 @@ check_exported_trim() {
     local artifact=$1 label=$2
     "$BIN/sandbox-ctl" info --json "$artifact" >"$OUT/$label.info.json"
     python3 - "$artifact" "$OUT/$label.info.json" "$OUT/trim-seed.json" >"$OUT/$label.payload.json" <<'PY'
-import json, pathlib, struct, sys, tarfile, zlib
+import json, pathlib, struct, sys, zlib
+from checkpoint_tar import open_carrier
 artifact = pathlib.Path(sys.argv[1])
 config = json.load(open(sys.argv[2]))
 position = json.load(open(sys.argv[3]))
@@ -155,7 +157,7 @@ assert disk.get('Overlay') is None, disk
 for layer, ref in enumerate([disk['Base']] + (disk.get('BaseFromRefs') or [])):
     name = ref.removeprefix('file://').split('@', 1)[0]
     assert name == pathlib.Path(name).name, ref
-    with tarfile.open(artifact.parent / name) as carrier:
+    with open_carrier(artifact.parent / name) as carrier:
         members = carrier.getmembers()
         bitmaps = [m for m in members if m.name == '.kuasar.presence.v1']
         payloads = [m for m in members if m.isfile() and not m.name.startswith('.kuasar.')]
@@ -210,8 +212,9 @@ PY
 }
 assert_checkpoint() {
     python3 - "$1" "$2" <<'PY'
-import json, sys, tarfile, zipfile
-with tarfile.open(sys.argv[1]) as carrier:
+import json, sys, zipfile
+from checkpoint_tar import open_carrier
+with open_carrier(sys.argv[1]) as carrier:
     payloads = [m for m in carrier if m.isfile() and not m.name.startswith('.kuasar.')]
     assert len(payloads) == 1, payloads
     payloads[0].size = int(payloads[0].pax_headers.get('GNU.sparse.realsize', payloads[0].size))
@@ -325,8 +328,9 @@ guest /bin/sh -c 'sha256sum /checkpoint-payload /scratch/checkpoint-payload /dat
     --output "$WORK/ordinary" >"$OUT/ordinary.log" 2>&1
 check_exported_trim "$WORK/ordinary/$SID.sandbox" ordinary-trim
 python3 - "$WORK/ordinary/$SID.sandbox" <<'PY'
-import sys, tarfile, zipfile
-with tarfile.open(sys.argv[1]) as carrier:
+import sys, zipfile
+from checkpoint_tar import open_carrier
+with open_carrier(sys.argv[1]) as carrier:
     payloads = [m for m in carrier if m.isfile() and not m.name.startswith('.kuasar.')]
     assert len(payloads) == 1, payloads
     # Python tarfile may reapply packed PAX size after decoding the GNU sparse map.
@@ -449,9 +453,10 @@ finish_capture
 E_C="$(capture_path historical-c sandbox "$CP_DIR")"
 assert_checkpoint "$E_C" historical-c
 python3 - "$E_B" "$E_C" <<'PY'
-import json, sys, tarfile, zipfile
+import json, sys, zipfile
+from checkpoint_tar import open_carrier
 def ids(p):
-    with tarfile.open(p) as carrier:
+    with open_carrier(p) as carrier:
         payloads = [m for m in carrier if m.isfile() and not m.name.startswith('.kuasar.')]
         assert len(payloads) == 1, payloads
         payloads[0].size = int(payloads[0].pax_headers.get('GNU.sparse.realsize', payloads[0].size))
