@@ -54,8 +54,11 @@ mkdir -p "$ASSEMBLY_OUT"
 ASSEMBLY_E="$ASSEMBLY_OUT/assembly.sandbox"
 [ -L "$ASSEMBLY_E" ] || e2e_fail "assembled Sandbox E alias was not committed"
 python3 - "$ASSEMBLY_E" <<'PY_FORMAT'
-import sys, zipfile
-assert not zipfile.is_zipfile(sys.argv[1]), "metadata-only assembly changed tarstream input to Bundle"
+import sys
+# The tarstream payload itself contains a config ZIP; inspect the outer carrier.
+with open(sys.argv[1], "rb") as artifact:
+    magic = artifact.read(4)
+assert magic != b"PK" + bytes([3, 4]), "metadata-only assembly changed tarstream input to Bundle"
 PY_FORMAT
 "$BIN/sandbox-ctl" info --json "$ASSEMBLY_E" >"$WORK/assembly.json"
 python3 - "$WORK/assembly.json" <<'PY'
