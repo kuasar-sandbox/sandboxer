@@ -198,6 +198,51 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	for _, mode := range []string{"local", "bundle", "store"} {
+		t.Run("selected-disk-retained-"+mode, func(t *testing.T) {
+			size := int64(8192)
+			parent := retainedPortable.Boot.Root.BaseFromRefs[0]
+			// Two readers of the retained layer must both close before its owner.
+			disk := DiskV1{Kind: "disk", Version: 1, Size: &size, Base: parent, BaseFromRefs: []string{parent}}
+			directory := t.TempDir()
+			target := PublicationTarget{Kind: PublicationDirectory, Directory: directory}
+			locations := config.RefLocations{}
+			publishStorage := storage
+			outputMode := mode
+			if mode == "bundle" {
+				target.Location = "output"
+				locations[target.Location] = directory
+			}
+			if mode == "store" {
+				storeConfig, _ := manifestPublisherFixture(t)
+				storeConfig.Manifest.Key = cfg.Manifest.Key
+				publishStorage, err = NewProcessStorageWithCustomerKey(storeConfig, func() ([32]byte, error) { return key, nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer publishStorage.Close()
+				target = PublicationTarget{Kind: PublicationStore}
+				outputMode = ""
+			}
+			result, err := publishStorage.PublishDisk(ctx, PublishDiskRequest{Mode: outputMode,
+				Source: FrozenPublishSource{Disk: &disk, Directory: retained}, Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(result.Disk.Base, "live://") || !bytes.Equal(readExportedDisk(t, publishStorage, result.Disk, directory, locations), bytes.Repeat([]byte{0x5b}, int(size))) {
+				t.Fatal("ordinary publication did not materialize the retained Live layer")
+			}
+		})
+	}
+	t.Run("selected-disk-retained-error-cleanup", func(t *testing.T) {
+		size := int64(4096) // The retained 8192-byte layer disagrees with this bound size.
+		disk := DiskV1{Kind: "disk", Version: 1, Size: &size, Base: retainedPortable.Boot.Root.BaseFromRefs[0]}
+		_, err := storage.PublishDisk(ctx, PublishDiskRequest{Source: FrozenPublishSource{Disk: &disk, Directory: retained},
+			Target: PublicationTarget{Kind: PublicationDirectory, Directory: t.TempDir()}})
+		if err == nil || !strings.Contains(err.Error(), "capacity does not match") {
+			t.Fatalf("expected capacity failure after borrowing the Live layer, got %v", err)
+		}
+	})
 	privateRoot, err := scope.ScopeLiveRef(ref.String())
 	if err != nil {
 		t.Fatal(err)

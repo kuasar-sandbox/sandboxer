@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"strings"
@@ -17,9 +18,9 @@ import (
 // A selected disk can retain Live parents in its source directory without the
 // caller already holding a runtime storage view. Open only that exact binding
 // record and retain it before acquiring any of its dependent readers.
-func (p *Publisher) liveDiskAccess(ctx context.Context, scope publishScope, refs ...string) (publishScope, error) {
-	if p.live == nil || scope.liveAccess != nil {
-		return scope, nil
+func (p *Publisher) liveDiskAccess(ctx context.Context, scope publishScope, refs ...string) (publishScope, io.Closer, error) {
+	if scope.liveAccess != nil {
+		return scope, nil, nil
 	}
 	for _, ref := range refs {
 		if !strings.HasPrefix(ref, "live://") {
@@ -27,15 +28,16 @@ func (p *Publisher) liveDiskAccess(ctx context.Context, scope publishScope, refs
 		}
 		access, closer, err := p.storage.OpenCheckpointLiveAccess(ctx, scope.relativeDir)
 		if err != nil {
-			return scope, err
+			return scope, nil, err
 		}
 		scope.liveAccess = access
-		if closer != nil {
+		if closer != nil && p.live != nil {
 			p.live.retain(closer.Close)
+			return scope, nil, nil
 		}
-		break
+		return scope, closer, nil
 	}
-	return scope, nil
+	return scope, nil, nil
 }
 
 func liveCompositeIdentity(layers []savedDiskLayer) (liveIdentity, error) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,8 @@ type diskPublishInput struct {
 type savedDiskLayer struct {
 	fetch.Stream
 	live liveIdentity
+	// Close imported bindings only after every selected layer reader closes.
+	liveAccess io.Closer
 	// Published pure block layers need no open unless capacity must be read or
 	// the complete view must be compacted. A retained layer may have no Stream.
 	portable string
@@ -181,9 +184,13 @@ func (p *Publisher) withDiskTable(ctx context.Context, req diskPublishInput, rea
 		if e != nil || !bytes.Equal(canonical, metadata) {
 			return errors.New("disk export: noncanonical snapshot configuration")
 		}
-		scope, e = p.liveDiskAccess(ctx, scope, sc.SandboxRef)
+		var access io.Closer
+		scope, access, e = p.liveDiskAccess(ctx, scope, sc.SandboxRef)
 		if e != nil {
 			return e
+		}
+		if access != nil {
+			defer func() { retErr = errors.Join(retErr, access.Close()) }()
 		}
 		paired, child, e := p.open(ctx, sc.SandboxRef, scope)
 		if e != nil {
@@ -204,6 +211,11 @@ func closeDiskLayers(layers []savedDiskLayer) error {
 	for _, l := range layers {
 		if l.Stream != nil {
 			err = errors.Join(err, l.Close())
+		}
+	}
+	for _, l := range layers {
+		if l.liveAccess != nil {
+			err = errors.Join(err, l.liveAccess.Close())
 		}
 	}
 	return err
@@ -268,10 +280,16 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 // openDiskLayers takes ownership of upper, when present. Count it before
 // deciding whether retained parents can stay unopened or must be compacted.
 func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDiskConfig, scope publishScope, upper fetch.Stream) (layers []savedDiskLayer, retErr error) {
+	var access io.Closer
 	defer func() {
 		if retErr != nil {
 			retErr = errors.Join(retErr, closeDiskLayers(layers))
+			if access != nil {
+				retErr = errors.Join(retErr, access.Close())
+			}
 			layers = nil
+		} else if access != nil {
+			layers[0].liveAccess = access
 		}
 	}()
 	if upper != nil {
@@ -280,7 +298,7 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 	if disk.Base != "" {
 		refs := append([]string{disk.Base}, disk.BaseFromRefs...)
 		var err error
-		scope, err = p.liveDiskAccess(ctx, scope, refs...)
+		scope, access, err = p.liveDiskAccess(ctx, scope, refs...)
 		if err != nil {
 			return layers, err
 		}
