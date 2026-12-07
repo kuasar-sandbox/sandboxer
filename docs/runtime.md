@@ -836,7 +836,8 @@ T2 lock and lift/drain memory.high
 T3 pause pinger and gate new exec/forward; guest drains admitted sessions and
    waits for lifecycle subscribers and (in systemd mode) sandbox-quiesce.target.
    Close the guest MUX, drain mem_report, freeze the app and sync filesystems.
-   On quiesced + EOF, the host joins residual exec/forward handlers.
+   The guest checks that acknowledged processes and their connections survived
+   until freeze. On quiesced + EOF, the host joins residual exec/forward handlers.
 T4 pause CH, quiesce all block backends
 T5 capture every data disk exactly once
 T6 build C1 from immutable C0 + source binding + captured disk refs

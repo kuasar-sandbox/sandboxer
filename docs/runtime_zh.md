@@ -711,7 +711,8 @@ T1 enter MemoryController/Budget mutation barrier
 T2 lock and lift/drain memory.high
 T3 暂停 pinger，关闭新 exec/forward 准入。Guest 排空已放行会话，等待订阅者完成 quiesce；
    systemd 模式还须等 sandbox-quiesce.target。本轮准备完成后关闭 Guest MUX、排空
-   mem_report、冻结应用并同步文件系统。Host 收到 quiesced 和 EOF 后收束剩余会话。
+   mem_report、冻结应用并同步文件系统。Guest 确认已应答进程和相应连接存续到冻结点。
+   Host 收到 quiesced 和 EOF 后收束剩余会话。
 T4 pause CH, quiesce all block backends
 T5 capture every data disk exactly once
 T6 build C1 from immutable C0 + source binding + captured disk refs
