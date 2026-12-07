@@ -22,6 +22,7 @@ func TestLiveSchedulingQualification(t *testing.T) {
 		background  bool
 	}{
 		{"foreground_only", 0, 0, 8, false},
+		{"background_only", 0, 0, 8, true},
 		{"background_full_speed", 0, 0, 8, true},
 		{"slow_source", 2 * time.Millisecond, 0, 8, true},
 		{"slow_consumer", 0, 2 * time.Millisecond, 8, true},
@@ -89,6 +90,19 @@ func TestLiveSchedulingQualification(t *testing.T) {
 					case <-time.After(time.Millisecond):
 					}
 				}
+			}
+			if scenario.name == "background_only" {
+				wg.Wait()
+				close(failures)
+				for err := range failures {
+					t.Fatal(err)
+				}
+				if completed.Load() != 512 || wireBytes.Load() != 32<<20 {
+					t.Fatal("background-only receive changed its exact byte count")
+				}
+				report, _ := json.Marshal(map[string]any{"scenario": scenario.name, "samples": 0, "background_mib_per_s": 32 / time.Since(started).Seconds(), "wire_payload_bytes": wireBytes.Load()})
+				t.Log(string(report))
+				return
 			}
 			openedAt := time.Now()
 			fg, err := session.Open(ctx, foregroundRef, false)
