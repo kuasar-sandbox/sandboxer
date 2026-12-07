@@ -130,6 +130,9 @@ func (s *Source) Close() error {
 	if s.borrowers == 0 {
 		if r := s.reg; r != nil && !r.closing {
 			if r.opening {
+				// Keep transport ownership until cleanup finishes, but prevent
+				// subsequent opens from joining this cancelled registration.
+				r.closing = true
 				r.cancel()
 				s.session.mu.Unlock()
 				return nil

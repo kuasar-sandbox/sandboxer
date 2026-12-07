@@ -206,6 +206,96 @@ func TestFirstRegistrationWaiterCancellationDoesNotCancelOtherBorrower(t *testin
 	}
 }
 
+type registrationWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *registrationWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestCancelledRegistrationDoesNotAbsorbNewOpen(t *testing.T) {
+	for _, limit := range []uint32{1, 2} {
+		for _, background := range []bool{false, true} {
+			t.Run(fmt.Sprintf("streams=%d/background=%t", limit, background), func(t *testing.T) {
+				ref := testRef(t, "overlay/cancelled-registration")
+				entered := make(chan struct{})
+				var opens atomic.Int64
+				ctx, session := testSession(t, map[string]OpenArtifact{ref: func(ctx context.Context) (*Artifact, error) {
+					if opens.Add(1) == 1 {
+						close(entered)
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return testObject(t, ref, "overlay", &testSparse{size: 4096}, nil)(ctx)
+				}}, limit)
+				first, cancel := context.WithCancel(ctx)
+				defer cancel()
+				firstDone := make(chan error, 1)
+				go func() {
+					source, err := session.Open(first, ref, background)
+					if source != nil {
+						source.Close()
+					}
+					firstDone <- err
+				}()
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				session.mu.Lock()
+				old := session.sources[ref].reg
+				session.mu.Unlock()
+				// Hold terminal cleanup so the retry reaches acquire while the
+				// cancelled registration still owns its transport slot.
+				old.mu.Lock()
+				drain := sync.OnceFunc(old.mu.Unlock)
+				defer drain()
+				cancel()
+				if err := <-firstDone; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled opener: %v", err)
+				}
+				second := &registrationWaitContext{Context: ctx, waiting: make(chan struct{})}
+				secondDone := make(chan error, 1)
+				go func() {
+					source, err := session.Open(second, ref, false)
+					if source != nil {
+						var b [1]byte
+						_, err = source.ReadAt(ctx, b[:], 7)
+						if err == nil && b[0] != 7 {
+							err = fmt.Errorf("retry read returned %d", b[0])
+						}
+						source.Close()
+					}
+					secondDone <- err
+				}()
+				select {
+				case <-second.waiting:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				session.mu.Lock()
+				retained := session.streams[old]
+				session.mu.Unlock()
+				if !retained {
+					t.Fatal("cancelled registration lost its transport ownership before cleanup")
+				}
+				drain()
+				if err := <-secondDone; err != nil {
+					t.Fatalf("new opener with a live context failed: %v", err)
+				}
+				if opens.Load() != 2 {
+					t.Fatalf("retry did not open an independent registration: %d", opens.Load())
+				}
+			})
+		}
+	}
+}
+
 func TestOneStreamSnapshotSandboxSnapshotWithCachedLayout(t *testing.T) {
 	sRef, eRef := testRef(t, "S/g1/v1"), testRef(t, "E/g1/v1")
 	source := &testSparse{size: 2050, unit: 1}

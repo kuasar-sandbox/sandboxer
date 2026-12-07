@@ -116,7 +116,7 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			s.mu.Unlock()
 			return nil, err
 		}
-		if r := source.reg; r != nil && priority == 0 {
+		if r := source.reg; r != nil && !r.closing && priority == 0 {
 			r.promote()
 		}
 		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield {
@@ -144,7 +144,7 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			source.reg = r
 			go s.openRegistration(r)
 		}
-		if r := source.reg; r != nil && r.opening {
+		if r := source.reg; r != nil && !r.closing && r.opening {
 			s.mu.Unlock()
 			select {
 			case <-ctx.Done():
