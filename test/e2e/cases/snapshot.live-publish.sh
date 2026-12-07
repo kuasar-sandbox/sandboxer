@@ -279,11 +279,13 @@ try:
         completed('cascade-C',br['liveRefs'],'local')
         stop(bp);wait_exit(b,'cascade-B')
         for mount in ['source','uds','tcp','fd']:
-            result=guest('cascade-C','python3','-c',"import hashlib;print(hashlib.sha256(open('/"+mount+"/payload.bin','rb').read()).hexdigest())")
+            begin=time.monotonic()
+            result=guest('cascade-C','python3','-c',"import hashlib;print(hashlib.sha256(open('/"+mount+"/payload.bin','rb').read()).hexdigest())",timeout=60)
             assert result.returncode==0 and result.stdout.strip().decode()==digest,(mount,result.stdout)
+            event('cascade-C.offline-cold-read',mount=mount,bytes=128*1024*1024,seconds=time.monotonic()-begin)
         ce=capture('cascade-C-frozen','cascade-C',False);wait_exit(c,'cascade-C')
         offline,_=start('cascade-offline','E',ce,'local')
-        result=guest('cascade-offline','python3','-c',"import hashlib;print(hashlib.sha256(open('/fd/payload.bin','rb').read()).hexdigest())")
+        result=guest('cascade-offline','python3','-c',"import hashlib;print(hashlib.sha256(open('/fd/payload.bin','rb').read()).hexdigest())",timeout=60)
         assert result.returncode==0 and result.stdout.strip().decode()==digest
         stop(offline)
     finally: close_proxy()
