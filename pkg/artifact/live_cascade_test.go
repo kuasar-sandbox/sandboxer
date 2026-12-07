@@ -235,19 +235,21 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer filePublisher.Close()
-	filePlan, err := filePublisher.PlanLive(ctx, FrozenPublishSource{Reference: retainedPath}, RewriteOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := make(chan error, 1)
-	go func() { closed <- filePlan.Close() }()
-	select {
-	case err := <-closed:
+	for _, options := range []RewriteOptions{{}, {ReduceAny: true, SkipVerify: true}} {
+		filePlan, err := filePublisher.PlanLive(ctx, FrozenPublishSource{Reference: retainedPath}, options)
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("local checkpoint Live plan kept reader borrows while closing their owner")
+		closed := make(chan error, 1)
+		go func() { closed <- filePlan.Close() }()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("local checkpoint Live plan kept reader borrows while closing their owner")
+		}
 	}
 	// The same retained input can now be published as ordinary local files.
 	localAccess, closeLocal, err := storage.OpenCheckpointLiveAccess(ctx, retained)
