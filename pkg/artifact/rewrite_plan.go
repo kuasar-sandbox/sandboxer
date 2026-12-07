@@ -126,6 +126,7 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	}
 	verifiedStorage.ref = p.storage.ref
 	verifiedStorage.liveOwner, verifiedStorage.liveScope, verifiedStorage.liveImports = p.storage.liveOwner, p.storage.liveScope, p.storage.liveImports
+	verifiedStorage.liveAliases, verifiedStorage.liveBorrowed = p.storage.liveAliases, p.storage.liveBorrowed
 	if storageConfig == nil {
 		verifiedStorage.borrowedFetcher = p.storage.Fetcher()
 	}

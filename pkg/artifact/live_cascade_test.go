@@ -121,6 +121,50 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	root.Close()
+	// SDK storage views keep both remapped aliases and preceding owners when
+	// publication creates an authenticated reference-rewrite view.
+	binding, ok := owner.BindingID("")
+	if !ok {
+		t.Fatal("missing default Live binding")
+	}
+	aliased, err := access.WithLiveBindings(map[string]string{"upstream": binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextOwner, err := storage.NewLiveOwner(ctx, LiveOptions{Directory: t.TempDir(), Owner: "next", EnableCheckpoint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextOwner.Close()
+	for _, tc := range []struct {
+		name, source string
+		access       *ProcessStorage
+	}{
+		{"rewrite-alias", "upstream", aliased},
+		{"rewrite-borrowed-owner", "b" + binding, access.WithLiveOwner(nextOwner)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			publisher, err := NewPublisher(tc.access, PublicationTarget{Kind: PublicationLive}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer publisher.Close()
+			routed := ref
+			routed.Source = tc.source
+			for _, options := range []RewriteOptions{{}, {ReduceAny: true, SkipVerify: true}} {
+				plan, err := publisher.PlanLive(ctx, FrozenPublishSource{Reference: routed.String()}, options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(plan.References()) == 0 {
+					t.Fatal("publication lost the Live graph")
+				}
+				if err := plan.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
 	if err := owner.Seal(ctx, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
