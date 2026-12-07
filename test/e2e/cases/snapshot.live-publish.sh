@@ -59,8 +59,8 @@ def command(label, args, timeout=90):
     (out/(label+'.stdout')).write_bytes(result.stdout)
     if result.returncode: raise RuntimeError(f'{label}: exit={result.returncode}: '+(out/(label+'.stderr')).read_text()[-6000:])
     return result.stdout
-def guest(path, *args):
-    return subprocess.run([ctl,'exec','--path-id',path,'--run-root',str(runroot),'--',*args],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=8)
+def guest(path, *args, timeout=8):
+    return subprocess.run([ctl,'exec','--path-id',path,'--run-root',str(runroot),'--',*args],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=timeout)
 def start(label, role, source, mode, livefrom=None, fd=None):
     args=[ctl,'run','--sandbox-id',label,'--path-id',label,'--run-root',str(runroot),'--base-root',str(baseroot),
           '--ch-binary',str(binary/'cloud-hypervisor'),'--manifest-config',str(keyfile),'--ref-location','fixture=file://'+str(work/'fixture'),
@@ -140,7 +140,7 @@ def stop(proc):
 def wait_exit(proc,label):
     code=proc.wait(timeout=60);event(label+'.process-exit',exit=code)
     if code: raise RuntimeError(label+' exit='+str(code))
-def slow_proxy(endpoint, label, rate=1024*1024):
+def slow_proxy(endpoint, label, rate=2*1024*1024):
     listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
     stop_event=threading.Event();connections=[];counts={'up':0,'down':0}
     def relay(source,target,direction):
@@ -174,14 +174,16 @@ def disk_latency(path,label):
 fd=os.open('/source/payload.bin',os.O_RDONLY)
 latencies=[]
 for i in range(128):
-    off=((i*7919)%8192)*4096
+    off=((i*7919)%32768)*4096
     os.posix_fadvise(fd,off,4096,os.POSIX_FADV_DONTNEED)
     begin=time.perf_counter_ns();data=os.pread(fd,4096,off);latencies.append((time.perf_counter_ns()-begin)/1e6)
     assert len(data)==4096
 os.close(fd);latencies.sort()
 print(json.dumps({'samples':len(latencies),'p50_ms':latencies[63],'p95_ms':latencies[121],'p99_ms':latencies[126],'max_ms':latencies[-1]}))
 """
-    result=guest(path,'python3','-c',code)
+    # This measures 128 sequential cold reads over a deliberately throttled
+    # connection; its total budget is distinct from one readiness probe.
+    result=guest(path,'python3','-c',code,timeout=90)
     assert result.returncode==0,(label,result.stdout)
     event(label+'.foreground-latency',**json.loads(result.stdout))
 try:
@@ -218,10 +220,13 @@ try:
     # One real SDK/ctl bind per transport, then memory=false retirement while
     # a different source still receives through a deliberately slow link.
     seedtree=work/'disk-seed';seedtree.mkdir()
-    payload=os.urandom(32*1024*1024);digest=hashlib.sha256(payload).hexdigest()
-    (seedtree/'payload.bin').write_bytes(payload);del payload
+    payload_hash=hashlib.sha256()
+    with (seedtree/'payload.bin').open('wb') as seedfile:
+        for _ in range(4):
+            payload=os.urandom(32*1024*1024);seedfile.write(payload);payload_hash.update(payload)
+    digest=payload_hash.hexdigest();del payload
     seed=work/'data.ext4'
-    subprocess.run(['truncate','-s','64M',str(seed)],check=True)
+    subprocess.run(['truncate','-s','256M',str(seed)],check=True)
     subprocess.run(['mkfs.ext4','-q','-F','-O','^has_journal','-d',str(seedtree),str(seed)],check=True)
     cold['boot']['disks']=[{'name':'source','diff_template':'file://'+str(seed)}]+[{'name':name,'slot':{}} for name in ['uds','tcp','fd']]
     cold['mounts']=[{'type':'disk','source':name,'target':'/'+name} for name in ['source','uds','tcp','fd']]
