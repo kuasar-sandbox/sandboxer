@@ -117,9 +117,9 @@ def publication(source, label, transport, expected, disk=None):
     event(label+'.publish-ready',live_layers=len(report['liveRefs']))
     (out/(label+'.json')).write_bytes(data)
     return proc,report,peer,endpoint
-def completed(label, expected, mode):
+def completed(label, expected, mode, timeout=90):
     file=baseroot/label/'checkpoint'/'.live'/'bindings.json'
-    deadline=time.monotonic()+90
+    deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
         if file.exists():
             record=json.loads(file.read_text());entries=list(record['entries'].values())
@@ -264,7 +264,9 @@ try:
         bexpected=json.loads(command('cascade-B-dry',['publish','--live=dry-run',*flags,be]))
         bp,br,_,endpoint=publication(be,'cascade-B-service','uds',bexpected)
         c,status=start('cascade-C','E',br['sandboxRef'],'local',endpoint)
-        completed('cascade-B',ar['liveRefs'],'bundle')
+        # B's complete receive and C's independent receive both traverse the
+        # 2 MiB/s link before B switches locally (roughly 2 x 128 MiB).
+        completed('cascade-B',ar['liveRefs'],'bundle',timeout=180)
         deadline=time.monotonic()+90
         while True:
             imports=json.loads((baseroot/'cascade-B'/'checkpoint'/'.live'/'imports.json').read_text())
