@@ -181,6 +181,10 @@ func (p *Publisher) withDiskTable(ctx context.Context, req diskPublishInput, rea
 		if e != nil || !bytes.Equal(canonical, metadata) {
 			return errors.New("disk export: noncanonical snapshot configuration")
 		}
+		scope, e = p.liveDiskAccess(ctx, scope, sc.SandboxRef)
+		if e != nil {
+			return e
+		}
 		paired, child, e := p.open(ctx, sc.SandboxRef, scope)
 		if e != nil {
 			return e
@@ -275,6 +279,11 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 	}
 	if disk.Base != "" {
 		refs := append([]string{disk.Base}, disk.BaseFromRefs...)
+		var err error
+		scope, err = p.liveDiskAccess(ctx, scope, refs...)
+		if err != nil {
+			return layers, err
+		}
 		compact := len(layers)+len(refs) > config.MaxPortableLayerRefs+1
 		for _, raw := range refs {
 			if p.report != nil {

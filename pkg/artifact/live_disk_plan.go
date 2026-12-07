@@ -7,11 +7,36 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
+
+// A selected disk can retain Live parents in its source directory without the
+// caller already holding a runtime storage view. Open only that exact binding
+// record and retain it before acquiring any of its dependent readers.
+func (p *Publisher) liveDiskAccess(ctx context.Context, scope publishScope, refs ...string) (publishScope, error) {
+	if p.live == nil || scope.liveAccess != nil {
+		return scope, nil
+	}
+	for _, ref := range refs {
+		if !strings.HasPrefix(ref, "live://") {
+			continue
+		}
+		access, closer, err := p.storage.OpenCheckpointLiveAccess(ctx, scope.relativeDir)
+		if err != nil {
+			return scope, err
+		}
+		scope.liveAccess = access
+		if closer != nil {
+			p.live.retain(closer.Close)
+		}
+		break
+	}
+	return scope, nil
+}
 
 func liveCompositeIdentity(layers []savedDiskLayer) (liveIdentity, error) {
 	ids := make([]string, len(layers))

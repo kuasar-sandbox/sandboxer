@@ -179,6 +179,25 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	directoryOwner.Close()
+	t.Run("selected-disk-retained-source", func(t *testing.T) {
+		publisher, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer publisher.Close()
+		size := int64(8192)
+		disk := DiskV1{Kind: "disk", Version: 1, Size: &size, Base: retainedPortable.Boot.Root.BaseFromRefs[0]}
+		plan, err := publisher.PlanLive(ctx, FrozenPublishSource{Disk: &disk, Directory: retained}, RewriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Disk == nil || *plan.Disk.Size != size || len(plan.References()) != 1 {
+			t.Fatal("selected disk lost its retained layer")
+		}
+		if err := plan.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	privateRoot, err := scope.ScopeLiveRef(ref.String())
 	if err != nil {
 		t.Fatal(err)
