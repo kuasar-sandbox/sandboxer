@@ -222,6 +222,7 @@ func MergeLaunch(image *ImageConfig, override config.LaunchConfig) (*proto.Launc
 		Workdir:       "/",
 		Restart:       "never",
 		CgroupControl: override.CgroupControl,
+		LifecycleHook: override.LifecycleHook,
 	}
 
 	// Placeholder: no external program. Skip exec resolution (and any image
@@ -406,6 +407,7 @@ func toProtoPlugins(plugins []config.PluginConfig) ([]proto.PluginSpec, error) {
 			User:          p.User,
 			Restart:       p.Restart,
 			RestoreSignal: sig,
+			LifecycleHook: p.LifecycleHook,
 		}
 	}
 	return out, nil

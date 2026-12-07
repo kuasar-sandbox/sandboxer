@@ -659,7 +659,7 @@ sandbox-ctl exec --path-id a --run-root /run/sandbox/builds/build-01 -- /bin/sh 
 
 Local exec may use only `--path-id`. Supplying both `--sandbox-id build-01-phase-a --path-id a` still dials only `RunRoot/a/ctl.sock`; the request gains neither a SandboxID nor a consistency check. Without PathID it continues to use `RunRoot/SandboxID/ctl.sock`.
 
-Exec creates a sibling process through the current ctl/MUX. The export/snapshot quiesce gate atomically prevents new exec/forward sessions from entering the unstable window, and closes and joins already admitted sessions. In-flight execs are terminated and do not automatically rerun after `--resume`. Restore/attach first thaws the application cgroup and reopens exec, forwarding, plugins, and app restart, then sends ACK. The host can publish readiness after ACK and its MUX setup without exposing a still-quiescing exec gate. Guest memory reports resume only after ACK and guest MUX setup. Failed thaw sends no ACK; failed ACK does not undo an already completed thaw, and the existing host recovery/terminal-cleanup path remains responsible. Guest `attach` is an idempotent recovery operation. The host immediately retries once when the request/ACK boundary is ambiguous; lifecycle-context cancellation controls the entire dial/ACK sequence.
+Exec creates a sibling process through the current ctl/MUX. The export/snapshot quiesce gate atomically prevents new exec/forward sessions from entering the unstable window, and closes and joins already admitted sessions. In-flight execs are terminated and do not automatically rerun after `--resume`. After thaw, enrolled applications finish their resume handlers on the source, or their restore handlers in each restored VM. The guest then reopens exec, forwarding, plugins, and app restart before acknowledging the host. See the [Guest lifecycle contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#lifecycle-hooks). The host can publish readiness after ACK and its MUX setup without exposing a still-quiescing exec gate. Guest memory reports resume only after ACK and guest MUX setup. Failed thaw sends no ACK; failed ACK does not undo an already completed thaw, and the existing host recovery/terminal-cleanup path remains responsible. Guest `attach` is an idempotent recovery operation. The host immediately retries once when the request/ACK boundary is ambiguous; lifecycle-context cancellation controls the entire dial/ACK sequence.
 
 Exec output reaches EOF before the guest sends `EXIT_STATUS`; there is no fixed
 post-exit drain timeout. A descendant that still owns stdout/stderr can keep exec
@@ -833,9 +833,11 @@ T0 output/Manifest/local-crypto/ref/Bundle/merge/config/source preflight
    Close usage admission and break Gauge continuity before the resource barrier.
 T1 enter MemoryController/Budget mutation barrier
 T2 lock and lift/drain memory.high
-T3 pause pinger and gate new host exec/forward; guest drains exec/forward and
-   mem_report, freezes app, syncs, closes MUX; after quiesced+EOF the host
-   joins residual exec/forward handlers
+T3 pause pinger and gate new exec/forward; guest drains admitted sessions and
+   waits for lifecycle subscribers and (in systemd mode) sandbox-quiesce.target.
+   Close the guest MUX, drain mem_report, freeze the app and sync filesystems.
+   The guest checks that acknowledged processes and their connections survived
+   until freeze. On quiesced + EOF, the host joins residual exec/forward handlers.
 T4 pause CH, quiesce all block backends
 T5 capture every data disk exactly once
 T6 build C1 from immutable C0 + source binding + captured disk refs

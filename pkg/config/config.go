@@ -707,6 +707,8 @@ type LaunchConfig struct {
 	// RestoreSignal subscribes the main process to memory restore notifications.
 	// Empty means no signal; explicit empty YAML clears an inherited subscription.
 	RestoreSignal string `yaml:"restore_signal,omitempty"`
+	// LifecycleHook permits this main process to subscribe to the Guest lifecycle socket.
+	LifecycleHook bool `yaml:"lifecycle_hook,omitempty"`
 	// StopGracePeriod is the grace before SIGKILL after StopSignal (Go
 	// duration). Empty → 10s.
 	StopGracePeriod string `yaml:"stop_grace_period,omitempty"`
@@ -758,6 +760,7 @@ type PluginConfig struct {
 	User          string            `yaml:"user,omitempty"`
 	Restart       string            `yaml:"restart,omitempty"` // never|on-failure|always; empty → always
 	RestoreSignal string            `yaml:"restore_signal,omitempty"`
+	LifecycleHook bool              `yaml:"lifecycle_hook,omitempty"`
 }
 
 // Load reads one sandbox.yaml and applies defaults.

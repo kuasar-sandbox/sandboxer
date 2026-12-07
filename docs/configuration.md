@@ -323,6 +323,7 @@ The receiver still needs corresponding location mappings, keys and retained pare
 | `launch.user` | Identity string; image user, otherwise root | `uid:gid` or `name:group` |
 | `launch.stop_signal` | Signal name/number; image value, otherwise `SIGTERM` | Shutdown signal |
 | `launch.restore_signal`, `launch.plugin[].restore_signal` | Optional signal name or decimal string; no default | Independently notify the live main/plugin process on memory restore; `""` clears inheritance. Linux 1–64; [Guest contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#restore-notifications) |
+| `launch.lifecycle_hook`, `launch.plugin[].lifecycle_hook` | Boolean, default `false` | Allows the corresponding main process to subscribe to guest lifecycle events |
 | `launch.stop_grace_period` | Duration; `10s` | Grace before SIGKILL, represented as whole seconds to the Guest |
 | `launch.start_timeout` | Duration; empty/zero means no forced limit | Host wait for `launch_ack`, including ordered init work |
 | `launch.plugin[].exec`, `.args`, `.env`, `.workdir`, `.user` | String/list/map/string/string | Companion process declaration in the same workload root/cgroup; process ABI is in [Guest ABI](guest-abi.md#launch-spec) |
@@ -345,6 +346,27 @@ and rejects launch overrides. This field never inherits the OCI StopSignal or
 the shutdown default. Signals do not wait for business initialization; systemd
 users can register synchronous services on `sandbox-restore.target` using the
 [Guest contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#restore-notifications).
+
+### Application lifecycle hooks
+
+Set `launch.lifecycle_hook: true` for the main program or set `lifecycle_hook: true`
+on an individual plugin. In direct and systemd modes the guest authenticates the
+current supervised main process of that entry. Child processes, exec sessions and
+other plugins cannot use its declaration. A successful subscription enrolls the
+process in subsequent captures. The guest waits only for enrolled participants.
+The guest-runtime Go package `pkg/lifecyclehook` supplies the client.
+
+On live export or snapshot, return from the quiesce handler after draining writes,
+and keep writes paused. A source that continues receives resume, including recovery
+after a failed capture. Each VM restored from S receives restore. Returning from
+the matching handler acknowledges that this process can run again. Under systemd,
+oneshot services can also join the capture through `sandbox-quiesce.target`.
+See the [Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#lifecycle-hooks).
+
+Cold creation defaults to disabled. Cold derivation from E inherits an omitted
+main flag; explicit `false` clears it. Replacing the plugin list replaces each
+plugin's policy. Memory restore uses the captured processes and policy and rejects
+launch overrides. E carries the configuration; it starts fresh processes and subscriptions.
 
 ### Systemd launch policy
 

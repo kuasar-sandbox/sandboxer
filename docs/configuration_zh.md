@@ -290,6 +290,7 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.dis
 | `launch.user` | 身份 String；镜像 user，否则 root | `uid:gid` 或 `name:group` |
 | `launch.stop_signal` | 信号名/数字；镜像值，否则 `SIGTERM` | 停止信号 |
 | `launch.restore_signal`、`launch.plugin[].restore_signal` | 可选信号名或十进制字符串；无默认值 | 内存恢复时独立通知存活的主程序/plugin 主进程；`""` 清除继承。Linux 1–64；[Guest 约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#restore-notifications) |
+| `launch.lifecycle_hook`、`launch.plugin[].lifecycle_hook` | 布尔值，默认 `false` | 允许对应的主进程订阅 Guest 生命周期事件 |
 | `launch.stop_grace_period` | Duration；`10s` | SIGKILL 前宽限期，以整秒传给 Guest |
 | `launch.start_timeout` | Duration；空/零无强制限制 | Host 等待 `launch_ack`，包含有序 init 工作 |
 | `launch.plugin[].exec`、`.args`、`.env`、`.workdir`、`.user` | String/list/map/string/string | 同 workload root/cgroup 内的伴随进程；进程 ABI 见 [Guest ABI](guest-abi_zh.md#launch-spec) |
@@ -310,6 +311,23 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.dis
 或停止信号默认值。信号不等待业务初始化完成；systemd 用户可以按
 [Guest 约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#restore-notifications)
 在 `sandbox-restore.target` 上注册同步服务。
+
+### 应用生命周期 hook
+
+在主程序的 `launch` 或单个 plugin 上设置 `lifecycle_hook: true`。direct 与 systemd
+模式均由 Guest 核实连接者是该配置项当前受监管的主进程。子进程、exec 会话和其他
+plugin 无权使用这项声明。进程成功订阅后才参加后续捕获，Guest 只等待已经加入的
+参与者。Guest 侧 Go 客户端由 guest-runtime 的 `pkg/lifecyclehook` 提供。
+
+在线 export 或 snapshot 时，应用应在排完在途写入后从 quiesce 回调返回，并保持停写。
+原 VM 继续运行时收到 resume，包括捕获失败后恢复的情况。从 S 恢复的每个实例分别收到
+restore。对应回调完成表示进程可以继续运行。systemd oneshot 服务还可以通过
+`sandbox-quiesce.target` 参加捕获。详见
+[Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#lifecycle-hooks)。
+
+普通冷启动默认关闭。从 E 冷派生时，主程序字段省略则继承，显式 `false` 则清除。
+plugin 列表整体替换，每个新条目单独声明。内存恢复使用捕获时的进程和策略，拒绝
+launch 覆盖。E 中仅保存配置，冷启动的进程需重新订阅。
 
 ### Systemd 启动策略
 
