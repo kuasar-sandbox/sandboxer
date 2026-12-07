@@ -20,6 +20,9 @@ systemd_prepare_root_fixture() {
         done
         echo SYSTEMD_NO_CANDIDATES
     ')"
+    if [ "$#" -gt 0 ]; then
+        docker cp "$1" "$SYSTEMD_FIXTURE_CONTAINER:/lifecycle-probe"
+    fi
     docker start --attach "$SYSTEMD_FIXTURE_CONTAINER" >"$OUT/systemd-fixture.log" 2>&1
     [ "$(docker inspect --format '{{.State.ExitCode}}' "$SYSTEMD_FIXTURE_CONTAINER")" = 0 ] || \
         e2e_fail "systemd fixture candidate removal failed"

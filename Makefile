@@ -8,7 +8,7 @@
 
 SHELL := /bin/bash
 
-.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline test-e2e-scripts release test-release clean help
+.PHONY: all build sandbox-ctl cloud-hypervisor native-deps test vet bench e2e-usage-probe e2e-lifecycle-probe e2e-cgroup-fork-probe e2e-artifact-ref e2e-launch-recovery e2e-dirty-memory e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline test-e2e-scripts release test-release clean help
 
 # ---------------------------------------------------------------------------
 # Architecture selection (identical block across all kuasar-sandbox repos)
@@ -106,6 +106,11 @@ e2e-usage-probe:
 	@mkdir -p "$(E2E_FIXTURE_DIR)"
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
 		-o "$(E2E_FIXTURE_DIR)/usage-probe" test/fixtures/usageprobe/main.go
+
+e2e-lifecycle-probe:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
+	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
+		-o "$(E2E_FIXTURE_DIR)/lifecycle-probe" ./test/fixtures/lifecycleprobe
 
 e2e-artifact-ref:
 	@mkdir -p "$(E2E_FIXTURE_DIR)"

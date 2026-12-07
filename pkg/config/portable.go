@@ -113,6 +113,7 @@ type PortableLaunchConfig struct {
 	User            string                 `yaml:"user,omitempty"`
 	StopSignal      string                 `yaml:"stop_signal,omitempty"`
 	RestoreSignal   string                 `yaml:"restore_signal,omitempty"`
+	LifecycleHook   bool                   `yaml:"lifecycle_hook,omitempty"`
 	StopGracePeriod string                 `yaml:"stop_grace_period,omitempty"`
 }
 
@@ -125,6 +126,7 @@ type PortablePluginConfig struct {
 	User          string            `yaml:"user,omitempty"`
 	Restart       string            `yaml:"restart,omitempty"`
 	RestoreSignal string            `yaml:"restore_signal,omitempty"`
+	LifecycleHook bool              `yaml:"lifecycle_hook,omitempty"`
 }
 
 // PortableProjection supplies identities whose source paths are host-only.
@@ -403,7 +405,7 @@ func portableLaunch(in LaunchConfig) PortableLaunchConfig {
 		Workdir: in.Workdir, Restart: in.Restart, CgroupControl: in.CgroupControl,
 		Placeholder: in.Placeholder, PIDNamespace: in.PIDNamespace,
 		Plugin: portablePlugins(in.Plugin), User: in.User, StopSignal: in.StopSignal,
-		StopGracePeriod: in.StopGracePeriod, RestoreSignal: in.RestoreSignal,
+		StopGracePeriod: in.StopGracePeriod, RestoreSignal: in.RestoreSignal, LifecycleHook: in.LifecycleHook,
 	}
 }
 
@@ -434,7 +436,9 @@ func portablePlugins(in []PluginConfig) []PortablePluginConfig {
 	for i := range in {
 		out[i] = PortablePluginConfig{
 			Exec: in[i].Exec, Args: append([]string(nil), in[i].Args...), Env: cloneMap(in[i].Env),
-			Workdir: in[i].Workdir, User: in[i].User, Restart: in[i].Restart, RestoreSignal: in[i].RestoreSignal}
+			Workdir: in[i].Workdir, User: in[i].User, Restart: in[i].Restart, RestoreSignal: in[i].RestoreSignal,
+			LifecycleHook: in[i].LifecycleHook,
+		}
 	}
 	return out
 }
@@ -443,7 +447,9 @@ func pluginsFromPortable(in []PortablePluginConfig) []PluginConfig {
 	out := make([]PluginConfig, len(in))
 	for i := range in {
 		out[i] = PluginConfig{Exec: in[i].Exec, Args: append([]string(nil), in[i].Args...),
-			Env: cloneMap(in[i].Env), Workdir: in[i].Workdir, User: in[i].User, Restart: in[i].Restart, RestoreSignal: in[i].RestoreSignal}
+			Env: cloneMap(in[i].Env), Workdir: in[i].Workdir, User: in[i].User, Restart: in[i].Restart, RestoreSignal: in[i].RestoreSignal,
+			LifecycleHook: in[i].LifecycleHook,
+		}
 	}
 	return out
 }

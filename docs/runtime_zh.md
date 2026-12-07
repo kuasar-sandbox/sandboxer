@@ -569,7 +569,7 @@ local exec 可只给 `--path-id`；若同时给
 `RunRoot/a/ctl.sock`，请求本身不增加 SandboxID 或一致性检查。未给 PathID 时
 继续使用 `RunRoot/SandboxID/ctl.sock`。
 
-`exec` 通过当前 ctl/MUX 创建 sibling process. Export/snapshot 的 quiesce gate 原子阻止新 exec/forward 进入不稳定窗口,并关闭、join 已放行的 exec/forward session;在飞 exec 被终止且不会在 `--resume` 后自动重跑. Restore/attach 先 thaw 应用 cgroup 并重新开放 exec、forward、plugin 和 app restart,再发送 ACK. Host 在 ACK 与本端 MUX 建立后发布 ready,不会暴露仍处于 quiesce 的 exec gate. Guest mem_report 仅在 ACK 与 guest MUX 建立后恢复. Thaw 失败不发 ACK;ACK 失败不撤销已经完成的 thaw,仍由现有 host recovery/terminal-cleanup 路径负责. Guest `attach` 是幂等恢复操作;host 在 request/ACK 边界不明确时立即重试一次,且整个 dial/ACK 过程受 lifecycle context cancellation 控制.
+`exec` 通过当前 ctl/MUX 创建 sibling process. Export/snapshot 的 quiesce gate 原子阻止新 exec/forward 进入不稳定窗口,并关闭、join 已放行的 exec/forward session;在飞 exec 被终止且不会在 `--resume` 后自动重跑. 应用 cgroup thaw 后，原 VM 上的参与者完成 resume，每个内存恢复实例中的参与者完成 restore。随后 Guest 重新开放 exec、forward、plugin 和应用重启，再向 Host 发送 ACK。详见 [Guest 生命周期约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#lifecycle-hooks)。 Host 在 ACK 与本端 MUX 建立后发布 ready,不会暴露仍处于 quiesce 的 exec gate. Guest mem_report 仅在 ACK 与 guest MUX 建立后恢复. Thaw 失败不发 ACK;ACK 失败不撤销已经完成的 thaw,仍由现有 host recovery/terminal-cleanup 路径负责. Guest `attach` 是幂等恢复操作;host 在 request/ACK 边界不明确时立即重试一次,且整个 dial/ACK 过程受 lifecycle context cancellation 控制.
 
 Guest 等 exec 输出到达真实 EOF 后才发送 `EXIT_STATUS`，不设置固定的退出后排空
 超时。若后代进程仍持有 stdout/stderr，直接子进程退出后 exec 仍会等待 EOF 或
@@ -709,8 +709,9 @@ T0 output/manifest/local-crypto/ref/Bundle/merge/config/source preflight
    Close usage admission and break Gauge continuity before the resource barrier.
 T1 enter MemoryController/Budget mutation barrier
 T2 lock and lift/drain memory.high
-T3 pause pinger and gate new host exec/forward;guest drains exec/forward and mem_report, freezes app, syncs,
-   closes MUX;after quiesced+EOF host joins residual exec/forward handlers
+T3 暂停 pinger，关闭新 exec/forward 准入。Guest 排空已放行会话，等待订阅者完成 quiesce；
+   systemd 模式还须等 sandbox-quiesce.target。本轮准备完成后关闭 Guest MUX、排空
+   mem_report、冻结应用并同步文件系统。Host 收到 quiesced 和 EOF 后收束剩余会话。
 T4 pause CH, quiesce all block backends
 T5 capture every data disk exactly once
 T6 build C1 from immutable C0 + source binding + captured disk refs

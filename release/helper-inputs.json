@@ -31,6 +31,13 @@
       ]
     },
     {
+      "name": "lifecycle-probe",
+      "env": "LIFECYCLE_PROBE_BIN",
+      "cases": [
+        "snapshot.lifecycle-hooks.sh"
+      ]
+    },
+    {
       "name": "cgroup-fork-probe",
       "env": "CGROUP_FORK_PROBE_BIN",
       "cases": [
