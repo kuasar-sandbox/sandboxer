@@ -1,0 +1,419 @@
+package artifact
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
+)
+
+// LivePlan is one frozen selection. Report and the service inventory are built
+// together, once. Closing a plan prevents new registrations and releases pins
+// only after its existing registrations have drained. It never writes payload.
+type LivePlan struct {
+	Result     PublishResult
+	Report     LivePublishReport
+	Disk       *DiskV1
+	DiskReport LiveDiskReport
+	owner      *livePublishTarget
+}
+
+func (p *LivePlan) Close() error {
+	if p == nil || p.owner == nil {
+		return nil
+	}
+	return p.owner.Close()
+}
+
+func (p *LivePlan) References() []string { return p.owner.inventory() }
+
+// Server borrows this plan; the caller owns the transport and must cancel it
+// before closing the plan. Authentication uses the task's fixed customer key.
+func (p *LivePlan) Server(key [32]byte, maxStreams uint32) (*live.Server, error) {
+	if p == nil || p.owner == nil {
+		return nil, errors.New("Live plan is missing")
+	}
+	objects := make(map[string]live.OpenArtifact, len(p.owner.objects))
+	for ref, object := range p.owner.objects {
+		objects[ref] = func(ctx context.Context) (*live.Artifact, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			release, err := p.owner.borrow()
+			if err != nil {
+				return nil, err
+			}
+			return &live.Artifact{Metadata: object.metadata, Source: object.source, Close: release}, nil
+		}
+	}
+	return live.NewServer(key, objects, maxStreams)
+}
+
+// PlanLive uses the same frozen graph traversal as ordinary publication. The
+// returned plan owns independent readers; Publisher.Close does not close it.
+func (p *Publisher) PlanLive(ctx context.Context, source FrozenPublishSource, options RewriteOptions) (_ *LivePlan, retErr error) {
+	if p == nil || p.storage == nil {
+		return nil, errors.New("Live publication requires storage")
+	}
+	if _, ok := p.target.(*livePublishTarget); !ok {
+		return nil, errors.New("Live plan requires the Live target")
+	}
+	ctx = context.WithValue(ctx, liveMetadataProofKey{}, true)
+	target := newLivePublishTarget()
+	op := *p
+	op.target, op.live = target, target
+	// A reference memo from a previous plan is not an independent reader pin.
+	op.diskMemo, op.memoryMemo, op.memoMu = nil, nil, nil
+	plan := &LivePlan{owner: target}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, plan.Close())
+		}
+	}()
+	if source.Disk != nil || source.DiskName != "" || filepath.Ext(source.Reference) == ".disk-checkpoint" {
+		if !options.empty() {
+			return nil, errors.New("selected disk publication does not accept E/S rewrite options")
+		}
+		if err := op.planLiveDisk(ctx, source, plan); err != nil {
+			return nil, err
+		}
+		return plan, nil
+	}
+	result, err := op.PublishFrozen(ctx, source, options)
+	if err != nil {
+		return nil, err
+	}
+	report, err := result.Report()
+	if err != nil {
+		return nil, err
+	}
+	plan.Result = result
+	plan.Report, err = NewLivePublishReport(report, target.inventory(), result.Role)
+	if err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+type liveIdentity struct {
+	SandboxID, CheckpointID, Anchor string
+}
+
+type liveObject struct {
+	metadata live.Metadata
+	source   sparse.Source
+}
+
+type livePublishTarget struct {
+	objects map[string]liveObject
+	closes  []func() error
+	pins    map[string]*liveFilePin
+	mu      sync.Mutex
+	readers int
+	closing bool
+	done    chan struct{}
+	err     error
+}
+
+func newLivePublishTarget() *livePublishTarget {
+	return &livePublishTarget{objects: make(map[string]liveObject), pins: make(map[string]*liveFilePin), done: make(chan struct{})}
+}
+
+func (t *livePublishTarget) inventory() []string {
+	refs := make([]string, 0, len(t.objects))
+	for ref := range t.objects {
+		refs = append(refs, ref)
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+func (t *livePublishTarget) retain(close func() error) { t.closes = append(t.closes, close) }
+
+func (t *livePublishTarget) borrow() (func() error, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return nil, os.ErrClosed
+	}
+	t.readers++
+	var once sync.Once
+	return func() error {
+		once.Do(func() {
+			t.mu.Lock()
+			t.readers--
+			finish := t.closing && t.readers == 0
+			t.mu.Unlock()
+			if finish {
+				t.finish()
+			}
+		})
+		return nil
+	}, nil
+}
+
+func (t *livePublishTarget) finish() {
+	for i := len(t.closes) - 1; i >= 0; i-- {
+		t.err = errors.Join(t.err, t.closes[i]())
+	}
+	close(t.done)
+}
+
+func (t *livePublishTarget) Close() error {
+	t.mu.Lock()
+	finish := !t.closing && t.readers == 0
+	t.closing = true
+	t.mu.Unlock()
+	if finish {
+		t.finish()
+	}
+	<-t.done
+	return t.err
+}
+
+func (t *livePublishTarget) Put(context.Context, LogicalRole, sparse.Source) (string, error) {
+	return "", errors.New("Live publication requires a frozen source identity")
+}
+
+func (t *livePublishTarget) put(ctx context.Context, role LogicalRole, source sparse.Source, identity liveIdentity) (string, error) {
+	if identity.Anchor == "" {
+		return "", fmt.Errorf("%s: 缺少稳定冻结身份，不能 Live 发布", role)
+	}
+	entry, err := locationPayloadName(role)
+	if err != nil {
+		return "", err
+	}
+	serviceRole := string(role)
+	if role == RoleSandbox {
+		serviceRole = "E"
+	}
+	if role == RoleSnapshot {
+		serviceRole = "S"
+	}
+	payloadSize := source.Size()
+	if provider, ok := source.(tarstream.IdentityProvider); ok {
+		payloadSize, _, _ = provider.PayloadCommitment()
+	}
+	if payloadSize > source.Size() || source.Size()-payloadSize > 64<<20 {
+		return "", errors.New("Live source has invalid metadata tail size")
+	}
+	// This is the real metadata tail, not a payload pre-read. It binds the
+	// resulting E/S references and output view to the original frozen version.
+	tail := make([]byte, int(source.Size()-payloadSize))
+	if len(tail) != 0 {
+		n, err := source.ReadAt(ctx, tail, payloadSize)
+		if n != len(tail) || err != nil {
+			return "", errors.Join(io.ErrUnexpectedEOF, err)
+		}
+	}
+	view, _ := json.Marshal(struct {
+		Entry             string
+		Size, PayloadSize uint64
+		Tail              [32]byte
+	}{entry, source.Size(), payloadSize, sha256.Sum256(tail)})
+	anchor := sha256.Sum256([]byte(identity.Anchor))
+	projection := sha256.Sum256(view)
+	ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: identity.SandboxID, CheckpointID: identity.CheckpointID,
+		ArtifactID: serviceRole + "/" + hex.EncodeToString(anchor[:]) + "/" + hex.EncodeToString(projection[:])})
+	if err != nil {
+		return "", err
+	}
+	if provider, ok := source.(tarstream.IdentityProvider); ok {
+		if digest, known := provider.TarStreamDigest(entry); known {
+			ref.DigestScheme, ref.Digest = "digest", hex.EncodeToString(digest[:])
+		}
+	}
+	raw := ref.String()
+	if _, ok := t.objects[raw]; !ok {
+		// Prepared views are random access but not all source implementations
+		// promise concurrent access. Serialize individual bounded source reads,
+		// never a whole artifact transfer or a connection's network operations.
+		view := &liveFrozenSource{Source: source, identity: identity}
+		t.objects[raw] = liveObject{metadata: live.Metadata{Ref: raw, Role: serviceRole, Entry: entry, Size: source.Size(), PayloadSize: payloadSize}, source: view}
+	}
+	return raw, nil
+}
+
+// liveFrozenSource is an operation-owned random-access view. Close only returns
+// a graph traversal's borrow; the plan owns the underlying source and pin.
+type liveFrozenSource struct {
+	sparse.Source
+	identity liveIdentity
+	lease    *liveFilePin
+	mu       sync.Mutex
+}
+
+func (*liveFrozenSource) Close() error                 { return nil }
+func (s *liveFrozenSource) LiveIdentity() liveIdentity { return s.identity }
+func (s *liveFrozenSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.lease.check(); err != nil {
+		return 0, err
+	}
+	n, err := s.Source.ReadAt(ctx, b, off)
+	if stale := s.lease.check(); stale != nil {
+		clear(b)
+		return 0, stale
+	}
+	return n, err
+}
+func (s *liveFrozenSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.lease.check(); err != nil {
+		return nil, err
+	}
+	r, err := s.Source.RunAt(off, limit)
+	if err != nil {
+		return nil, err
+	}
+	return liveFrozenRun{s, r.Offset(), r.End(), r.Kind()}, nil
+}
+func (s *liveFrozenSource) TarStreamDigest(name string) ([32]byte, bool) {
+	if provider, ok := s.Source.(tarstream.IdentityProvider); ok {
+		return provider.TarStreamDigest(name)
+	}
+	return [32]byte{}, false
+}
+func (s *liveFrozenSource) PayloadCommitment() (uint64, [32]byte, bool) {
+	if provider, ok := s.Source.(tarstream.IdentityProvider); ok {
+		return provider.PayloadCommitment()
+	}
+	return s.Size(), [32]byte{}, false
+}
+func (s *liveFrozenSource) ArtifactCarrier() carrier.Info { return carrier.Of(s.Source) }
+
+type liveFrozenRun struct {
+	source     *liveFrozenSource
+	start, end uint64
+	kind       sparse.RunKind
+}
+
+func (r liveFrozenRun) Offset() uint64       { return r.start }
+func (r liveFrozenRun) End() uint64          { return r.end }
+func (r liveFrozenRun) Kind() sparse.RunKind { return r.kind }
+func (r liveFrozenRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if off > r.end-r.start || uint64(len(b)) > r.end-r.start-off {
+		return 0, errors.New("Live run read outside bounds")
+	}
+	if r.kind != sparse.Data {
+		clear(b)
+		return len(b), nil
+	}
+	return r.source.ReadAt(ctx, b, r.start+off)
+}
+
+func liveSourceIdentity(source sparse.Source) liveIdentity {
+	if s, ok := source.(interface{ LiveIdentity() liveIdentity }); ok {
+		return s.LiveIdentity()
+	}
+	return liveIdentity{}
+}
+
+func liveDiffIdentity(generation, checkpoint string, view *diffstore.View) liveIdentity {
+	if generation == "" || view == nil || view.FrozenGeneration() == 0 {
+		return liveIdentity{}
+	}
+	info := view.Info()
+	return liveIdentity{CheckpointID: checkpoint, Anchor: fmt.Sprintf("diff/%s/%s/%d/%s", generation, info.DiffID, view.FrozenGeneration(), info.BaseID)}
+}
+
+func liveMemoryIdentity(root *snapshotfile.Root) liveIdentity {
+	if root.LocalCheckpoint == nil || root.LocalCheckpoint.Descriptor.MemoryID == "" {
+		return liveIdentity{}
+	}
+	d := root.LocalCheckpoint.Descriptor
+	return liveIdentity{CheckpointID: d.CheckpointID, Anchor: "memory/" + d.MemoryID}
+}
+
+func (p *Publisher) release(close func() error) error {
+	if p.live != nil {
+		p.live.retain(close)
+		return nil
+	}
+	return close()
+}
+
+func (p *Publisher) openLiveFile(ctx context.Context, path string, ref manifest.Ref) (_ *OpenedFile, _ *liveFilePin, retErr error) {
+	path, err := resolveFileTarget(path, ref, p.locations)
+	if err != nil {
+		return nil, nil, err
+	}
+	pin := p.live.pins[path]
+	if pin == nil {
+		pin, err = pinLiveFile(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		p.live.pins[path] = pin
+		p.live.retain(pin.Close)
+	}
+	if err := pin.check(); err != nil {
+		return nil, nil, err
+	}
+	// Open the leased inode, not the pathname again. Its independent file
+	// description does not hold the lease if a writer causes a lease break.
+	file, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", pin.file.Fd()))
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	pool := newCheckpointFilePool()
+	pool.entries[path] = &checkpointFileEntry{file: file, identity: info}
+	p.live.retain(pool.Close)
+	reader := &checkpointFileReader{pool: pool, path: path, identity: info}
+	var magic [4]byte
+	_, err = reader.ReadAt(magic[:], 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	codec, required, err := p.storage.readCodec(ref.Location != "")
+	if err != nil {
+		return nil, nil, err
+	}
+	var opened *OpenedFile
+	if magic == manifestBundleMagic {
+		opened, err = openManifestBundle(ctx, path, ref, p.storage.cfg, p.storage.keyFn, p.storage.Fetcher(), p.locations, reader)
+	} else {
+		opened, err = openTarstream(path, ref, codec, required, reader)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	p.live.retain(opened.Close)
+	return opened, pin, nil
+}
+
+func (p *Publisher) retainLiveOpened(opened *OpenedFile, pin *liveFilePin) fetch.Stream {
+	identity := liveIdentity{}
+	if key, ok := opened.RootManifestKey(); ok {
+		identity.Anchor = "manifest/" + manifest.HexKey(key)
+	} else {
+		scheme, digest := opened.Digest()
+		if digest != "" {
+			identity.Anchor = scheme + "/" + digest
+		}
+	}
+	return &liveFrozenSource{Source: opened, identity: identity, lease: pin}
+}

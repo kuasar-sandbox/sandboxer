@@ -137,6 +137,17 @@ func OpenRunSource(ctx context.Context, raw string, storage *artifact.ProcessSto
 	source := &RunSource{storage: storage, locations: locations, fetcher: storage.Fetcher()}
 	var stream fetch.Stream
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		stream, source.storage, err = storage.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		source.portableRef, err = source.storage.ScopeLiveRef(ref.String())
+		if err != nil {
+			stream.Close()
+			return nil, err
+		}
+		source.runtimeRef = source.portableRef
 	case manifest.RefSchemeManifest:
 		if source.fetcher == nil {
 			return nil, errors.New("manifest:// Sandbox requires artifact storage with a manifest fetcher")
@@ -209,6 +220,20 @@ func OpenRunSource(ctx context.Context, raw string, storage *artifact.ProcessSto
 		return nil, err
 	}
 	source.root = root
+	if opened, ok := stream.(*artifact.OpenedFile); ok && artifact.HasLiveGraph(root.Portable) {
+		scoped, closer, err := source.storage.OpenCheckpointLiveAccess(ctx, source.relativeDir)
+		if err != nil {
+			root.Close()
+			return nil, err
+		}
+		opened.RetainLiveAccess(closer)
+		source.storage = scoped
+	}
+	root.Portable, err = source.storage.ScopeLiveGraph(root.Portable)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
 	return source, nil
 }
 
@@ -233,7 +258,7 @@ func resolveRunSourceRef(raw string, locations config.RefLocations) (manifest.Re
 	if raw == "" {
 		return manifest.Ref{}, "", errors.New("empty Sandbox source")
 	}
-	if !strings.HasPrefix(raw, "file://") && !strings.HasPrefix(raw, "manifest://") {
+	if !strings.HasPrefix(raw, "file://") && !strings.HasPrefix(raw, "manifest://") && !strings.HasPrefix(raw, "live://") {
 		path, err := filepath.Abs(raw)
 		if err != nil {
 			return manifest.Ref{}, "", err

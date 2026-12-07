@@ -20,6 +20,14 @@ func preserveNamedCheckpointDependency(ctx context.Context, dep artifactDependen
 	if err != nil {
 		return "", err
 	}
+	if ref.Scheme == manifest.RefSchemeLive {
+		access, err := borrowRunStorage(opts)
+		if err != nil {
+			return "", err
+		}
+		defer access.Close()
+		return access.ScopeLiveRef(dep.raw)
+	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		physical, found, err := bundleManifestMergeRefWithLookup(ctx, dep.raw, opts, snapshotDependencyBundleLookup(dep, opts))
 		if err != nil {

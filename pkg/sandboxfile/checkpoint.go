@@ -3,6 +3,8 @@ package sandboxfile
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,8 +32,28 @@ type CheckpointNamedDisk struct {
 type Checkpoint struct {
 	Version      int                   `json:"version"`
 	CheckpointID string                `json:"checkpoint_id"`
+	Generation   string                `json:"generation,omitempty"`
 	Root         CheckpointDisk        `json:"root"`
 	Disks        []CheckpointNamedDisk `json:"disks"`
+}
+
+// NewFrozenGeneration is created once by the original capture. It is saved in
+// that capture's metadata, with no separate commit or persistence barrier.
+func NewFrozenGeneration() string {
+	var value [16]byte
+	rand.Read(value[:])
+	return hex.EncodeToString(value[:])
+}
+
+func ValidateFrozenGeneration(value string) error {
+	if value == "" { // Older captures remain usable by ordinary readers.
+		return nil
+	}
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != value {
+		return errors.New("invalid frozen generation")
+	}
+	return nil
 }
 
 func ValidateCheckpointID(id string) error {
@@ -58,6 +80,9 @@ func (c *Checkpoint) Validate(p *config.PortableSandboxConfig) error {
 		return errors.New("sandbox Checkpoint version is unsupported")
 	}
 	if err := ValidateCheckpointID(c.CheckpointID); err != nil {
+		return err
+	}
+	if err := ValidateFrozenGeneration(c.Generation); err != nil {
 		return err
 	}
 	if p == nil || !p.IsCheckpoint() {

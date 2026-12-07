@@ -52,8 +52,9 @@ type OpenedFile struct {
 	digestScheme  string
 	digest        string
 
-	closeOnce sync.Once
-	closeErr  error
+	closeOnce  sync.Once
+	closeErr   error
+	liveAccess io.Closer
 }
 
 func (f *OpenedFile) Format() FileFormat { return f.format }
@@ -113,8 +114,24 @@ func (f *OpenedFile) Close() error {
 		if f.bundleReader != nil {
 			f.closeErr = errors.Join(f.closeErr, f.bundleReader.Close())
 		}
+		if f.liveAccess != nil {
+			f.closeErr = errors.Join(f.closeErr, f.liveAccess.Close())
+		}
 	})
 	return f.closeErr
+}
+
+// RetainLiveAccess is called during root preparation, before exposing the file
+// to readers. The source root then owns its exact private binding resolver.
+func (f *OpenedFile) RetainLiveAccess(access io.Closer) {
+	if access == nil {
+		return
+	}
+	if f.liveAccess == nil {
+		f.liveAccess = access
+	} else {
+		f.liveAccess = liveAccessClosers{f.liveAccess, access}
+	}
 }
 
 // OpenFile detects encrypted tarstream, Manifest Bundle, or plaintext

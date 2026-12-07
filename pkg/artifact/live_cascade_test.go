@@ -1,0 +1,232 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
+)
+
+func serveLiveTestPlan(t *testing.T, ctx context.Context, plan *LivePlan, key [32]byte) (live.Endpoint, func()) {
+	t.Helper()
+	server, err := plan.Server(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, cancel := context.WithCancel(ctx)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go server.ServeConn(life, conn)
+		}
+	}()
+	endpoint, err := live.ParseEndpoint("tcp:" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return endpoint, func() { listener.Close(); cancel() }
+}
+
+func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	dir := t.TempDir()
+	sink := snapshot.NewFileSink(dir, "A", nil, false, nil)
+	defer sink.Close()
+	lower, _, err := sink.AbsorbOverlay(ctx, bytes.NewReader(bytes.Repeat([]byte{0x5b}, 8192)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, _ := publishPortable(t, lower)
+	logical, err := sandboxfile.BuildSource(publishSource(t, bytes.Repeat([]byte{0x6a}, 8192)), nil, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, path, err := sink.AbsorbSandbox(ctx, logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pA, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pA.Close()
+	planA, err := pA.PlanLive(ctx, FrozenPublishSource{Reference: path}, RewriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planA.Close()
+	endpoint, stopA := serveLiveTestPlan(t, ctx, planA, key)
+	defer stopA()
+	dest := t.TempDir()
+	owner, err := storage.NewLiveOwner(ctx, LiveOptions{Directory: dest, Owner: "B", Mode: "local", EnableCheckpoint: true, Inputs: []live.Input{{Endpoint: endpoint}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	owner.workers <- struct{}{}
+	owner.workers <- struct{}{}
+	access := storage.WithLiveOwner(owner)
+	ref, err := manifest.ParseRef(planA.Result.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, scope, err := access.OpenLive(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := sandboxfile.Open(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range portableDiskRefs(root.Portable) {
+		child, err := manifest.ParseRef(item.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if child.Scheme == manifest.RefSchemeLive {
+			s, _, err := scope.OpenLive(ctx, child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+		}
+	}
+	root.Close()
+	if err := owner.Seal(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	// Retention in a second checkpoint directory records private binding
+	// provenance. A fresh storage view must find B's holder without A's address.
+	retained := t.TempDir()
+	directoryOwner, err := diffstore.LockDirectory(retained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := access.RetainLiveAccess(directoryOwner); err != nil {
+		t.Fatal(err)
+	}
+	directoryOwner.Close()
+	privateRoot, err := scope.ScopeLiveRef(ref.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowed, closeAccess, err := storage.OpenCheckpointLiveAccess(ctx, retained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeAccess == nil {
+		t.Fatal("missing imported binding access")
+	}
+	pB, err := NewPublisher(borrowed, PublicationTarget{Kind: PublicationLive}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planB, err := pB.PlanLive(ctx, FrozenPublishSource{Reference: privateRoot}, RewriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, _ := json.Marshal(planB.Report)
+	if bytes.Contains(report, []byte("@source:")) {
+		t.Fatalf("receiver alias leaked in report: %s", report)
+	}
+	for _, raw := range planB.References() {
+		r, err := manifest.ParseRef(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc, err := manifest.ParseLiveLocator(r.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loc.SandboxID != "B" || r.Source != "" {
+			t.Fatalf("C received non-B identity: %s", raw)
+		}
+	}
+	endpointB, stopB := serveLiveTestPlan(t, ctx, planB, key)
+	conn, err := net.Dial(endpointB.Network, endpointB.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := live.NewSession(ctx, conn, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var layer string
+	for _, raw := range planB.References() {
+		r, _ := manifest.ParseRef(raw)
+		loc, _ := manifest.ParseLiveLocator(r.Path)
+		if strings.HasPrefix(loc.ArtifactID, "overlay/") {
+			layer = raw
+		}
+	}
+	if layer == "" {
+		t.Fatal("missing cascade disk layer")
+	}
+	fromB, err := client.Open(ctx, layer, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [32]byte
+	if _, err := fromB.ReadAt(ctx, got[:], 100); err != nil || got[0] != 0x5b {
+		t.Fatalf("pending cascade: %x %v", got, err)
+	}
+	<-owner.workers
+	<-owner.workers
+	if err := owner.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stopA()
+	if _, err := fromB.ReadAt(ctx, got[:], 4096); err != nil || got[0] != 0x5b {
+		t.Fatalf("cascade changed after B completion: %x %v", got, err)
+	}
+	fromB.Close()
+	client.Close()
+	stopB()
+	planB.Close()
+	pB.Close()
+	closeAccess.Close()
+	// The same retained input can now be published as ordinary local files.
+	localAccess, closeLocal, err := storage.OpenCheckpointLiveAccess(ctx, retained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLocal.Close()
+	localPublisher, err := NewDirectoryPublisher(localAccess, t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localPublisher.Close()
+	result, err := localPublisher.Publish(ctx, privateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range result.SandboxRefs {
+		if strings.HasPrefix(raw, "live://") {
+			t.Fatalf("ordinary publication retained Live dependency: %s", raw)
+		}
+	}
+}

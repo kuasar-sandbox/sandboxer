@@ -30,6 +30,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -53,6 +54,9 @@ type RuntimeDiskSpec struct {
 type RuntimeSpec struct {
 	RunID                           string // exact execution generation; empty generates a fresh identity
 	EnableCheckpoint                bool
+	CheckpointMode                  string // local|bundle for newly saved checkpoint data
+	LiveFrom                        []live.Input
+	LiveFiles                       map[int]*os.File
 	CurrentRun                      *artifact.CurrentRun
 	preparedHost                    *preparedHostIdentity
 	acceptCompletedRun              bool // standalone Run only; never a running SDK Launch
@@ -178,7 +182,10 @@ type Runtime struct {
 	diskCache                *diffstore.Cache  // may be borrowed on restore
 	diskStorage              *artifact.ProcessStorage
 	diskFatal                func(error)
-	diskOwned                []runtimeOwnedDisk // writers created by BindDisk
+	diskOwned                []runtimeOwnedDisk          // writers created by BindDisk
+	liveBindAttempts         map[string]*liveBindAttempt // capture gate
+	liveBindOwners           []*artifact.LiveOwner       // mu
+	liveBindAccess           []io.Closer                 // capture gate; closed after VM readers
 
 	checkpointCleanup                  func() error
 	checkpointOwner                    *diffstore.DirectoryOwner
@@ -219,6 +226,9 @@ type Runtime struct {
 	cache                              *diffstore.Cache
 	cacheStop                          func()
 	storage                            *artifact.ProcessStorage
+	ownedStorage                       *artifact.ProcessStorage
+	liveOwner                          *artifact.LiveOwner
+	ownLiveOwner                       bool
 	ownStorage                         bool
 	reaped                             <-chan struct{} // actual VMM Wait, before resource cleanup
 	exitDone                           chan struct{}
@@ -335,6 +345,22 @@ type preparedHostIdentity struct {
 }
 
 func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostIdentity) (_ *Runtime, retErr error) {
+	mode, err := NormalizeCheckpointMode(spec.EnableCheckpoint, spec.CheckpointMode)
+	if err != nil {
+		return nil, err
+	}
+	spec.CheckpointMode = mode
+	if len(spec.LiveFrom) > 0 && !spec.EnableCheckpoint {
+		return nil, errors.New("Live sources require enable-checkpoint")
+	}
+	spec.LiveFrom = append([]live.Input(nil), spec.LiveFrom...)
+	if spec.LiveFiles != nil {
+		files := make(map[int]*os.File, len(spec.LiveFiles))
+		for fd, file := range spec.LiveFiles {
+			files[fd] = file
+		}
+		spec.LiveFiles = files
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -702,11 +728,26 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			return fail(err)
 		}
 		r.ownStorage = true
+		r.ownedStorage = spec.Storage
 	}
 	r.storage = spec.Storage
+	if len(r.spec.LiveFrom) > 0 {
+		if r.storage.LiveOwner() != nil {
+			return fail(errors.New("Live sources already have a receiving owner"))
+		}
+		owner, err := r.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(r.baseDir, "checkpoint"), Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: r.spec.EnableCheckpoint, Inputs: r.spec.LiveFrom, Files: r.spec.LiveFiles})
+		if err != nil {
+			return fail(err)
+		}
+		r.liveOwner, r.ownLiveOwner = owner, true
+		spec.Storage = spec.Storage.WithLiveOwner(owner)
+		r.storage = spec.Storage
+	} else {
+		r.liveOwner = r.storage.LiveOwner()
+	}
 	if spec.legacyAccess == nil && (r.spec.EnableCheckpoint || (spec.SourceBinding != nil && spec.SourceBinding.Checkpoint != nil)) {
 		checkpointStorage := opaqueLaunchStorage(spec)
-		prepared, release, err := prepareColdCheckpoint(ctx, RunOptions{checkpointStorage: checkpointStorage, EnableCheckpoint: r.spec.EnableCheckpoint, Cfg: cfg, PortableConfig: spec.PortableConfig, SourceBinding: spec.SourceBinding, ManifestCfg: launchManifestConfig(spec), Fetcher: launchFetcher(spec), BundleReader: spec.BundleReader, BundleFetcher: spec.BundleFetcher, RefLocations: spec.RefLocations, CustomerKeyFn: launchKey(spec), LocalCodec: launchCodec(spec), LocalRequired: launchRequired(spec), SandboxID: r.sandboxID, PathID: r.pathID, BaseRoot: r.spec.BaseRoot})
+		prepared, release, err := prepareColdCheckpoint(ctx, RunOptions{checkpointStorage: checkpointStorage, EnableCheckpoint: r.spec.EnableCheckpoint, CheckpointMode: r.spec.CheckpointMode, Cfg: cfg, PortableConfig: spec.PortableConfig, SourceBinding: spec.SourceBinding, ManifestCfg: launchManifestConfig(spec), Fetcher: launchFetcher(spec), BundleReader: spec.BundleReader, BundleFetcher: spec.BundleFetcher, RefLocations: spec.RefLocations, CustomerKeyFn: launchKey(spec), LocalCodec: launchCodec(spec), LocalRequired: launchRequired(spec), SandboxID: r.sandboxID, PathID: r.pathID, BaseRoot: r.spec.BaseRoot})
 		if err != nil {
 			return fail(err)
 		}
@@ -821,6 +862,11 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	}
 	if err := MaterializeImageDefaults(cfg, preparation.imageDefaults); err != nil {
 		return fail(err)
+	}
+	if liveOwner := r.diskStorage.LiveOwner(); liveOwner != nil {
+		if err := liveOwner.Seal(ctx, r.spec.RuntimeRoot); err != nil {
+			return fail(err)
+		}
 	}
 	var portable *config.PortableSandboxConfig
 	if spec.PortableConfig != nil {
@@ -1254,11 +1300,11 @@ func openLaunchFile(ctx context.Context, s LaunchSpec, path string, ref manifest
 	// that configuration instead of reconstructing it from public LaunchSpec
 	// fields when the caller did not explicitly override access.
 	if storage := opaqueLaunchStorage(s); storage != nil {
-		return storage.OpenFileWithLocations(ctx, path, ref, locations)
+		return storage.OpenStreamWithLocations(ctx, path, ref, locations)
 	}
 	if s.Storage != nil && launchManifestConfig(s) == s.Storage.ManifestConfig() &&
 		(s.legacyAccess == nil || s.legacyAccess.checkpointStorage == s.Storage) {
-		return s.Storage.BorrowWithFetcher(launchFetcher(s)).OpenFileWithLocations(ctx, path, ref, locations)
+		return s.Storage.BorrowWithFetcher(launchFetcher(s)).OpenStreamWithLocations(ctx, path, ref, locations)
 	}
 	return artifact.OpenFileWithLocations(ctx, path, ref, launchManifestConfig(s), launchKey(s), launchFetcher(s), locations, launchCodec(s), launchRequired(s))
 }
@@ -1457,7 +1503,17 @@ func (r *Runtime) cleanupResources() (retErr error) {
 		retErr = errors.Join(retErr, r.diskStorage.Close())
 	}
 	if r.ownStorage {
-		retErr = errors.Join(retErr, r.storage.Close())
+		storage := r.ownedStorage
+		if storage == nil {
+			storage = r.storage
+		}
+		retErr = errors.Join(retErr, storage.Close())
+	}
+	r.mu.Lock()
+	failedLive := r.ownLiveOwner && !r.launchSucceeded
+	r.mu.Unlock()
+	if failedLive && r.liveOwner != nil {
+		retErr = errors.Join(retErr, r.liveOwner.Close())
 	}
 	if r.hooks != nil {
 		r.hooks.Release("runtime-close")

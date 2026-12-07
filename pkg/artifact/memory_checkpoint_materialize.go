@@ -46,6 +46,11 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 			if err != nil {
 				return nil, nil, err
 			}
+			if p.live != nil {
+				id := liveMemoryIdentity(root)
+				id.Anchor += "/history"
+				historySource = &liveFrozenSource{Source: historySource, identity: id}
+			}
 			raw, err := p.registerFrozenSource(ctx, RoleSnapshot, historySource, inherited)
 			if err != nil {
 				return nil, nil, err
@@ -65,6 +70,9 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 	materialized, err := snapshotfile.Open(ctx, borrowedMemorySource{source})
 	if err != nil {
 		return nil, nil, err
+	}
+	if p.live != nil {
+		materialized.FullStream = &liveFrozenSource{Source: materialized.FullStream, identity: liveMemoryIdentity(root)}
 	}
 	return materialized, cleanup, nil
 }

@@ -23,6 +23,8 @@ type RewriteOptions struct {
 	SkipVerify   bool
 }
 
+type liveMetadataProofKey struct{}
+
 func compareSparseStreams(ctx context.Context, left, right sparse.Source) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -38,6 +40,9 @@ func compareSparseStreams(ctx context.Context, left, right sparse.Source) error 
 				return nil
 			}
 		}
+	}
+	if metadataOnly, _ := ctx.Value(liveMetadataProofKey{}).(bool); metadataOnly {
+		return errors.New("Live equivalence requires payload reads; use ordinary offline publication or the existing explicit skip-verification option")
 	}
 	const budget = 64 << 10
 	lbuf, rbuf := make([]byte, budget), make([]byte, budget)

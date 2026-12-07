@@ -23,6 +23,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/readiness"
 	runtimesdk "github.com/kuasar-sandbox/sandboxer/pkg/runtime"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/stdio"
 	"github.com/kuasar-sandbox/sandboxer/pkg/util"
 )
@@ -47,6 +48,9 @@ func runCmd(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 
 	enableCheckpoint := fs.Bool("enable-checkpoint", false, "retain versioned writable disks in BaseRoot/PathID/checkpoint")
+	checkpointMode := fs.String("checkpoint-mode", "", "carrier for new checkpoint data: local|bundle (default local; requires --enable-checkpoint)")
+	var liveInputs liveInputFlags
+	fs.Var(&liveInputs, "live-from", "Live source [name=]uds:/path|tcp:host:port|fd:N (repeatable; requires --enable-checkpoint)")
 	retainInstance := fs.String("retain-instance", "", "parent object instance owning the current disks (requires --run-id)")
 	currentRunID := fs.String("run-id", "", "exact execution identity (generated when omitted)")
 	configPath := fs.String("config", "", "sandbox.yaml path(s), ':'-separated, merged front-to-back (or SANDBOX_CONFIG env)")
@@ -105,6 +109,25 @@ func runCmd(args []string) int {
 			"LOCAL = UDS path or fd=N; TARGET = host:port or /path|@abstract (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	checkpointModeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "checkpoint-mode" {
+			checkpointModeSet = true
+		}
+	})
+	if checkpointModeSet && (!*enableCheckpoint || *checkpointMode == "") {
+		fmt.Fprintln(os.Stderr, "sandbox-ctl run: explicit --checkpoint-mode requires --enable-checkpoint and local or bundle")
+		return 2
+	}
+	mode, err := sandbox.NormalizeCheckpointMode(*enableCheckpoint, *checkpointMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox-ctl run: %v\n", err)
+		return 2
+	}
+	if len(liveInputs) > 0 && !*enableCheckpoint {
+		fmt.Fprintln(os.Stderr, "sandbox-ctl run: --live-from requires --enable-checkpoint")
 		return 2
 	}
 	diagnostics, closeLog, err := componentLog(*logTo)
@@ -330,6 +353,19 @@ func runCmd(args []string) int {
 	defer signal.Stop(runSignals)
 	ctx, stopRunSignals := sandbox.RunSignalContext(context.Background(), runSignals)
 	defer stopRunSignals()
+	var liveOwner *artifact.LiveOwner
+	if len(liveInputs) > 0 {
+		if *sandboxID == "" {
+			*sandboxID = "sb-" + sandboxfile.NewFrozenGeneration()
+		}
+		liveOwner, err = prepareRunLive(context.Background(), processStorage, liveInputs, *enableCheckpoint, mode, br, *sandboxID, *pathID)
+		if err != nil {
+			fmt.Fprintf(diagnostics, "sandbox-ctl run: Live sources: %v\n", err)
+			return 1
+		}
+		defer liveOwner.Close()
+		processStorage = processStorage.WithLiveOwner(liveOwner)
+	}
 
 	// Restore mode dispatch.
 	var currentRun *artifact.CurrentRun
@@ -343,7 +379,7 @@ func runCmd(args []string) int {
 	if restoreR != "" {
 		return runRestore(ctx, cfg, presence, manifestCfg, restoreR,
 			*sandboxID, *pathID, chBin, rd, br, *statsJSON, stdioMode, *pingFatal, *statsInterval, forwards, refLocations,
-			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{Checkpoint: *enableCheckpoint, CurrentRun: currentRun, RunID: *currentRunID})
+			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{Checkpoint: *enableCheckpoint, Mode: mode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
 	}
 
 	var sourceLaunch sandbox.LaunchSpec
@@ -369,10 +405,14 @@ func runCmd(args []string) int {
 		if sourceLaunch.Fetcher != nil {
 			manifestFetcher = sourceLaunch.Fetcher
 		}
+		if sourceLaunch.Storage != nil {
+			processStorage = sourceLaunch.Storage
+		}
 	}
 
 	exit, err := sandbox.Run(ctx, sandbox.RunOptions{
 		EnableCheckpoint:   *enableCheckpoint,
+		CheckpointMode:     mode,
 		CurrentRun:         currentRun,
 		RunID:              *currentRunID,
 		Cfg:                cfg,
@@ -403,13 +443,21 @@ func runCmd(args []string) int {
 		fmt.Fprintln(diagnostics, err)
 		return 1
 	}
+	if liveOwner != nil {
+		if err := liveOwner.Wait(context.Background()); err != nil {
+			fmt.Fprintln(diagnostics, err)
+			return 1
+		}
+	}
 	return exit
 }
 
 type runRetentionOptions struct {
 	RunID      string
 	Checkpoint bool
+	Mode       string
 	CurrentRun *artifact.CurrentRun
+	Storage    *artifact.ProcessStorage
 }
 
 // runRestore parses the snapshot reference and waits on the SDK restore owner.
@@ -432,13 +480,15 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 		snapshotKey  string
 		snapshotRef  string
 	)
-	if strings.HasPrefix(ref, "manifest://") || strings.HasPrefix(ref, "file://") {
+	if strings.HasPrefix(ref, "manifest://") || strings.HasPrefix(ref, "file://") || strings.HasPrefix(ref, "live://") {
 		parsed, err := manifest.ParseRef(ref)
 		if err != nil {
 			fmt.Fprintln(diagnostics, err)
 			return 2
 		}
 		switch parsed.Scheme {
+		case manifest.RefSchemeLive:
+			snapshotRef = parsed.String()
 		case manifest.RefSchemeManifest:
 			snapshotRef = parsed.String()
 			snapshotKey = parsed.Path
@@ -465,7 +515,9 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 		retention = checkpointOptions[0]
 	}
 	runtime, err := runtimesdk.Restore(ctx, runtimesdk.RestoreSpec{
+		Storage:             retention.Storage,
 		EnableCheckpoint:    retention.Checkpoint,
+		CheckpointMode:      retention.Mode,
 		CurrentRun:          retention.CurrentRun,
 		RunID:               retention.RunID,
 		SnapshotPath:        snapshotPath,

@@ -65,7 +65,7 @@ func captureCheckpointAtFreeze(ctx context.Context, s ExportSources, sink Artifa
 	if c == nil {
 		return nil, errors.New("checkpoint capture state missing")
 	}
-	refs := &sandboxfile.Checkpoint{Version: 1, CheckpointID: s.CheckpointID, Disks: make([]sandboxfile.CheckpointNamedDisk, 0, len(s.Diffs)-1)}
+	refs := &sandboxfile.Checkpoint{Version: 1, CheckpointID: s.CheckpointID, Generation: sandboxfile.NewFrozenGeneration(), Disks: make([]sandboxfile.CheckpointNamedDisk, 0, len(s.Diffs)-1)}
 	for i, d := range s.Diffs {
 		if i > 0 && s.PortableConfig.Boot.Disks[i-1].Slot != nil {
 			refs.Version = 2

@@ -1,0 +1,224 @@
+package live
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sort"
+	"sync"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+)
+
+// SwitchingSource preserves one verified logical layout across backend changes.
+// A Run captures only its interval; every ReadAt borrows the currently active
+// backend. Switching never waits for earlier I/O or a RELEASE acknowledgement.
+type SwitchingSource struct {
+	metadata     Metadata
+	layout       []layoutRun
+	mu           sync.Mutex
+	active       *sourceBackend
+	refs         int
+	closed       bool
+	ownerOnce    sync.Once
+	closedSignal chan struct{}
+	retired      sync.WaitGroup
+	retireDone   []<-chan struct{}
+}
+
+type sourceBackend struct {
+	stream   fetch.Stream
+	users    int
+	retired  bool
+	complete bool
+	drained  chan struct{}
+}
+
+func NewSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSource, error) {
+	if stream == nil || metadata.Validate() != nil || stream.Size() != metadata.Size {
+		return nil, errors.New("live: invalid switching source")
+	}
+	s := &SwitchingSource{metadata: metadata, active: &sourceBackend{stream: stream, drained: make(chan struct{})}, refs: 1, closedSignal: make(chan struct{})}
+	if remote, ok := stream.(interface {
+		Metadata() Metadata
+		verifiedLayout() []layoutRun
+	}); ok {
+		if metadata != remote.Metadata() {
+			return nil, errors.New("live: switching source metadata changed")
+		}
+		// The transport already validated and owns this immutable layout.
+		s.layout = remote.verifiedLayout()
+	} else {
+		for off := uint64(0); off < stream.Size(); {
+			run, err := stream.RunAt(off, stream.Size()-off)
+			if err != nil {
+				return nil, err
+			}
+			if run == nil || run.Offset() != off || run.End() <= off || run.End() > stream.Size() || run.Kind() > sparse.Data {
+				return nil, ErrProtocol
+			}
+			s.layout = append(s.layout, layoutRun{start: off, end: run.End(), kind: run.Kind()})
+			off = run.End()
+		}
+	}
+	return s, nil
+}
+
+func (s *SwitchingSource) Metadata() Metadata { return s.metadata }
+func (s *SwitchingSource) Size() uint64       { return s.metadata.Size }
+func (s *SwitchingSource) PayloadCommitment() (uint64, [32]byte, bool) {
+	return s.metadata.PayloadSize, [32]byte{}, false
+}
+func (*SwitchingSource) TarStreamDigest(string) ([32]byte, bool) { return [32]byte{}, false }
+
+func (s *SwitchingSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	backend := s.active
+	backend.users++
+	s.mu.Unlock()
+	n, err := backend.stream.ReadAt(ctx, b, off)
+	s.mu.Lock()
+	backend.users--
+	if backend.retired && backend.users == 0 {
+		close(backend.drained)
+	}
+	s.mu.Unlock()
+	return n, err
+}
+
+func (s *SwitchingSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	if off >= s.Size() {
+		return nil, io.EOF
+	}
+	if limit == 0 {
+		return nil, errors.New("live: zero run limit")
+	}
+	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > off })
+	if i == len(s.layout) {
+		return nil, ErrProtocol
+	}
+	r := s.layout[i]
+	return switchingRun{s, off, min(r.end, off+min(limit, s.Size()-off)), r.kind}, nil
+}
+
+type switchingRun struct {
+	source     *SwitchingSource
+	start, end uint64
+	kind       sparse.RunKind
+}
+
+func (r switchingRun) Offset() uint64       { return r.start }
+func (r switchingRun) End() uint64          { return r.end }
+func (r switchingRun) Kind() sparse.RunKind { return r.kind }
+func (r switchingRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if off > r.end-r.start || uint64(len(b)) > r.end-r.start-off {
+		return 0, errors.New("live: read outside stable run")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.kind != sparse.Data {
+		clear(b)
+		return len(b), nil
+	}
+	return r.source.ReadAt(ctx, b, r.start+off)
+}
+
+func (s *SwitchingSource) retireLocked(backend *sourceBackend, complete bool) {
+	backend.retired, backend.complete = true, complete
+	if backend.users == 0 {
+		close(backend.drained)
+	}
+	s.retired.Add(1)
+	finished := make(chan struct{})
+	s.retireDone = append(s.retireDone, finished)
+	go func() {
+		defer s.retired.Done()
+		defer close(finished)
+		<-backend.drained
+		if complete {
+			if source, ok := backend.stream.(interface{ Completed() }); ok {
+				source.Completed()
+			}
+		}
+		_ = backend.stream.Close()
+	}()
+}
+
+// SwitchLocal takes ownership of local only on success. The receiver verifies
+// the role, logical identity and metadata before publishing its local binding.
+func (s *SwitchingSource) SwitchLocal(local fetch.Stream) error {
+	if local == nil || local.Size() != s.Size() {
+		return errors.New("live: local source size changed")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return io.ErrClosedPipe
+	}
+	old := s.active
+	s.active = &sourceBackend{stream: local, drained: make(chan struct{})}
+	s.retireLocked(old, true)
+	return nil
+}
+
+type sourceBorrow struct {
+	*SwitchingSource
+	once sync.Once
+}
+
+func (b *sourceBorrow) Close() error {
+	b.once.Do(func() { _ = b.SwitchingSource.release() })
+	return nil
+}
+
+func (s *SwitchingSource) Borrow() (fetch.Stream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, io.ErrClosedPipe
+	}
+	s.refs++
+	return &sourceBorrow{SwitchingSource: s}, nil
+}
+
+// Close returns the owner's reference. Borrowed runtime, metadata and receiver
+// readers retain theirs independently. Closing a borrow cannot retire others.
+func (s *SwitchingSource) Close() error { s.ownerOnce.Do(func() { _ = s.release() }); return nil }
+func (s *SwitchingSource) release() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.refs--
+	if s.refs == 0 {
+		s.closed = true
+		s.retireLocked(s.active, false)
+		close(s.closedSignal)
+	}
+	return nil
+}
+
+// WaitClosed is for final owner shutdown after all borrows have been returned.
+// It is never on the local visibility or foreground read path.
+func (s *SwitchingSource) WaitClosed() { <-s.closedSignal; s.retired.Wait() }
+
+// WaitRemoteDrained is used only after the owner's one local switch. It does
+// not block new reads and does not wait for local borrowers to close.
+func (s *SwitchingSource) WaitRemoteDrained() {
+	s.mu.Lock()
+	done := append([]<-chan struct{}(nil), s.retireDone...)
+	s.mu.Unlock()
+	for _, ch := range done {
+		<-ch
+	}
+}

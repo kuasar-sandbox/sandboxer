@@ -1727,9 +1727,9 @@ func requireRuntimeFileAbs(field, uri string) error {
 func requireAbsIfFile(field, uri string) error {
 	ref, err := manifest.ParseBaseRef(uri)
 	if err != nil {
-		return fmt.Errorf("%s must be file:// or manifest:// (got %q)", field, uri)
+		return fmt.Errorf("%s must be file://, manifest:// or live:// (got %q)", field, uri)
 	}
-	if ref.Scheme == manifest.RefSchemeManifest {
+	if ref.Scheme == manifest.RefSchemeManifest || ref.Scheme == manifest.RefSchemeLive {
 		return nil
 	}
 	if ref.Location != "" {

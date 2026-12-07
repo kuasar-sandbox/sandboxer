@@ -26,6 +26,7 @@ type DiskCheckpoint struct {
 	Run          *CurrentRun               `json:"run,omitempty"`
 	DirectoryID  string                    `json:"directory_id"`
 	CheckpointID string                    `json:"checkpoint_id"`
+	Generation   string                    `json:"generation,omitempty"`
 	DiffID       string                    `json:"diff_id"`
 	Capacity     int64                     `json:"capacity"`
 	BaseID       string                    `json:"base_id"`
@@ -46,6 +47,9 @@ func (d DiskCheckpoint) validate() error {
 		}
 	}
 	if err := sandboxfile.ValidateCheckpointID(d.CheckpointID); err != nil {
+		return err
+	}
+	if err := sandboxfile.ValidateFrozenGeneration(d.Generation); err != nil {
 		return err
 	}
 	if _, err := checkpointDiffPath("", d.DiffID); err != nil && !os.IsNotExist(err) {
@@ -104,7 +108,7 @@ func WriteDiskCheckpointContext(ctx context.Context, owner *diffstore.DirectoryO
 	if err := owner.Validate(); err != nil {
 		return "", err
 	}
-	d := DiskCheckpoint{Version: 1, Kind: "disk-checkpoint", SandboxID: sandboxID, Run: run, DirectoryID: owner.Identity, CheckpointID: id, DiffID: diffID, Capacity: capacity, BaseID: DiffCheckpointBaseID(disk.PortableRootConfig), Disk: disk, Locations: locations}
+	d := DiskCheckpoint{Version: 1, Kind: "disk-checkpoint", SandboxID: sandboxID, Run: run, DirectoryID: owner.Identity, CheckpointID: id, Generation: sandboxfile.NewFrozenGeneration(), DiffID: diffID, Capacity: capacity, BaseID: DiffCheckpointBaseID(disk.PortableRootConfig), Disk: disk, Locations: locations}
 	if err := d.validate(); err != nil {
 		return "", err
 	}

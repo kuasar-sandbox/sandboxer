@@ -14,6 +14,71 @@ checkpoint persistence and administration. The [memory subsystem](memory.md)
 owns capture and restore of memory pages. Accelerator owns generic tarstream,
 Manifest and Bundle bytes; this page owns their E/S interpretation.
 
+## Live Publish
+
+Live Publish exposes an already frozen E, S, DiskV1, or checkpoint before copying
+its payload. The receiver fetches required metadata and demand reads immediately,
+while receiving every reachable Live layer in the background. It uses ordinary
+capture sinks and completion semantics: there is no additional fsync, durability
+barrier, payload prescan, or completed-carrier reread. See [proposal #521](https://github.com/kuasar-sandbox/sandboxer/issues/521).
+
+```sh
+sandbox-ctl publish --live=dry-run --json SOURCE
+sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
+sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
+sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
+sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
+  --live-from uds:/run/sandbox/live.sock
+sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
+  --live-from fd:3 --live-from U=tcp:node-c:19090
+```
+
+Supply the existing kernel/runtime, manifest key and host configuration as for
+ordinary run/restore. Both peers use the same customer key for authentication.
+Read the one complete ready line; waiting for the publisher to exit waits for
+the service lifetime. JSON includes `live` and, when true, the exact sorted
+`liveRefs` service inventory. Empty Live plans exit immediately. Service logs and
+the default protected UDS address go to stderr. A bare `--live` leaves the next
+argument as SOURCE; explicit values use `--live=...`. Directory destinations and
+output `--mode` do not apply to Live. Ordinary publishing is unchanged.
+
+`live://` identifies a frozen generation, not an endpoint. Optional `@source:T`
+selects a receiver-local route; unqualified children inherit their parent's route.
+Default and named `--live-from` entries accept UDS, TCP and connected FDs. Duplicate
+names and distinct FD numbers referring to the same socket are rejected. No
+resolver searches unrelated endpoints. A complete matching local binding or
+verified local holder can satisfy an open without the original publisher.
+`ProcessStorage.RequiredLiveSources` queries the routes needed by already known
+refs without connecting to an external endpoint or creating a receiver; an online
+root can reveal additional routes when opened.
+
+The instance's `--checkpoint-mode=local|bundle` (default `local`) applies to new
+memfd saves, Live reception and later BindDisk. Explicit mode requires
+`--enable-checkpoint`; `checkpoint create --mode` is rejected. Existing carriers
+keep their format. Holders are created on demand without another enable switch.
+The run process can outlive its VM while retained Live layers finish or borrowed
+readers remain. Each completed layer switches independently; new reads do not wait
+for older reads to drain. Only after the whole selected Live closure is complete
+may the original publisher disappear. Store/location/runtime dependencies keep
+their ordinary availability requirements.
+
+SDK `Runtime.BindDiskWithFiles` and `ctl.BindDiskWithFiles` accept a context,
+`BindDiskRequest` and borrowed `[]*os.File`. `live_from` entries carry optional
+`source` and trusted `binding_id`, plus exactly one `endpoint` or `fd_index`.
+Endpoint entries use UDS/TCP; indices cover the received FD array exactly once.
+Save `attempt_id` (from `ctl.NewBindAttemptID`) and `expected_run_id` for retries.
+Done acknowledges the installed topology, not background completion. A known
+binding can be reused or reauthenticated with a replacement connection without
+creating another receiver or writer. Network preparation runs outside capture.
+
+`LiveOwner.Status` reports each layer's source, binding, phase, byte count,
+timestamps, attempts and last error. A local write failure leaves network-backed
+foreground reads available; ENOSPC retries are bounded. Incomplete records remain
+incomplete. Missing proof or a missing recorded carrier is an explicit error,
+never repaired by scanning files or silently downloading the layer again.
+Checkpoint cleanup honors reader pins and removes only recorded unretained Live
+carriers in its own receiving directories.
+
 <a id="artifact-model"></a>
 
 ## Artifact model
@@ -239,7 +304,7 @@ sandbox-ctl publish \
 
 Anonymous directories use `publish --output DIR` and keep basenames in public references and reports. They share the named-location protocol: O_EXCL creation at the final content path, Close followed by reopened validation, and bounded verification of an existing concurrent target. Failure removes only an incomplete file still owned by that call. No target link/rename/semantic aliases or complete payload/memory-carrier staging is used. Committed dependencies may remain after later failure; this is not an fsync-level graph transaction. Generated directory sources may need an identity pass; Store publication adds no tarstream identity prepass.
 
-`publish --mode local|bundle` (default `local`) selects the file carrier only for payloads generated by this operation: tarstream for `local`, Manifest Bundle for `bundle`. Copying, moving, or changing only metadata/references inherits each source's actual carrier. Extracting an existing disk payload from E also inherits its carrier: removing the E envelope or changing the artifact role does not generate new payload. E and S are independent, so all four combinations are supported. Disk checkpoint create only pins DIFF versions and rejects mode; publication uses its mode when generating disk payloads. A memory Holder saves its actual carrier with the creation mode, and later publication inherits it; an E materialized alongside it still uses publication mode. Manifest Store always receives native Manifests/Chunks without extra tarstream or Bundle staging. SDK callers use `Publisher.WithMode` and `PublishDiskRequest.Mode`.
+`publish --mode local|bundle` (default `local`) selects the file carrier only for payloads generated by this operation: tarstream for `local`, Manifest Bundle for `bundle`. Copying, moving, or changing only metadata/references inherits each source's actual carrier. Extracting an existing disk payload from E also inherits its carrier: removing the E envelope or changing the artifact role does not generate new payload. E and S are independent, so all four combinations are supported. Disk checkpoint create only pins DIFF versions and rejects mode; publication uses its mode when generating disk payloads. A memory Holder saves its actual carrier with the instance startup checkpoint-mode, and later publication inherits it; an E materialized alongside it still uses publication mode. Manifest Store always receives native Manifests/Chunks without extra tarstream or Bundle staging. SDK callers use `Publisher.WithMode` and `PublishDiskRequest.Mode`.
 
 <a id="reference-rewriting"></a>
 

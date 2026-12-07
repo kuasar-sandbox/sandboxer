@@ -7,13 +7,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 arch="$1"; output="$2"; shift 2
 case "$arch" in x86_64|aarch64) ;; *) exit 2 ;; esac
 [ "$#" -gt 0 ] || set -- usage-probe cgroup-fork-probe artifact-ref launch-recovery \
-    dirty-memory-guest memorycompare memorybaseline cloud-hypervisor-compat
+    dirty-memory-guest memorycompare memorybaseline cloud-hypervisor-compat live-bind
 declare -A selected=()
 targets=()
 for helper in "$@"; do
     [ -z "${selected[$helper]:-}" ] || exit 2
     case "$helper" in
-        usage-probe|cgroup-fork-probe|artifact-ref|launch-recovery|dirty-memory-guest|memorycompare|memorybaseline)
+        usage-probe|cgroup-fork-probe|artifact-ref|launch-recovery|dirty-memory-guest|memorycompare|memorybaseline|live-bind)
             targets+=("e2e-$helper") ;;
         cloud-hypervisor-compat) ;;
         *) exit 2 ;;

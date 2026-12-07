@@ -51,6 +51,9 @@ func SnapshotParentViewEqual(declared, actual []string) bool {
 		if ref.Scheme == manifest.RefSchemeManifest {
 			return "manifest:" + ref.Path
 		}
+		if ref.Scheme == manifest.RefSchemeLive {
+			return ref.Base().String()
+		}
 		if ref.Digest == "" {
 			return ""
 		}
@@ -78,6 +81,9 @@ func layerMemorySources(sources ...sparse.Source) sparse.Source {
 
 func (p *Publisher) openSnapshot(ctx context.Context, stream fetch.Stream, scope publishScope) (*snapshotfile.Root, error) {
 	storage := p.storage
+	if scope.liveAccess != nil {
+		storage = scope.liveAccess
+	}
 	if scope.fetcher != nil {
 		storage = storage.BorrowWithFetcher(scope.fetcher)
 	}

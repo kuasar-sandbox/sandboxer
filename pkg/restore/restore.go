@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
@@ -56,9 +58,13 @@ import (
 // Disk refs in the referenced Sandbox E likewise support manifest:// when
 // Fetcher is set. Parent .sandbox refs are always narrowed to their Payload.
 type Options struct {
+	LiveFrom            []live.Input
+	LiveFiles           map[int]*os.File
 	RunID               string // identity of this new execution, independent of retained disks
 	storage             *artifact.ProcessStorage
-	EnableCheckpoint    bool // persistent multi-version writable disks
+	Storage             *artifact.ProcessStorage // borrowed shared artifact and Live receiving access
+	EnableCheckpoint    bool                     // persistent multi-version writable disks
+	CheckpointMode      string                   // local|bundle for newly saved checkpoint data
 	CurrentRun          *artifact.CurrentRun
 	checkpointPlan      *sandbox.CheckpointDiskPlan
 	checkpointReopen    []string
@@ -104,6 +110,12 @@ func (opts Options) borrowStorage() (*artifact.ProcessStorage, error) {
 	if opts.storage != nil {
 		return opts.storage.BorrowWithFetcher(opts.Fetcher), nil
 	}
+	if opts.Storage != nil {
+		if opts.Fetcher == nil {
+			return opts.Storage.Borrow(), nil
+		}
+		return opts.Storage.BorrowWithFetcher(opts.Fetcher), nil
+	}
 	return artifact.NewProcessStorageWithLocalAccess(opts.ManifestCfg, opts.CustomerKeyFn, opts.LocalCodec, opts.LocalRequired, opts.Fetcher)
 }
 
@@ -134,6 +146,11 @@ func (opts Options) openSnapshot(ctx context.Context, stream fetch.Stream, direc
 
 // Run executes restore. Returns the CH exit code.
 func Run(ctx context.Context, opts Options) (code int, retErr error) {
+	mode, err := sandbox.NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	if err != nil {
+		return -1, err
+	}
+	opts.CheckpointMode = mode
 	if !sandbox.HasRuntimeOwner(ctx) {
 		r, err := sandbox.RunLifecycle(ctx, func(life context.Context) (int, error) { return run(life, opts) })
 		if err != nil {
@@ -145,7 +162,19 @@ func Run(ctx context.Context, opts Options) (code int, retErr error) {
 }
 
 func run(ctx context.Context, opts Options) (code int, retErr error) {
-	if opts.SnapshotPath == "" && opts.SnapshotManifestKey == "" {
+	if opts.Storage != nil {
+		opts.ManifestCfg = opts.Storage.ManifestConfig()
+		opts.CustomerKeyFn = opts.Storage.CustomerKeyFunc()
+		opts.LocalCodec = opts.Storage.LocalCodec()
+		opts.LocalRequired = opts.Storage.LocalRequired()
+		if opts.Fetcher == nil {
+			opts.Fetcher = opts.Storage.Fetcher()
+		}
+	}
+	if len(opts.LiveFrom) > 0 && !opts.EnableCheckpoint {
+		return -1, errors.New("Live sources require enable-checkpoint")
+	}
+	if opts.SnapshotPath == "" && opts.SnapshotManifestKey == "" && !strings.HasPrefix(opts.SnapshotRef, "live://") {
 		return -1, errors.New("restore: SnapshotPath or SnapshotManifestKey required")
 	}
 	if opts.SnapshotPath != "" && opts.SnapshotManifestKey != "" {
@@ -205,6 +234,22 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if opts.CHBinary == "" {
 		opts.CHBinary = "cloud-hypervisor"
 	}
+	if len(opts.LiveFrom) > 0 {
+		if opts.storage.LiveOwner() != nil {
+			return -1, errors.New("Live sources already have a receiving owner")
+		}
+		owner, err := opts.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles})
+		if err != nil {
+			return -1, err
+		}
+		if !sandbox.RetainLiveOwner(ctx, owner, true) {
+			defer owner.Close()
+		}
+		opts.storage = opts.storage.WithLiveOwner(owner)
+	}
+	if owner := opts.storage.LiveOwner(); owner != nil {
+		sandbox.RetainLiveOwner(ctx, owner, len(opts.LiveFrom) > 0)
+	}
 	root, err := openRootSnapshot(ctx, opts)
 	if err != nil {
 		return -1, fmt.Errorf("open snapshot: %w", err)
@@ -225,6 +270,12 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	}
 	if string(canonicalSnapshotConfig) != string(snapshotRoot.SnapshotConfig) {
 		return -1, errors.New("snapshot.cfg is not canonically encoded")
+	}
+	for i, raw := range memoryConfig.FromRefs {
+		memoryConfig.FromRefs[i], err = opts.storage.ScopeLiveRef(raw)
+		if err != nil {
+			return -1, err
+		}
 	}
 
 	sandboxSource, err := openReferencedSandbox(ctx, memoryConfig.SandboxRef, opts)
@@ -432,6 +483,11 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 			}
 		}
 	}()
+	if liveOwner := opts.storage.LiveOwner(); liveOwner != nil {
+		if err := liveOwner.Seal(ctx, opts.RuntimeRoot); err != nil {
+			return -1, err
+		}
+	}
 
 	// Preserve both snapshot sides. SafeTarget normalization is deliberately
 	// deferred until restore ACK and MUX establishment.
@@ -661,6 +717,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		DiskStorage: opts.storage, DiskCache: cowCache, DiskCurrentRun: opts.CurrentRun, DiskPlan: opts.checkpointPlan,
 		DiskIO:             sandbox.NewDiskIOController(diskLimits),
 		EnableCheckpoint:   opts.EnableCheckpoint,
+		CheckpointMode:     opts.CheckpointMode,
 		CheckpointOwner:    opts.checkpointOwner,
 		Balloon:            balloonCtl,
 		Ctx:                ctx,
@@ -1018,7 +1075,11 @@ func openLayeredDiskBase(ctx context.Context, refs []string, opener restoreDiskS
 	}()
 	var logicalSize uint64
 	for i, raw := range refs {
-		stream, err := opener(ctx, raw)
+		layerCtx := ctx
+		if i > 0 && strings.HasPrefix(raw, "live://") {
+			layerCtx = artifact.WithDeferredLiveDisk(ctx, int64(logicalSize))
+		}
+		stream, err := opener(layerCtx, raw)
 		if err != nil {
 			if stream != nil {
 				streams = append(streams, stream)
@@ -1048,6 +1109,10 @@ func openLayeredDiskBase(ctx context.Context, refs []string, opener restoreDiskS
 // visible to a vhost block backend.
 func openEROFSBlockReader(ctx context.Context, raw string, opts Options) (diffstore.BlockReader, int64, error) {
 	opener := sandbox.FileStreamOpener(func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error) {
+		if ref.Scheme == manifest.RefSchemeLive {
+			stream, _, err := opts.storage.OpenLive(ctx, ref)
+			return stream, err
+		}
 		opened, err := opts.openFile(ctx, path, ref)
 		if err != nil {
 			return nil, err
@@ -1063,6 +1128,9 @@ func openEROFSBlockReader(ctx context.Context, raw string, opts Options) (diffst
 // runtime config is never adopted recursively.
 func openDiskRefStream(ctx context.Context, raw string, opts Options) (fetch.Stream, error) {
 	opener := sandbox.FileStreamOpener(func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error) {
+		if ref.Scheme == manifest.RefSchemeLive {
+			return opts.storage.OpenStreamWithLocations(ctx, path, ref, opts.RefLocations)
+		}
 		opened, err := opts.openFile(ctx, path, ref)
 		if err != nil {
 			return nil, err
@@ -1086,6 +1154,11 @@ func openMemorySnapshotRef(ctx context.Context, raw string, opts Options) (fetch
 	var stream fetch.Stream
 	var directory string
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		stream, opts.storage, err = opts.storage.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
 	case manifest.RefSchemeFile:
 		relativeDir := ""
 		if opts.SnapshotPath != "" {
@@ -1140,7 +1213,17 @@ func openMemoryParentLayers(ctx context.Context, refs []string, opts Options, ca
 		}
 	}()
 	for i, ref := range refs {
-		stream, err := openMemorySnapshotRef(ctx, ref, opts)
+		var stream fetch.Stream
+		var err error
+		if strings.HasPrefix(ref, "live://") {
+			parsed, parseErr := manifest.ParseRef(ref)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			stream, err = opts.storage.DeferLiveLayer(ctx, parsed, capacity, func(ctx context.Context) (fetch.Stream, error) { return openMemorySnapshotRef(ctx, ref, opts) })
+		} else {
+			stream, err = openMemorySnapshotRef(ctx, ref, opts)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("from_refs[%d]: %w", i, err)
 		}
@@ -1216,6 +1299,17 @@ func openReferencedSandbox(ctx context.Context, raw string, opts Options) (*open
 	source := &openedSandboxSource{PortableRef: ref.String(), RuntimeRef: ref.String(), SelectedRef: ref.String(), opts: opts}
 	var stream fetch.Stream
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		stream, source.opts.storage, err = opts.storage.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		source.PortableRef, err = source.opts.storage.ScopeLiveRef(ref.String())
+		if err != nil {
+			stream.Close()
+			return nil, err
+		}
+		source.RuntimeRef, source.SelectedRef = source.PortableRef, source.PortableRef
 	case manifest.RefSchemeManifest:
 		if scoped, ok := opts.Fetcher.(*manifestbundle.ManifestFetcher); ok {
 			key, parseErr := manifest.ParseKeyRef(ref.Path)
@@ -1347,6 +1441,20 @@ func openReferencedSandbox(ctx context.Context, raw string, opts Options) (*open
 		return nil, err
 	}
 	source.Root = root
+	if opened, ok := stream.(*artifact.OpenedFile); ok && artifact.HasLiveGraph(root.Portable) {
+		scoped, closer, err := source.opts.storage.OpenCheckpointLiveAccess(ctx, source.RelativeDir)
+		if err != nil {
+			root.Close()
+			return nil, err
+		}
+		opened.RetainLiveAccess(closer)
+		source.opts.storage = scoped
+	}
+	root.Portable, err = source.opts.storage.ScopeLiveGraph(root.Portable)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
 	return source, nil
 }
 
@@ -1357,14 +1465,19 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 	opts.ArtifactRelativeDir = relativeDir
 	seen := make(map[string]uint64)
 	seenImages := make(map[string]uint64)
-	open := func(field, raw string) (uint64, error) {
+	open := func(field, raw string, expected ...uint64) (uint64, error) {
 		if raw == "" {
 			return 0, fmt.Errorf("%s is empty", field)
 		}
 		if size, ok := seen[raw]; ok {
 			return size, nil
 		}
-		stream, err := openDiskRefStream(ctx, raw, opts)
+		layerCtx := ctx
+		deferred := len(expected) != 0 && strings.HasPrefix(raw, "live://")
+		if deferred {
+			layerCtx = artifact.WithDeferredLiveDisk(ctx, int64(expected[0]))
+		}
+		stream, err := openDiskRefStream(layerCtx, raw, opts)
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", field, err)
 		}
@@ -1372,7 +1485,9 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 		if closeErr := stream.Close(); closeErr != nil {
 			return 0, fmt.Errorf("%s close: %w", field, closeErr)
 		}
-		seen[raw] = size
+		if !deferred {
+			seen[raw] = size
+		}
 		return size, nil
 	}
 	openImage := func(field, raw string) (uint64, error) {
@@ -1401,7 +1516,7 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 			return err
 		}
 		for i, raw := range lowers {
-			size, err := open(fmt.Sprintf("%s.base_from_refs[%d]", field, i), raw)
+			size, err := open(fmt.Sprintf("%s.base_from_refs[%d]", field, i), raw, want)
 			if err != nil {
 				return err
 			}
@@ -1425,7 +1540,11 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 			return nil, cause
 		}
 		for i, raw := range refs {
-			stream, err := openDiskRefStream(ctx, raw, opts)
+			layerCtx := ctx
+			if i > 0 && strings.HasPrefix(raw, "live://") {
+				layerCtx = artifact.WithDeferredLiveDisk(ctx, int64(logicalSize))
+			}
+			stream, err := openDiskRefStream(layerCtx, raw, opts)
 			if err != nil {
 				return fail(fmt.Errorf("%s layer[%d]: %w", field, i, err))
 			}
@@ -1568,6 +1687,30 @@ func validateRestoreExt4Reader(ctx context.Context, reader diffstore.BlockReader
 // Manifest Bundle installs its Manifest-level scoped Fetcher into the returned
 // Options and remains open for the complete sandbox lifetime.
 func openRootSnapshot(ctx context.Context, opts Options) (*openedRootSnapshot, error) {
+	if strings.HasPrefix(opts.SnapshotRef, "live://") {
+		if opts.SnapshotPath != "" || opts.SnapshotManifestKey != "" {
+			return nil, errors.New("Live snapshot ref cannot be combined with a file or manifest root")
+		}
+		ref, err := manifest.ParseRef(opts.SnapshotRef)
+		if err != nil {
+			return nil, err
+		}
+		stream, scoped, err := opts.storage.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		if stream.Size() > math.MaxInt64 {
+			stream.Close()
+			return nil, errors.New("Live snapshot is too large")
+		}
+		opts.storage = scoped
+		self, err := scoped.ScopeLiveRef(ref.String())
+		if err != nil {
+			stream.Close()
+			return nil, err
+		}
+		return &openedRootSnapshot{stream: stream, size: int64(stream.Size()), selfRef: self, opts: opts}, nil
+	}
 	if opts.SnapshotPath != "" {
 		ref := manifest.Ref{Scheme: manifest.RefSchemeFile, Path: opts.SnapshotPath}
 		if opts.SnapshotRef != "" {
@@ -1598,6 +1741,16 @@ func openRootSnapshot(ctx context.Context, opts Options) (*openedRootSnapshot, e
 			return nil, fmt.Errorf("snapshot is too large")
 		}
 		root := &openedRootSnapshot{stream: opened, size: int64(opened.Size()), opts: opts}
+		if opts.storage != nil {
+			scoped, closer, err := opts.storage.OpenCheckpointLiveAccess(ctx, filepath.Dir(opened.ResolvedPath()))
+			if err != nil {
+				opened.Close()
+				return nil, err
+			}
+			opened.RetainLiveAccess(closer)
+			opts.storage = scoped
+			root.opts = opts
+		}
 		if key, ok := opened.RootManifestKey(); ok {
 			root.bundleRoot = manifest.HexKey(key)
 			root.opts = opts.withBundleFetcher(opened.ScopedFetcher())

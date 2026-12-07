@@ -46,7 +46,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			cfg := &manifest.Config{Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}}, Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
 			key := [32]byte{0x31, 0x72}
 			resolverClosed := false
-			opts := RunOptions{EnableCheckpoint: true, runtime: &Runtime{}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
+			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
 				CustomerKeyFn: func() ([32]byte, error) {
 					if resolverClosed {
 						return [32]byte{}, errors.New("borrowed resolver closed")
@@ -54,7 +54,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 					return key, nil
 				},
 			}
-			save, err := prepareCheckpointMemorySave(ctx, ctl.Request{CheckpointID: "first", Mode: mode}, opts, m, runDir)
+			save, err := prepareCheckpointMemorySave(ctx, ctl.Request{CheckpointID: "first"}, opts, m, runDir)
 			if err != nil || save == nil {
 				t.Fatalf("prepare: %v %v", save, err)
 			}
@@ -195,10 +195,10 @@ func TestCheckpointMemoryFormatsAllowMultipleHolders(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				h := &SnapshotHandler{SandboxID: "sid", CheckpointDir: directory, EnableCheckpoint: true, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
+				h := &SnapshotHandler{SandboxID: "sid", CheckpointDir: directory, EnableCheckpoint: true, CheckpointMode: next, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
 				for _, noWait := range []bool{false, true} {
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-					_, err := h.handleContext(ctx, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", Mode: next, NoWaitForPreviousMemorySave: noWait}, "", nil)
+					_, err := h.handleContext(ctx, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", NoWaitForPreviousMemorySave: noWait}, "", nil)
 					cancel()
 					if err == nil || !strings.Contains(err.Error(), "process is not started") {
 						t.Fatalf("format gated new capture: %v", err)
@@ -228,8 +228,8 @@ func TestCheckpointMemoryRejectsUnsupportedRetentionBeforeCapture(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			directory := t.TempDir()
 			_ = memorySaveRecord(t, directory)
-			h := &SnapshotHandler{EnableCheckpoint: true, CheckpointDir: directory, runtime: &Runtime{}, CHProcess: func() processSignaler { t.Error("rejected request reached runtime"); return nil }}
-			req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", Mode: ctl.SnapshotModeBundle, NoWaitForPreviousMemorySave: true}
+			h := &SnapshotHandler{EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeBundle, CheckpointDir: directory, runtime: &Runtime{}, CHProcess: func() processSignaler { t.Error("rejected request reached runtime"); return nil }}
+			req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", NoWaitForPreviousMemorySave: true}
 			tc.adjust(h, &req)
 			if _, err := h.handleContext(context.Background(), req, "", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err=%v want %s", err, tc.want)

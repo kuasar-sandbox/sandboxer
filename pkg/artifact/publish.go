@@ -56,6 +56,7 @@ type Publisher struct {
 	storage   *ProcessStorage
 	locations config.RefLocations
 	target    publishTarget
+	live      *livePublishTarget
 	mode      string
 	logf      func(string, ...any)
 
@@ -357,6 +358,8 @@ func (p *Publisher) Close() error {
 }
 
 type publishScope struct {
+	liveAccess  *ProcessStorage
+	live        liveIdentity
 	format      string // actual carrier of the selected object; empty for new payload/Store
 	fetcher     fetch.Fetcher
 	relativeDir string
@@ -476,8 +479,22 @@ func (p *Publisher) Publish(ctx context.Context, input string) (result PublishRe
 }
 
 func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, scope publishScope, root *sandboxfile.Root) (ref string, retErr error) {
+	if HasLiveGraph(root.Portable) && scope.liveAccess == nil {
+		access, closer, err := p.storage.OpenCheckpointLiveAccess(ctx, scope.relativeDir)
+		if err != nil {
+			root.Close()
+			return "", err
+		}
+		scope.liveAccess = access
+		if closer != nil {
+			defer func() { retErr = errors.Join(retErr, p.release(closer.Close)) }()
+		}
+	}
+	if id := liveSourceIdentity(root.FullStream); id.Anchor != "" {
+		scope.live = id
+	}
 	defer func() {
-		retErr = errors.Join(retErr, root.Close())
+		retErr = errors.Join(retErr, p.release(root.Close))
 		if retErr != nil {
 			ref = ""
 		}
@@ -487,7 +504,7 @@ func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, sco
 		if err != nil {
 			return "", err
 		}
-		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+		defer func() { retErr = errors.Join(retErr, p.release(cleanup)) }()
 		scope.format = "" // fixed DIFF versions generate a new payload
 		return p.publishSandboxRoot(ctx, identity, scope, materialized)
 	}
@@ -535,12 +552,28 @@ func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, sco
 		return "", err
 	}
 	p.sandboxGroup(rewritten)
-	return p.put(ctx, RoleSandbox, source, scope.format)
+	if p.live != nil {
+		unchanged := true
+		for raw, published := range replacements {
+			unchanged = unchanged && published == raw
+		}
+		if unchanged {
+			if portable, keep, err := p.keepPortable(ctx, identity, scope); err != nil {
+				return "", err
+			} else if keep {
+				return portable, nil
+			}
+		}
+	}
+	return p.put(ctx, RoleSandbox, source, scope.format, scope.live)
 }
 
 func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, scope publishScope, root *snapshotfile.Root) (ref string, e string, retErr error) {
+	if id := liveSourceIdentity(root.FullStream); id.Anchor != "" {
+		scope.live = id
+	}
 	defer func() {
-		retErr = errors.Join(retErr, root.Close())
+		retErr = errors.Join(retErr, p.release(root.Close))
 		if retErr != nil {
 			ref, e = "", ""
 		}
@@ -550,7 +583,7 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 		if err != nil {
 			return "", "", err
 		}
-		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+		defer func() { retErr = errors.Join(retErr, p.release(cleanup)) }()
 		return p.publishSnapshotRoot(ctx, identity, scope, materialized)
 	}
 	if err := p.enter("snapshot:" + identity); err != nil {
@@ -567,6 +600,22 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 			return "", "", err
 		}
 		return "", "", errors.New("snapshot.cfg is not canonically encoded")
+	}
+	if scope.liveAccess == nil {
+		needed := strings.HasPrefix(cfg.SandboxRef, "live://")
+		for _, raw := range cfg.FromRefs {
+			needed = needed || strings.HasPrefix(raw, "live://")
+		}
+		if needed {
+			access, closer, err := p.storage.OpenCheckpointLiveAccess(ctx, scope.relativeDir)
+			if err != nil {
+				return "", "", err
+			}
+			scope.liveAccess = access
+			if closer != nil {
+				defer func() { retErr = errors.Join(retErr, p.release(closer.Close)) }()
+			}
+		}
 	}
 	p.original(cfg.SandboxRef, scope)
 	for _, raw := range cfg.FromRefs {
@@ -613,7 +662,14 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 		return "", "", err
 	}
 	p.report.snapshotRefs = append([]string{}, cfg.FromRefs...)
-	ref, err = p.put(ctx, RoleSnapshot, source, scope.format)
+	if p.live != nil && string(newConfig) == string(root.SnapshotConfig) {
+		if portable, keep, err := p.keepPortable(ctx, identity, scope); err != nil {
+			return "", "", err
+		} else if keep {
+			return portable, cfg.SandboxRef, nil
+		}
+	}
+	ref, err = p.put(ctx, RoleSnapshot, source, scope.format, scope.live)
 	return ref, cfg.SandboxRef, err
 }
 
@@ -663,7 +719,7 @@ func (p *Publisher) publishDisk(ctx context.Context, raw string, scope publishSc
 			p.memoMu.Unlock()
 		}
 	}()
-	return p.put(ctx, role, payload, child.format)
+	return p.put(ctx, role, payload, child.format, child.live)
 }
 
 func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope publishScope) (ref string, retErr error) {
@@ -708,7 +764,7 @@ func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope pu
 		return "", err
 	}
 	defer func() {
-		retErr = errors.Join(retErr, root.Close())
+		retErr = errors.Join(retErr, p.release(root.Close))
 		if retErr == nil {
 			p.memoMu.Lock()
 			p.memoryMemo[key] = ref
@@ -734,10 +790,14 @@ func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope pu
 		if err != nil {
 			return "", err
 		}
-		ref, err := p.put(ctx, RoleSnapshot, portable, child.format)
+		id := child.live
+		if p.live != nil {
+			id = liveMemoryIdentity(root)
+		}
+		ref, err := p.put(ctx, RoleSnapshot, portable, child.format, id)
 		return ref, err
 	}
-	ref, err = p.put(ctx, RoleSnapshot, root.FullStream, child.format)
+	ref, err = p.put(ctx, RoleSnapshot, root.FullStream, child.format, child.live)
 	return ref, err
 }
 
@@ -752,6 +812,7 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 	}
 	if source := p.frozenSources[raw]; source != nil {
 		scope.format = source.(*preparedFrozenSource).format
+		scope.live = liveSourceIdentity(source.(*preparedFrozenSource).Source)
 		return source, scope, nil
 	}
 	ref, err := manifest.ParseRef(raw)
@@ -759,6 +820,30 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 		return nil, scope, err
 	}
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		access := scope.liveAccess
+		if access == nil {
+			access = p.storage
+		}
+		stream, child, err := access.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, scope, err
+		}
+		identity, err := child.liveIdentityFor(ref)
+		if err != nil {
+			stream.Close()
+			return nil, scope, err
+		}
+		if scope.live.SandboxID != "" {
+			identity.SandboxID = scope.live.SandboxID
+			identity.CheckpointID = scope.live.CheckpointID
+		}
+		scope.liveAccess, scope.live, scope.format = child, identity, ""
+		if p.live != nil {
+			p.live.retain(stream.Close)
+			return &liveFrozenSource{Source: stream, identity: identity}, scope, nil
+		}
+		return stream, scope, nil
 	case manifest.RefSchemeManifest:
 		fetcher := scope.fetcher
 		if fetcher == nil {
@@ -773,6 +858,7 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 		}
 		child := scope
 		child.format = ""
+		child.live = liveIdentity{Anchor: "manifest/" + ref.Path}
 		stream, err := readretry.Open(ctx, func() (fetch.Stream, error) {
 			if local, ok := fetcher.(*manifestbundle.ManifestFetcher); ok {
 				selected, err := local.SelectManifest(ctx, key)
@@ -798,6 +884,19 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 					}
 					child.relativeDir = filepath.Dir(path)
 				}
+				if p.live != nil && selected.Reader != nil && selected.Reader != scope.current {
+					if selected.Ref == "" {
+						return nil, errors.New("Live Bundle member has no protected carrier")
+					}
+					bound, err := manifest.ParseBaseRef(selected.Ref)
+					if err != nil {
+						return nil, err
+					}
+					bound.DigestScheme, bound.Digest = "manifest", manifest.HexKey(key)
+					opened, next, err := p.open(ctx, bound.String(), scope)
+					child = next
+					return opened, err
+				}
 				selectedStream, err := selected.OpenManifest(ctx, key)
 				if err != nil {
 					return nil, err
@@ -809,6 +908,10 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 			}
 			return fetcher.OpenManifest(ctx, key)
 		})
+		if err == nil && p.live != nil {
+			p.live.retain(stream.Close)
+			stream = &liveFrozenSource{Source: stream, identity: child.live}
+		}
 		return stream, child, err
 	case manifest.RefSchemeFile:
 		path, err := p.locations.ResolveFile(ref, scope.relativeDir)
@@ -823,7 +926,13 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 		}
 		// The opener verifies the original mapped path before following aliases.
 		// Only files registered by this materialization use local policy.
-		opened, err := p.storage.openFile(ctx, path, ref, p.locations, p.transientLocations[ref.Location])
+		var opened *OpenedFile
+		var pin *liveFilePin
+		if p.live != nil {
+			opened, pin, err = p.openLiveFile(ctx, path, ref)
+		} else {
+			opened, err = p.storage.openFile(ctx, path, ref, p.locations, p.transientLocations[ref.Location])
+		}
 		if err != nil {
 			return nil, scope, err
 		}
@@ -838,6 +947,11 @@ func (p *Publisher) open(ctx context.Context, raw string, scope publishScope) (f
 			child.bindings = make(map[string]string)
 			child.unbound = make(map[string]bool)
 		}
+		if p.live != nil {
+			stream := p.retainLiveOpened(opened, pin)
+			child.live = liveSourceIdentity(stream)
+			return stream, child, nil
+		}
 		return opened, child, nil
 	default:
 		return nil, scope, fmt.Errorf("unsupported artifact ref scheme %q", ref.Scheme)
@@ -848,7 +962,7 @@ func (p *Publisher) normalizeRoot(input string) (string, publishScope, error) {
 	if strings.TrimSpace(input) == "" {
 		return "", publishScope{}, errors.New("publish: input is required")
 	}
-	if strings.HasPrefix(input, "file://") || strings.HasPrefix(input, "manifest://") {
+	if strings.HasPrefix(input, "file://") || strings.HasPrefix(input, "manifest://") || strings.HasPrefix(input, "live://") {
 		ref, err := manifest.ParseRef(input)
 		return ref.String(), publishScope{fetcher: p.storage.Fetcher(), relativeDir: p.sourceDirectory, bindings: make(map[string]string), unbound: make(map[string]bool)}, err
 	}

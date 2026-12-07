@@ -21,6 +21,7 @@ type Server struct {
 	ShutdownHandler         func(ShutdownRequest) (ShutdownOperation, error)
 	CaptureStateHandler     func(context.Context, CaptureStateQuery) (CaptureState, error)
 	DiskBindHandler         func(BindDiskRequest) error
+	DiskBindLiveHandler     func(context.Context, BindDiskRequest, []*os.File) error
 	DiskListHandler         func() (DiskStateReport, error)
 	Path                    string
 	CheckpointListHandler   func(Request) ([]DiffCheckpointRef, error)
@@ -59,7 +60,7 @@ type Server struct {
 
 // Listen binds the UDS.
 func (s *Server) Listen() error {
-	if s.ShutdownHandler == nil && s.CaptureStateHandler == nil && s.SnapshotHandler == nil && s.ExportHandler == nil && s.UsageHandler == nil && s.ResourceStatsHandler == nil && s.ExecHandler == nil && s.DiskBindHandler == nil && s.DiskListHandler == nil && s.CheckpointListHandler == nil && s.CheckpointDeleteHandler == nil {
+	if s.ShutdownHandler == nil && s.CaptureStateHandler == nil && s.SnapshotHandler == nil && s.ExportHandler == nil && s.UsageHandler == nil && s.ResourceStatsHandler == nil && s.ExecHandler == nil && s.DiskBindHandler == nil && s.DiskBindLiveHandler == nil && s.DiskListHandler == nil && s.CheckpointListHandler == nil && s.CheckpointDeleteHandler == nil {
 		return errors.New("ctl: Server has no handlers")
 	}
 	if s.Logf == nil {
@@ -179,6 +180,12 @@ func (s *Server) handle(conn *net.UnixConn) {
 	}
 
 	switch req.Type {
+	case TypeDiskBindLive:
+		defer conn.Close()
+		if err := s.serveLiveDisk(conn, req); err != nil {
+			_ = WriteMessage(conn, diskWireError(err))
+		}
+		return
 	case TypeShutdownRequest:
 		s.serveShutdown(conn, req)
 		return

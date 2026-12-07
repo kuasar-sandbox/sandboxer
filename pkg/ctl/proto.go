@@ -44,6 +44,7 @@ type Request struct {
 	NoWaitForPreviousMemorySave bool                  `json:"no_wait_for_previous_memory_save,omitempty"`
 	CaptureStateQuery           *CaptureStateQuery    `json:"capture_state_query,omitempty"`
 	BodyBytes                   int                   `json:"body_bytes,omitempty"`
+	FDCount                     int                   `json:"fd_count,omitempty"`
 	UsageHistory                bool                  `json:"usage_history,omitempty"`
 	UsageCursor                 int64                 `json:"usage_cursor,omitempty,string"`
 	UsageLimit                  int                   `json:"usage_limit,omitempty"`

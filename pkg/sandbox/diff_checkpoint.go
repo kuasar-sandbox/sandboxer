@@ -378,7 +378,7 @@ func (h *SnapshotHandler) deleteCheckpoints(ctx context.Context, refs []ctl.Chec
 		return err
 	}
 	defer h.capture.finish(false)
-	storage, err := borrowRunStorage(RunOptions{ManifestCfg: h.ManifestCfg, CustomerKeyFn: h.CustomerKeyFn, LocalCodec: h.LocalCodec, LocalRequired: h.LocalRequired, Fetcher: h.Fetcher})
+	storage, err := borrowRunStorage(RunOptions{Storage: h.Storage, ManifestCfg: h.ManifestCfg, CustomerKeyFn: h.CustomerKeyFn, LocalCodec: h.LocalCodec, LocalRequired: h.LocalRequired, Fetcher: h.Fetcher})
 	if err != nil {
 		return err
 	}

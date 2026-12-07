@@ -25,8 +25,8 @@ func ValidateCaptureRequest(r Request) error {
 		if memory && r.ResumeAfter {
 			return errors.New("memory checkpoint does not support resume")
 		}
-		if !memory && r.Mode != "" {
-			return errors.New("disk checkpoint does not accept a carrier mode")
+		if r.Mode != "" {
+			return errors.New("checkpoint create does not accept mode; set checkpoint-mode when starting the instance")
 		}
 	} else {
 		if r.CheckpointID != "" {
@@ -120,10 +120,8 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 			return err
 		}
 	}
-	if checkpoint && !memory {
-		if err := reject("mode"); err != nil {
-			return err
-		}
+	if checkpoint && (decoded.Mode != "" || !memory && present("mode")) {
+		return errors.New("checkpoint create does not accept mode; set checkpoint-mode when starting the instance")
 	}
 	*r = Request(decoded)
 	return nil

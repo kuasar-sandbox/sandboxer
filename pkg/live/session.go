@@ -1,0 +1,389 @@
+package live
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/net/http2"
+)
+
+var ErrNewConnection = errors.New("live: a new authenticated connection is required")
+
+// Session owns one authenticated connection. It remains alive while its graph
+// owner enumerates dependencies, even when it temporarily has no open streams.
+type Session struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
+	conn            *http2.ClientConn
+	scope           [32]byte
+	mu              sync.Mutex
+	changed         chan struct{}
+	sources         map[string]*Source
+	streams         map[*registration]bool
+	opening         *registration
+	closed          bool
+	calls           map[readKey]*readCall
+	demandReaders   int
+	demandWire      int
+	backgroundBytes uint64
+}
+
+// NewSession takes ownership of conn on both success and failure. It starts H2
+// immediately after mutual authentication, without an extra SETTINGS/PING RTT.
+func NewSession(ctx context.Context, conn net.Conn, key [32]byte, expected *[32]byte) (*Session, error) {
+	stopOpening := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopOpening()
+	tunnel, scope, err := AuthenticateClient(ctx, conn, key, expected)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	transport := &http2.Transport{AllowHTTP: true, DisableCompression: true, MaxHeaderListSize: MaxJSON, StrictMaxConcurrentStreams: true}
+	client, err := transport.NewClientConn(tunnel)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	life, cancel := context.WithCancel(ctx)
+	s := &Session{ctx: life, cancel: cancel, conn: client, scope: scope, changed: make(chan struct{}), sources: map[string]*Source{}, streams: map[*registration]bool{}, calls: map[readKey]*readCall{}}
+	context.AfterFunc(life, func() { _ = client.Close(); s.mu.Lock(); s.closed = true; s.signal(); s.mu.Unlock() })
+	return s, nil
+}
+
+func (s *Session) Scope() [32]byte { return s.scope }
+func (s *Session) Close() error    { s.cancel(); return s.conn.Close() }
+func (s *Session) signal()         { close(s.changed); s.changed = make(chan struct{}) }
+
+// Open returns a logical Source, independent of its current H2 registration.
+// Multiple opens of a ref share the same verified metadata, layout and reads.
+func (s *Session) Open(ctx context.Context, ref string, background bool) (*Source, error) {
+	return s.openKnown(ctx, ref, background, nil)
+}
+
+func (s *Session) openKnown(ctx context.Context, ref string, background bool, known *Source) (*Source, error) {
+	if err := serviceRef(ref); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	source := s.sources[ref]
+	if source == nil {
+		source = &Source{session: s, ref: ref}
+		if known != nil && known.verified && known.ref == ref {
+			source.metadata, source.layout, source.verified = known.metadata, known.layout, true
+		}
+		s.sources[ref] = source
+	}
+	source.borrowers++
+	if !background {
+		s.demandReaders++
+		s.signal()
+	}
+	s.mu.Unlock()
+	if !background {
+		defer func() { s.mu.Lock(); s.demandReaders--; s.signal(); s.mu.Unlock() }()
+	}
+	priority := uint8(0)
+	if background {
+		priority = 1
+	}
+	reg, err := s.acquire(ctx, source, priority)
+	if err != nil {
+		_ = source.Close()
+		return nil, err
+	}
+	s.unborrow(reg)
+	return source, nil
+}
+
+// acquire borrows a registration for an operation. New registrations may yield
+// an idle S stream even while its logical Source stays open, permitting E to
+// open on peers whose maximum concurrent stream setting is one.
+func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (*registration, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.closed || s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return nil, ErrNewConnection
+		}
+		if source.fatal != nil {
+			err := source.fatal
+			s.mu.Unlock()
+			return nil, err
+		}
+		if r := source.reg; r != nil && priority == 0 {
+			r.promote()
+		}
+		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield {
+			r.busy++
+			s.mu.Unlock()
+			return r, nil
+		}
+		state := s.conn.State()
+		if state.Closing || state.Closed {
+			s.mu.Unlock()
+			return nil, ErrNewConnection
+		}
+		limit := int(state.MaxConcurrentStreams)
+		if limit == 0 {
+			limit = 1
+		}
+		if priority == 1 && limit > 1 {
+			limit--
+		}
+		if source.reg == nil && s.opening == nil && len(s.streams) < limit {
+			r := newRegistration(s, source, priority)
+			r.opening = true
+			s.opening = r
+			s.streams[r] = true
+			source.reg = r
+			go s.openRegistration(r)
+		}
+		if r := source.reg; r != nil && r.opening {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-r.opened:
+			}
+			s.mu.Lock()
+			err := r.openErr
+			s.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var candidate *registration
+		if s.opening == nil && (source.reg == nil || source.reg.yield) {
+			for r := range s.streams {
+				if r.closing || r.opening {
+					continue
+				}
+				if candidate == nil || r.busy == 0 && candidate.busy != 0 || r.priority == 1 && candidate.priority == 0 && r.busy == candidate.busy {
+					candidate = r
+				}
+			}
+			if candidate != nil {
+				candidate.yield = true
+				if candidate.busy == 0 {
+					candidate.closing = true
+					go candidate.release(1)
+				}
+			}
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.ctx.Done():
+			return nil, ErrNewConnection
+		case <-changed:
+		}
+	}
+}
+
+// Registration belongs to all logical-source borrowers, not the first waiter.
+// A cancelled metadata read cannot cancel a concurrent runtime open.
+func (s *Session) openRegistration(r *registration) {
+	err := r.open(r.ctx)
+	if err != nil {
+		r.fail(err)
+	}
+	s.mu.Lock()
+	if s.opening == r {
+		s.opening = nil
+	}
+	r.openErr, r.opening = err, false
+	close(r.opened)
+	s.signal()
+	s.mu.Unlock()
+}
+
+func (s *Session) unborrow(r *registration) {
+	s.mu.Lock()
+	r.busy--
+	if r.busy == 0 && r.yield && !r.closing {
+		r.closing = true
+		reason := byte(1)
+		if r.completed {
+			reason = 0
+		}
+		go r.release(reason)
+	}
+	s.signal()
+	s.mu.Unlock()
+}
+
+type readKey struct {
+	source *Source
+	offset uint64
+	length uint32
+}
+
+type readCall struct {
+	key      readKey
+	priority atomic.Uint32
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	waiters  int // session.mu
+	data     []byte
+	err      error
+}
+
+func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset uint64, priority uint8) error {
+	key := readKey{source, offset, uint32(len(dst))}
+	s.mu.Lock()
+	if priority == 0 {
+		s.demandReaders++
+		s.signal()
+	}
+	call := s.calls[key]
+	if call == nil {
+		life, cancel := context.WithCancel(s.ctx)
+		call = &readCall{key: key, ctx: life, cancel: cancel, done: make(chan struct{})}
+		call.priority.Store(uint32(priority))
+		s.calls[key] = call
+		go s.perform(call)
+	} else if priority == 0 {
+		call.priority.Store(0)
+		s.signal()
+	}
+	call.waiters++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			call.cancel()
+		}
+		if priority == 0 {
+			s.demandReaders--
+			s.signal()
+		}
+		s.mu.Unlock()
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-call.done:
+		if call.err != nil {
+			return call.err
+		}
+		copy(dst, call.data)
+		return nil
+	}
+}
+
+func (s *Session) reserve(call *readCall, remaining int) (int, func(), error) {
+	for {
+		if err := call.ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		s.mu.Lock()
+		background := call.priority.Load() != 0
+		count := min(remaining, MaxRead)
+		limit := uint64(4 << 20)
+		if s.demandReaders > 0 {
+			limit = MaxRead
+			if background {
+				count = min(count, 64<<10)
+			}
+		}
+		if !background && s.demandWire < MaxPending || background && s.backgroundBytes+uint64(count) <= limit {
+			if background {
+				s.backgroundBytes += uint64(count)
+			} else {
+				s.demandWire++
+			}
+			s.mu.Unlock()
+			return count, func() {
+				s.mu.Lock()
+				if background {
+					s.backgroundBytes -= uint64(count)
+				} else {
+					s.demandWire--
+				}
+				s.signal()
+				s.mu.Unlock()
+			}, nil
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-call.ctx.Done():
+			return 0, nil, call.ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (s *Session) perform(call *readCall) {
+	defer func() {
+		call.cancel()
+		s.mu.Lock()
+		delete(s.calls, call.key)
+		close(call.done)
+		s.signal()
+		s.mu.Unlock()
+	}()
+	for offset := 0; offset < int(call.key.length); {
+		count, release, err := s.reserve(call, int(call.key.length)-offset)
+		if err != nil {
+			call.err = err
+			return
+		}
+		if call.data == nil {
+			call.data = make([]byte, call.key.length)
+		}
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()))
+		if err != nil {
+			release()
+			call.err = err
+			return
+		}
+		priority := uint8(call.priority.Load())
+		// A foreground request may have arrived while this registration waited.
+		count = min(count, s.chunkSize(priority))
+		data, err := r.read(call.ctx, readRequest{offset: call.key.offset + uint64(offset), length: uint32(count), priority: priority})
+		s.unborrow(r)
+		release()
+		if err != nil {
+			call.err = err
+			return
+		}
+		copy(call.data[offset:], data)
+		offset += count
+	}
+}
+
+// Background marks reads made by a normal sequential capture sink. It does not
+// change the source's identity or lower the priority of concurrent Guest reads.
+func Background(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+type backgroundKey struct{}
+
+func readPriority(ctx context.Context) uint8 {
+	if v, _ := ctx.Value(backgroundKey{}).(bool); v {
+		return 1
+	}
+	return 0
+}
+
+func (s *Session) chunkSize(priority uint8) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if priority == 1 && s.demandReaders > 0 {
+		return 64 << 10
+	}
+	return MaxRead
+}

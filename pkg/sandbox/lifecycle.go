@@ -32,6 +32,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -52,6 +53,9 @@ type RunOptions struct {
 	memoryLogf               func(string, ...any)
 	captureMemory            func(context.Context) (*memory.CaptureView, error)
 	EnableCheckpoint         bool
+	CheckpointMode           string // local|bundle for newly saved checkpoint data
+	LiveFrom                 []live.Input
+	LiveFiles                map[int]*os.File
 	CurrentRun               *artifact.CurrentRun
 	checkpointPlan           *CheckpointDiskPlan
 	checkpointStorage        *artifact.ProcessStorage
@@ -144,6 +148,14 @@ type BundleSourceBinding struct {
 // Workload preflight still precedes VM startup. Start/Launch reuse its sealed
 // metadata only for the same inputs and validate the live backends on open.
 func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
+	mode, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	if err != nil {
+		return -1, err
+	}
+	opts.CheckpointMode = mode
+	if len(opts.LiveFrom) > 0 && !opts.EnableCheckpoint {
+		return -1, errors.New("Live sources require enable-checkpoint")
+	}
 	if opts.Cfg == nil {
 		return -1, fmt.Errorf("RunOptions.Cfg is nil")
 	}
@@ -185,6 +197,18 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		return -1, err
 	}
 	defer storage.Close()
+	if len(opts.LiveFrom) > 0 {
+		if storage.LiveOwner() != nil {
+			return -1, errors.New("Live sources already have a receiving owner")
+		}
+		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles})
+		if err != nil {
+			return -1, err
+		}
+		defer owner.Close()
+		storage = storage.WithLiveOwner(owner)
+		opts.Storage = storage
+	}
 	if opts.Fetcher == nil {
 		opts.Fetcher = storage.Fetcher()
 	}
@@ -214,8 +238,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		}
 	}
 	fileOpener := FileStreamOpener(func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error) {
-		opened, err := artifact.OpenFileWithLocations(ctx, path, ref, opts.ManifestCfg, opts.CustomerKeyFn,
-			opts.Fetcher, opts.RefLocations, opts.LocalCodec, opts.LocalRequired)
+		opened, err := storage.BorrowWithFetcher(opts.Fetcher).OpenStreamWithLocations(ctx, path, ref, opts.RefLocations)
 		if err != nil {
 			return nil, err
 		}
@@ -287,6 +310,11 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 			return -1, fmt.Errorf("materialized config: %w", err)
 		}
 	}
+	if liveOwner := storage.LiveOwner(); liveOwner != nil {
+		if err := liveOwner.Seal(ctx, opts.RuntimeRoot); err != nil {
+			return -1, err
+		}
+	}
 	// Resolve the target components once before VM startup. Source cold keeps
 	// its disk/workload baseline; Launch derives C0 with these host identities.
 	hostIdentity, err := prepareColdHostIdentity(opts.Cfg)
@@ -318,7 +346,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		return -1, err
 	}
 	shape, err := deriveBoundRuntimeSpec(ctx, shapeCfg, DeriveRuntimeOptions{
-		Launch: launch, EnableCheckpoint: opts.EnableCheckpoint, BaseRoot: opts.BaseRoot, SandboxID: opts.SandboxID, PathID: opts.PathID,
+		Launch: launch, EnableCheckpoint: opts.EnableCheckpoint, CheckpointMode: opts.CheckpointMode, BaseRoot: opts.BaseRoot, SandboxID: opts.SandboxID, PathID: opts.PathID,
 	}, nil)
 	if err != nil {
 		return -1, err
@@ -329,6 +357,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	shape.RuntimeRoot = opts.RuntimeRoot
 	shape.BaseRoot = opts.BaseRoot
 	shape.EnableCheckpoint = opts.EnableCheckpoint
+	shape.CheckpointMode = opts.CheckpointMode
 	shape.CurrentRun = opts.CurrentRun
 	shape.RunID = opts.RunID
 	shape.checkpointPlan = opts.checkpointPlan
@@ -376,7 +405,7 @@ func WaitRun(ctx context.Context, r *Runtime) (int, error) {
 	for {
 		select {
 		case <-r.exitDone:
-			return r.exit.Code, errors.Join(r.exit.Err, r.WaitMemorySave(context.Background()))
+			return r.exit.Code, errors.Join(r.exit.Err, r.WaitMemorySave(context.Background()), r.WaitLiveReceive(context.Background()))
 		case sig := <-signals:
 			r.markPhysicalRetirement()
 			r.signals <- sig
@@ -1071,13 +1100,15 @@ type SnapshotHandler struct {
 	CaptureMemory         func(context.Context) (*memory.CaptureView, error)
 	checkpointMaintenance *diffstore.DirectoryMaintenance
 	EnableCheckpoint      bool
+	CheckpointMode        string // local|bundle for newly saved checkpoint data
 	CheckpointDir         string // derived from the owning VM BaseDir
 	usageSampler          *usage.Sampler
 	Cfg                   *config.SandboxConfig
 	PortableConfig        *config.PortableSandboxConfig
 	SourceBinding         *RunSourceBinding
 	MemoryBinding         *MemorySourceBinding
-	ManifestCfg           *config.ManifestConfig // storage settings for local/bundle capture
+	ManifestCfg           *config.ManifestConfig   // storage settings for local/bundle capture
+	Storage               *artifact.ProcessStorage // borrowed exact Live/checkpoint resolution scope
 	Fetcher               fetch.Fetcher
 	BundleReader          *manifestbundle.Reader
 	BundleFetcher         *manifestbundle.ManifestFetcher
@@ -1110,6 +1141,7 @@ type captureGate struct {
 	mu       sync.Mutex
 	active   bool
 	terminal bool
+	changed  chan struct{}
 }
 
 type terminalCaptureError struct{ err error }
@@ -1139,7 +1171,42 @@ func (g *captureGate) finish(terminal bool) {
 	g.mu.Lock()
 	g.active = false
 	g.terminal = g.terminal || terminal
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
 	g.mu.Unlock()
+}
+
+// Live preparation rejoins on a gate transition, without polling and without
+// holding the gate during network I/O. Cleanup may release a reservation after
+// a terminal capture, but it cannot publish another topology.
+func (g *captureGate) enterLive(ctx context.Context, cleanup bool) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		if !g.active {
+			if g.terminal && !cleanup {
+				g.mu.Unlock()
+				return errors.New("capture retired during Live bind preparation")
+			}
+			g.active = true
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 // Handle dispatches one ctl snapshot_request. A destroy-mode response owns its
@@ -1167,7 +1234,7 @@ func (h *SnapshotHandler) validateCaptureRetention(ctx context.Context, req ctl.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := checkpointMemoryRetention(req, RunOptions{EnableCheckpoint: h.EnableCheckpoint, runtime: h.runtime, CurrentRun: h.CurrentRun})
+	_, err := checkpointMemoryRetention(req, RunOptions{EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode, runtime: h.runtime, CurrentRun: h.CurrentRun})
 	return err
 }
 
@@ -1199,8 +1266,8 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 		h.capture.finish(resp.AfterWrite != nil || resp.BeforeWrite != nil || (err == nil && !req.ResumeAfter) || isTerminalCaptureError(err))
 	}()
 	opts := RunOptions{
-		runtime: h.runtime, CurrentRun: h.CurrentRun,
-		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint,
+		runtime: h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
+		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode,
 		memoryLayout:  h.MemoryLayout,
 		captureMemory: h.CaptureMemory,
 		Cfg:           h.Cfg, PortableConfig: h.PortableConfig, SourceBinding: h.SourceBinding, MemoryBinding: h.MemoryBinding,
@@ -1242,8 +1309,8 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 		h.capture.finish(resp.AfterWrite != nil || resp.BeforeWrite != nil || (err == nil && !req.ResumeAfter) || isTerminalCaptureError(err))
 	}()
 	opts := RunOptions{
-		runtime: h.runtime, CurrentRun: h.CurrentRun,
-		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint,
+		runtime: h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
+		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode,
 		memoryLayout: h.MemoryLayout,
 		Cfg:          h.Cfg, PortableConfig: h.PortableConfig, SourceBinding: h.SourceBinding, MemoryBinding: h.MemoryBinding,
 		ManifestCfg: h.ManifestCfg, SandboxID: h.SandboxID,
@@ -1712,7 +1779,7 @@ func handleSnapshotRequest(
 	opts.namedCheckpoint = req.CheckpointID != ""
 	dropCaches := req.DropCachesEnabled()
 	mergeRef := req.MergeRefEnabled()
-	snapshotMode, err := req.SnapshotMode()
+	snapshotMode, err := captureMode(req, opts)
 	if err != nil {
 		return ctl.Response{}, err
 	}
@@ -2841,6 +2908,24 @@ func openSnapshotDependency(ctx context.Context, dependency artifactDependency, 
 		return nil, nil, store.ContentKey{}, "", fmt.Errorf("artifact dependency %q: %w", dependency.raw, err)
 	}
 	label := dependency.role.String() + " " + dependency.raw
+	if ref.Scheme == manifest.RefSchemeLive {
+		access, err := borrowRunStorage(opts)
+		if err != nil {
+			return nil, nil, store.ContentKey{}, label, err
+		}
+		defer access.Close()
+		stream, scoped, err := access.OpenLive(ctx, ref)
+		if err != nil {
+			return nil, nil, store.ContentKey{}, label, err
+		}
+		if selected != nil {
+			*selected, err = scoped.ScopeLiveRef(ref.String())
+			if err != nil {
+				return nil, nil, store.ContentKey{}, label, errors.Join(err, stream.Close())
+			}
+		}
+		return stream, nil, store.ContentKey{}, label, nil
+	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		key, err := manifest.ParseHexKey(ref.Path)
 		if err != nil {
@@ -3680,7 +3765,7 @@ func canonicalConfiguredTarRefWithOpener(ctx context.Context, raw string, locati
 	if err != nil {
 		return "", protectLocalArtifactError(codec, "parse local artifact ref", err)
 	}
-	if ref.Scheme == manifest.RefSchemeManifest {
+	if ref.Scheme == manifest.RefSchemeManifest || ref.Scheme == manifest.RefSchemeLive {
 		return ref.String(), nil
 	}
 	stream, _, err := OpenDiskStreamAtWithOpener(ctx, raw, nil, locations, "", codec, required, opener)
@@ -3742,7 +3827,7 @@ func buildDiskRefWithOpener(uri string, locations config.RefLocations, codec tar
 	if err != nil {
 		return "", err
 	}
-	if ref.Scheme == manifest.RefSchemeManifest {
+	if ref.Scheme == manifest.RefSchemeManifest || ref.Scheme == manifest.RefSchemeLive {
 		return ref.String(), nil
 	}
 	stream, _, err := OpenDiskStreamAtWithOpener(context.Background(), uri, nil, locations, "", codec, required, opener)

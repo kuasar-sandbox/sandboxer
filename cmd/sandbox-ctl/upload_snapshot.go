@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 )
 
@@ -50,12 +51,23 @@ func publishArtifactCmd(command string, args []string) int {
 	skip := fs.Bool("skip-verify-ref", false, "skip equivalence proof")
 	jsonOutput := fs.Bool("json", false, "print publication report")
 	quiet := fs.Bool("quiet", false, "suppress progress")
+	var liveFlag optionalLiveFlag
+	fs.Var(&liveFlag, "live", "serve frozen artifacts: --live[=uds:/path|tcp:host:port|fd:N|dry-run]")
+	liveOptions := live.ServiceOptions{MaxSessions: 10}
+	fs.IntVar(&liveOptions.MaxSessions, "max-sessions", 10, "Live authenticated session limit")
+	fs.DurationVar(&liveOptions.Timeout, "timeout", 0, "Live admission window from ready")
+	fs.DurationVar(&liveOptions.SessionTimeout, "session-timeout", 0, "Live authenticated session deadline")
+	fs.DurationVar(&liveOptions.InitTimeout, "init-timeout", 0, "Live first authentication deadline")
+	fs.DurationVar(&liveOptions.IdleTimeout, "idle-timeout", 0, "Live idle deadline after a successful session")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	bad := func(e error) int { fmt.Fprintln(os.Stderr, e); return 2 }
+	if err := validateLiveFlags(liveFlag, liveOptions, explicit); err != nil {
+		return bad(err)
+	}
 	if *mode != "local" && *mode != "bundle" {
 		return bad(errors.New("publish mode must be local or bundle"))
 	}
@@ -76,6 +88,9 @@ func publishArtifactCmd(command string, args []string) int {
 		return bad(errors.New("selected disk and assembly sources do not accept rewrite or disk reselection"))
 	}
 	target := artifact.PublicationTarget{Kind: artifact.PublicationStore}
+	if liveFlag.enabled {
+		target.Kind = artifact.PublicationLive
+	}
 	var err error
 	if *output != "" {
 		target.Kind = artifact.PublicationDirectory
@@ -149,6 +164,15 @@ func publishArtifactCmd(command string, args []string) int {
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
+	if liveFlag.enabled {
+		err := runLivePublish(ctx, storage, input, locations, rewrite, liveFlag.value, liveOptions, *jsonOutput, os.Stdout, os.Stderr)
+		err = errors.Join(err, storage.Close())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if input.Disk != nil || input.DiskName != "" || strings.HasSuffix(input.Reference, ".disk-checkpoint") {
 		result, e := storage.PublishDisk(ctx, artifact.PublishDiskRequest{Mode: *mode, Source: input, Target: target, RefLocations: locations})
 		e = errors.Join(e, storage.Close())
@@ -223,7 +247,7 @@ func retainsEntireDisk(disk *artifact.DiskV1) bool {
 	}
 	for _, raw := range append([]string{disk.Base}, disk.BaseFromRefs...) {
 		ref, err := manifest.ParseBaseRef(raw)
-		if err != nil || !ref.Portable() {
+		if err != nil || !ref.Portable() || ref.Scheme == manifest.RefSchemeLive {
 			return false
 		}
 	}

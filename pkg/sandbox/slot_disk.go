@@ -33,6 +33,8 @@ type diskEntry struct {
 	reserved    bool
 	dynamic     bool
 	sourceID    string
+	generation  uint64
+	liveAttempt string
 }
 
 func appendDiskBackend(out []vhost.Backend, d DiskBackend) []vhost.Backend {
@@ -209,6 +211,9 @@ func mergeDiskLocations(current, extra config.RefLocations) (config.RefLocations
 }
 
 func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error) {
+	if req.IsLive() {
+		return r.BindDiskWithFiles(ctx, req, nil)
+	}
 	defer func() {
 		var classified ctl.DiskErrorCode
 		if errors.Is(err, fs.ErrPermission) && !errors.As(err, &classified) {
@@ -246,6 +251,9 @@ func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error)
 		return fmt.Errorf("%w: unknown disk %q", ctl.ErrDiskNotFound, req.SlotName)
 	}
 	entry := r.diskInventory[ordinal]
+	if entry.liveAttempt != "" {
+		return fmt.Errorf("%w: slot has a pending Live bind", ctl.ErrDiskBusy)
+	}
 	if !entry.reserved {
 		return fmt.Errorf("%w: disk %s is not a slot", ctl.ErrDiskUnsupported, entry.Name)
 	}
@@ -287,14 +295,20 @@ func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error)
 	return nil
 }
 
-func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source config.DiskV1, locations config.RefLocations) (retErr error) {
+func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source config.DiskV1, locations config.RefLocations) error {
+	return r.publishDiskSlotWithAccess(ctx, entry, source, locations, r.diskStorage, r.spec.checkpointPlan, nil)
+}
+
+// enterCommit is nil for the existing ordinary gate-held operation. Live does
+// source and COW preparation outside that gate, then rechecks its reservation.
+func (r *Runtime) publishDiskSlotWithAccess(ctx context.Context, entry diskEntry, source config.DiskV1, locations config.RefLocations, access *artifact.ProcessStorage, initial *CheckpointDiskPlan, enterCommit func() (config.RefLocations, func(), error)) (retErr error) {
 	h := r.diskSnapshot
-	if r.diskStorage == nil || r.diskCache == nil {
+	if access == nil || r.diskCache == nil {
 		return errors.New("slot storage is unavailable")
 	}
 	opts := []diffstore.DiskOption{diffstore.WithCache(r.diskCache)}
-	if r.diskStorage.LocalCodec() != nil {
-		keyFn := r.diskStorage.CustomerKeyFunc()
+	if access.LocalCodec() != nil {
+		keyFn := access.CustomerKeyFunc()
 		if keyFn == nil {
 			return errors.New("encrypted disk source needs a key")
 		}
@@ -303,7 +317,7 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 			return err
 		}
 		defer clear(key[:])
-		opts = append(opts, diffstore.WithDiffEncryption(key, r.diskStorage.LocalRequired()))
+		opts = append(opts, diffstore.WithDiffEncryption(key, access.LocalRequired()))
 	}
 	// The opened streams may be read after this operation. Scope their I/O to
 	// the VM, releasing them on shutdown, rather than permanently borrowing a
@@ -317,7 +331,7 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 		}
 	}()
 	var resolved config.DiskV1
-	base, size, template, err := openDiskV1Source(readCtx, source, r.diskStorage, locations, &resolved, opts...)
+	base, size, template, err := openDiskV1Source(readCtx, source, access, locations, &resolved, opts...)
 	if err != nil {
 		return err
 	}
@@ -331,7 +345,7 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 	}
 	id := rand.Text()
 	sourceID := resolved.Identity()
-	plan, err := r.planSlotBind(entry.Ordinal, resolved, sourceID, id, size, locations)
+	plan, err := r.planSlotBindAt(initial, entry.Ordinal, resolved, sourceID, id, size, locations)
 	if err != nil {
 		return err
 	}
@@ -339,7 +353,7 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 	if err := os.MkdirAll(filepath.Dir(plan.DiffPath), 0755); err != nil {
 		return err
 	}
-	init, err := PrepareDiffWithStorage(readCtx, plan.DiffPath, template, base, r.diskStorage, locations)
+	init, err := PrepareDiffWithStorage(readCtx, plan.DiffPath, template, base, access, locations)
 	if err != nil {
 		return err
 	}
@@ -369,6 +383,18 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 		return err
 	}
 
+	if enterCommit != nil {
+		next, leave, err := enterCommit()
+		if err != nil {
+			return err
+		}
+		defer leave()
+		locations, plan.Locations = next, next
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Detach the reader before the irreversible publication. A cancellation
 	// that won the race must not leave a permanently canceled backend installed.
 	if !stopCancel() {
@@ -383,6 +409,8 @@ func (r *Runtime) publishDiskSlot(ctx context.Context, entry diskEntry, source c
 	d := DiskBackend{Slot: true, Cow: cow, DiffPath: plan.DiffPath, OwnedDiff: owned}
 	ref := bindCheckpointDisks([]SnapDiskRef{snapshotDiskRef(d)}, []DiskBackend{d})[0]
 	entry.State = diskReady
+	entry.generation++
+	entry.liveAttempt = ""
 	entry.sourceID = sourceID
 	entry.SizeBytes = &size
 	err = r.diskBackends.BindSlot(entry.deviceIndex, &vhost.CowBackend{C: cow}, func() error {
@@ -427,5 +455,9 @@ func (r *Runtime) closeBoundDisks() error {
 		}
 	}
 	r.diskOwned = nil
+	for _, closer := range r.liveBindAccess {
+		err = errors.Join(err, closer.Close())
+	}
+	r.liveBindAccess = nil
 	return err
 }

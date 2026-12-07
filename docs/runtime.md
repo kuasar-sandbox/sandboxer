@@ -703,8 +703,12 @@ Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the 
 
 A runtime started with checkpoint support uses a frozen memory holder for
 `checkpoint create --checkpoint ID --snapshot=true` with local output and without `--resume`. The ID
-is shared with the disk checkpoint. Both `--mode local` (tarstream) and
-`--mode bundle` support this lifecycle; the mode selects the saving format.
+is shared with the disk checkpoint. Start the instance with
+`--enable-checkpoint --checkpoint-mode=local|bundle` (default `local`) to fix
+the format of new memory saves. Cold start and restore use the same setting.
+An explicit checkpoint mode requires checkpoint support. `checkpoint create`
+rejects per-operation `--mode` before capture; ordinary snapshot/export/publish
+retain their own mode options.
 The operation commits a small local memory
 descriptor, retires CH and the ordinary runtime resources, and then returns.
 The original process remains alive to save the selected memory pages. It retains
@@ -1086,7 +1090,7 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 ## CLI mutual exclusion
 
 - Ordinary snapshot/export requires `--output` and accepts no upload or checkpoint-creation options.
-- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every disk-only checkpoint rejects mode.
+- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every checkpoint create rejects mode. Select the instance format with `run --enable-checkpoint --checkpoint-mode=local|bundle`.
 - Publish accepts frozen sources only; `--output` and `--to-ref-location` are exclusive. Assembly uses `--from` and `--config`.
 - Irrelevant options are rejected before I/O even when explicitly false, empty or equal to their default.
 

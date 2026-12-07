@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 )
 
 // OpenDiskV1Source prepares the identical read-only source for cold launch
@@ -93,7 +94,17 @@ func openDiskV1Source(ctx context.Context, spec config.DiskV1, storage *artifact
 	if spec.Base != "" {
 		for i, raw := range append([]string{spec.Base}, spec.BaseFromRefs...) {
 			r, _ := manifest.ParseBaseRef(raw)
-			s, ref, err := openPureLayer(ctx, r, storage, locations, resolved != nil)
+			var s fetch.Stream
+			ref := r
+			var err error
+			if i > 0 && resolved == nil && r.Scheme == manifest.RefSchemeLive {
+				s, err = storage.DeferLiveDiskBase(ctx, r, uint64(size), func(ctx context.Context) (fetch.Stream, error) {
+					stream, _, err := openPureLayer(ctx, r, storage, locations, false)
+					return stream, err
+				})
+			} else {
+				s, ref, err = openPureLayer(ctx, r, storage, locations, resolved != nil)
+			}
 			if err != nil {
 				return nil, 0, "", fmt.Errorf("disk layer %d: %w", i, err)
 			}
@@ -180,6 +191,27 @@ func diskRetryIdentity(ctx context.Context, spec config.DiskV1, storage *artifac
 }
 
 func openPureLayer(ctx context.Context, ref manifest.Ref, storage *artifact.ProcessStorage, locations config.RefLocations, pin bool) (fetch.Stream, manifest.Ref, error) {
+	if ref.Scheme == manifest.RefSchemeLive {
+		stream, scoped, err := storage.OpenLive(ctx, ref)
+		if err == nil {
+			role := stream.(interface{ Metadata() live.Metadata }).Metadata().Role
+			if role != "image" && role != "overlay" {
+				return nil, ref, errors.Join(errors.New("DiskV1 Live base must be a pure disk layer"), stream.Close())
+			}
+		}
+		if err == nil && pin {
+			var qualified string
+			qualified, err = scoped.ScopeLiveRef(ref.String())
+			if err == nil {
+				ref, err = manifest.ParseRef(qualified)
+			}
+			if err != nil {
+				stream.Close()
+				return nil, ref, err
+			}
+		}
+		return stream, ref, err
+	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		stream, _, err := OpenManifestStream(ctx, ref.Path, storage.Fetcher())
 		return stream, ref, err

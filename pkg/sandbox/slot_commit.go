@@ -15,52 +15,26 @@ import (
 // slotBindPlan stages the durable and live descriptions while the owner holds the capture gate.
 type slotBindPlan struct {
 	DiffPath, DiffID, BaseID string
+	Locations                config.RefLocations
 	Commit                   func(context.Context, *diffstore.Disk) error
 	Abort                    func()
 }
 
 func (r *Runtime) planSlotBind(index int, source config.DiskV1, sourceID, id string, size int64, loc config.RefLocations) (*slotBindPlan, error) {
-	h := r.diskSnapshot
-	if h == nil || h.Cfg == nil || h.PortableConfig == nil || index < 0 || index >= len(h.Cfg.Boot.Disks) || index >= len(h.PortableConfig.Boot.Disks) {
-		return nil, errors.New("slot has no current capture topology")
-	}
-	cfg, err := cloneSDKConfig(h.Cfg)
-	if err != nil {
-		return nil, err
-	}
-	c0, err := h.PortableConfig.Clone()
-	if err != nil {
-		return nil, err
-	}
-	d := &cfg.Boot.Disks[index]
-	if !d.Unbound() {
-		return nil, errors.New("slot already contains a disk")
-	}
-	d.Binding = &config.SlotBinding{ID: id, SourceID: sourceID, SizeBytes: size}
-	d.PureBlock = true
-	d.Base, d.BaseFromRefs = source.Base, append([]string(nil), source.BaseFromRefs...)
-	graph, err := config.ProjectDiskGraph(d.RootConfig)
-	if err != nil {
-		return nil, err
-	}
-	out := &c0.Boot.Disks[index]
-	out.PortableRootConfig, out.Binding, out.PureBlock = graph, d.Binding, true
-	if err = c0.Validate(); err != nil {
-		return nil, err
-	}
-	plan := &slotBindPlan{Abort: func() {}}
+	return r.planSlotBindAt(r.spec.checkpointPlan, index, source, sourceID, id, size, loc)
+}
+
+// The initial plan supplies only the private writer directory. Commit builds
+// its topology from the latest capture state while the caller holds the gate.
+func (r *Runtime) planSlotBindAt(initial *CheckpointDiskPlan, index int, source config.DiskV1, sourceID, id string, size int64, loc config.RefLocations) (*slotBindPlan, error) {
+	graph := config.PortableRootConfig{Base: source.Base, BaseFromRefs: append([]string(nil), source.BaseFromRefs...)}
+	plan := &slotBindPlan{Abort: func() {}, Locations: loc}
 	diffID := diffstore.NewDiffID()
-	var candidate *CheckpointDiskPlan
-	if r.spec.checkpointPlan != nil {
-		original := r.spec.checkpointPlan
-		copyPlan := *original
-		copyPlan.Disks = append([]CheckpointDiskBinding(nil), original.Disks...)
-		candidate = &copyPlan
+	if initial != nil {
 		plan.DiffID, plan.BaseID = diffID, artifact.DiffCheckpointBaseID(graph)
-		plan.DiffPath = filepath.Join(candidate.Directory, "diffs", diffID+".diff")
-		candidate.Disks[index+1] = CheckpointDiskBinding{DiffID: diffID, BaseID: plan.BaseID, Path: plan.DiffPath}
-		if m := h.checkpointMaintenance; m != nil {
-			if err = m.ReserveActive(diffID); err != nil {
+		plan.DiffPath = filepath.Join(initial.Directory, "diffs", diffID+".diff")
+		if m := r.diskSnapshot.checkpointMaintenance; m != nil {
+			if err := m.ReserveActive(diffID); err != nil {
 				return nil, err
 			}
 			plan.Abort = func() { m.ReleaseActive(diffID) }
@@ -68,8 +42,43 @@ func (r *Runtime) planSlotBind(index int, source config.DiskV1, sourceID, id str
 	} else {
 		plan.DiffPath = filepath.Join(r.baseDir, fmt.Sprintf("slot-%d-%s.diff", index, diffID))
 	}
-	d.Diff = "file://" + plan.DiffPath
 	plan.Commit = func(ctx context.Context, cow *diffstore.Disk) error {
+		h := r.diskSnapshot
+		if h == nil || h.Cfg == nil || h.PortableConfig == nil || index < 0 || index >= len(h.Cfg.Boot.Disks) || index >= len(h.PortableConfig.Boot.Disks) {
+			return errors.New("slot has no current capture topology")
+		}
+		cfg, err := cloneSDKConfig(h.Cfg)
+		if err != nil {
+			return err
+		}
+		c0, err := h.PortableConfig.Clone()
+		if err != nil {
+			return err
+		}
+		d := &cfg.Boot.Disks[index]
+		if !d.Unbound() {
+			return errors.New("slot already contains a disk")
+		}
+		d.Binding = &config.SlotBinding{ID: id, SourceID: sourceID, SizeBytes: size}
+		d.PureBlock = true
+		d.Base, d.BaseFromRefs = source.Base, append([]string(nil), source.BaseFromRefs...)
+		graph, err := config.ProjectDiskGraph(d.RootConfig)
+		if err != nil {
+			return err
+		}
+		out := &c0.Boot.Disks[index]
+		out.PortableRootConfig, out.Binding, out.PureBlock = graph, d.Binding, true
+		if err = c0.Validate(); err != nil {
+			return err
+		}
+		d.Diff = "file://" + plan.DiffPath
+		var candidate *CheckpointDiskPlan
+		if current := r.spec.checkpointPlan; current != nil {
+			copyPlan := *current
+			copyPlan.Disks = append([]CheckpointDiskBinding(nil), current.Disks...)
+			candidate = &copyPlan
+			candidate.Disks[index+1] = CheckpointDiskBinding{DiffID: plan.DiffID, BaseID: plan.BaseID, Path: plan.DiffPath}
+		}
 		if cow == nil || cow.Size() != size {
 			return errors.New("prepared slot writer capacity mismatch")
 		}
@@ -89,7 +98,7 @@ func (r *Runtime) planSlotBind(index int, source config.DiskV1, sourceID, id str
 			}
 			// Rename publishes the metadata before its directory sync. Preserve
 			// this writer on either outcome. Bind retries the sync before returning.
-			if err = r.retainSlotTopology(ctx, cfg, c0, candidate, index, size, loc); err != nil && !errors.Is(err, artifact.ErrCurrentMetadataPublished) {
+			if err = r.retainSlotTopology(ctx, cfg, c0, candidate, index, size, plan.Locations); err != nil && !errors.Is(err, artifact.ErrCurrentMetadataPublished) {
 				return err
 			}
 		}

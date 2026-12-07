@@ -13,12 +13,14 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
+	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
-// FileStreamOpener opens one already-resolved file:// artifact. Callers that
+// FileStreamOpener opens an already-resolved file:// artifact or a live:// ref
+// with an empty path. Callers that
 // have manifest configuration use it to share the tarstream/Bundle content
 // detector; nil selects the ordinary local tarstream path.
 type FileStreamOpener func(ctx context.Context, path string, ref manifest.Ref) (fetch.Stream, error)
@@ -102,6 +104,18 @@ func OpenDiskStreamAtWithOpener(ctx context.Context, uri string, fetcher fetch.F
 		return nil, 0, protectLocalArtifactError(codec, "parse local artifact ref", err)
 	}
 	switch ref.Scheme {
+	case manifest.RefSchemeLive:
+		if opener == nil {
+			return nil, 0, errors.New("Live disk requires a scoped artifact opener")
+		}
+		stream, err := opener(ctx, "", ref)
+		if err != nil {
+			return nil, 0, err
+		}
+		if payload, ok := stream.(interface{ LiveDiskPayload() bool }); ok && payload.LiveDiskPayload() {
+			return stream, int64(stream.Size()), nil
+		}
+		return narrowDiskPayload(ctx, stream, false, codec)
 	case manifest.RefSchemeFile:
 		// Local tarstream hole maps and Bundle Manifest sparse maps both come
 		// from their logical envelopes, never from the outer filesystem.
@@ -175,7 +189,11 @@ func OpenLayeredBlockReaderWithOpener(ctx context.Context, refs []string, fetche
 	streams := make([]fetch.Stream, 0, len(refs))
 	var logicalSize int64 = -1
 	for i, ref := range refs {
-		stream, size, err := OpenDiskStreamAtWithOpener(ctx, ref, fetcher, locations, "", codec, required, opener)
+		layerCtx := ctx
+		if i > 0 && strings.HasPrefix(ref, "live://") {
+			layerCtx = artifact.WithDeferredLiveDisk(ctx, logicalSize)
+		}
+		stream, size, err := OpenDiskStreamAtWithOpener(layerCtx, ref, fetcher, locations, "", codec, required, opener)
 		if err != nil {
 			for _, opened := range streams {
 				_ = opened.Close()
