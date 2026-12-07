@@ -487,7 +487,13 @@ func (p *Publisher) publishSandboxRoot(ctx context.Context, identity string, sco
 		}
 		scope.liveAccess = access
 		if closer != nil {
-			defer func() { retErr = errors.Join(retErr, p.release(closer.Close)) }()
+			if p.live != nil {
+				// Register the owner before its readers: plan shutdown closes
+				// in reverse order and the owner waits for those borrows.
+				p.live.retain(closer.Close)
+			} else {
+				defer func() { retErr = errors.Join(retErr, closer.Close()) }()
+			}
 		}
 	}
 	if id := liveSourceIdentity(root.FullStream); id.Anchor != "" {
@@ -613,7 +619,11 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 			}
 			scope.liveAccess = access
 			if closer != nil {
-				defer func() { retErr = errors.Join(retErr, p.release(closer.Close)) }()
+				if p.live != nil {
+					p.live.retain(closer.Close)
+				} else {
+					defer func() { retErr = errors.Join(retErr, closer.Close()) }()
+				}
 			}
 		}
 	}

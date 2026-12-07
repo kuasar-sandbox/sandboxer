@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -115,6 +116,10 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 			s.Close()
 		}
 	}
+	retainedPortable, err := scope.ScopeLiveGraph(root.Portable)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root.Close()
 	if err := owner.Seal(ctx, t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -209,6 +214,41 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 	planB.Close()
 	pB.Close()
 	closeAccess.Close()
+	// A local checkpoint discovers and owns its imported Live access inside
+	// PlanLive. Closing that plan must release its readers before their owner.
+	retainedConfig, err := config.MarshalPortableSandboxConfig(retainedPortable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retainedSource, err := sandboxfile.BuildSource(publishSource(t, bytes.Repeat([]byte{0x7c}, 8192)), nil, retainedConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retainedSink := snapshot.NewFileSink(retained, "B", nil, false, nil)
+	defer retainedSink.Close()
+	_, retainedPath, err := retainedSink.AbsorbSandbox(ctx, retainedSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filePublisher, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer filePublisher.Close()
+	filePlan, err := filePublisher.PlanLive(ctx, FrozenPublishSource{Reference: retainedPath}, RewriteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- filePlan.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("local checkpoint Live plan kept reader borrows while closing their owner")
+	}
 	// The same retained input can now be published as ordinary local files.
 	localAccess, closeLocal, err := storage.OpenCheckpointLiveAccess(ctx, retained)
 	if err != nil {
