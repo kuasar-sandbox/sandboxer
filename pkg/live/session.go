@@ -262,6 +262,11 @@ func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset u
 		s.mu.Lock()
 		call.waiters--
 		if call.waiters == 0 {
+			// Stop coalescing new readers with this cancelled operation. Its
+			// registration and wire budget remain owned by perform until drain.
+			if s.calls[key] == call {
+				delete(s.calls, key)
+			}
 			call.cancel()
 		}
 		if priority == 0 {
@@ -329,7 +334,9 @@ func (s *Session) perform(call *readCall) {
 	defer func() {
 		call.cancel()
 		s.mu.Lock()
-		delete(s.calls, call.key)
+		if s.calls[call.key] == call {
+			delete(s.calls, call.key)
+		}
 		close(call.done)
 		s.signal()
 		s.mu.Unlock()

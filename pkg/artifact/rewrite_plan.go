@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 	"path/filepath"
 	"reflect"
+	"strings"
 )
 
 type rewriteUse uint8
@@ -197,6 +198,22 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	scfg, err := readRewriteSnapshot(sroot)
 	if err != nil {
 		return result, err
+	}
+	if child.liveAccess == nil {
+		needed := strings.HasPrefix(scfg.SandboxRef, "live://")
+		for _, raw := range scfg.FromRefs {
+			needed = needed || strings.HasPrefix(raw, "live://")
+		}
+		if needed {
+			access, closer, err := plan.p.storage.OpenCheckpointLiveAccess(ctx, child.relativeDir)
+			if err != nil {
+				return result, err
+			}
+			child.liveAccess = access
+			if closer != nil {
+				plan.keep(closer.Close)
+			}
+		}
 	}
 	if sroot.LocalCheckpoint != nil {
 		// An explicit root reduction consumes the complete local view plus

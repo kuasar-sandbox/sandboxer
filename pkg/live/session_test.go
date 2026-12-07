@@ -327,6 +327,106 @@ func sequence(offset, n int) []byte {
 	return b
 }
 
+func TestCanceledReadDoesNotAbsorbNewWaitersWhileDraining(t *testing.T) {
+	ref := testRef(t, "memory/cancelled-read")
+	entered, cancelled := make(chan struct{}), make(chan struct{})
+	firstGate, secondGate := make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(firstGate) })
+	releaseSecond := sync.OnceFunc(func() { close(secondGate) })
+	defer releaseFirst()
+	defer releaseSecond()
+	source := &testSparse{size: 4096}
+	source.read = func(ctx context.Context, b []byte, off uint64) (int, error) {
+		if source.reads.Load() == 1 {
+			close(entered)
+			<-ctx.Done()
+			close(cancelled)
+			<-firstGate // A cancelled backing read may still need to drain.
+			return 0, ctx.Err()
+		}
+		<-secondGate
+		copy(b, sequence(int(off), len(b)))
+		return len(b), nil
+	}
+	ctx, session := testSession(t, map[string]OpenArtifact{ref: testObject(t, ref, "memory", source, nil)}, 2)
+	s, err := session.Open(ctx, ref, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first, cancel := context.WithCancel(ctx)
+	defer cancel()
+	firstDone := make(chan error, 1)
+	go func() { var b [32]byte; _, err := s.ReadAt(first, b[:], 0); firstDone <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	key := readKey{s, 0, 32}
+	session.mu.Lock()
+	old := session.calls[key]
+	session.mu.Unlock()
+	cancel()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	session.mu.Lock()
+	wire := session.demandWire
+	session.mu.Unlock()
+	if wire != 1 {
+		t.Fatal("cancelled read released its wire slot before draining", wire)
+	}
+	secondDone := make(chan error, 1)
+	go func() {
+		var b [32]byte
+		_, err := s.ReadAt(ctx, b[:], 0)
+		if err == nil && !bytes.Equal(b[:], sequence(0, 32)) {
+			err = errors.New("new read returned incorrect bytes")
+		}
+		secondDone <- err
+	}()
+	for {
+		session.mu.Lock()
+		call := session.calls[key]
+		waiting := call != nil && call.waiters > 0
+		changed := session.changed
+		session.mu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	releaseFirst()
+	select {
+	case <-old.done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	session.mu.Lock()
+	current := session.calls[key]
+	session.mu.Unlock()
+	if current == nil || current == old {
+		t.Fatal("draining the cancelled call lost the new read")
+	}
+	releaseSecond()
+	if err := <-secondDone; err != nil {
+		t.Fatalf("new caller with a live context failed: %v", err)
+	}
+	if source.reads.Load() != 2 {
+		t.Fatal("new caller did not get an independent wire read")
+	}
+}
+
 func TestSparseReadsKeepHoleAndZeroDistinctAndRejectWireRange(t *testing.T) {
 	ref := testRef(t, "overlay/g1")
 	source := &testSparse{size: 9 * 4096, unit: 4096}
