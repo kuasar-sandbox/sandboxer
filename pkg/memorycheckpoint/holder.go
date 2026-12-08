@@ -39,6 +39,7 @@ type Holder struct {
 	finishOnce sync.Once
 	abortOnce  sync.Once
 	abortErr   error
+	liveServe  func(context.Context, net.Conn) error
 }
 type readerLease struct {
 	pid   int
@@ -387,9 +388,24 @@ func (h *Holder) serve() {
 }
 func (h *Holder) serveConn(c *net.UnixConn) {
 	defer c.Close()
+	h.mu.Lock()
+	liveServe := h.liveServe
+	h.mu.Unlock()
+	_ = DispatchHolderConnection(c, liveServe, func(reader io.Reader) error { h.serveMemoryConn(c, reader); return nil })
+}
+
+// SetLiveService exposes the already prepared immutable dependency catalog on
+// the same protected socket. It does not perform discovery or network I/O.
+func (h *Holder) SetLiveService(serve func(context.Context, net.Conn) error) {
+	h.mu.Lock()
+	h.liveServe = serve
+	h.mu.Unlock()
+}
+
+func (h *Holder) serveMemoryConn(c *net.UnixConn, reader io.Reader) {
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	var req holderMessage
-	if err := readHolderMessage(c, &req); err != nil {
+	if err := readHolderMessage(reader, &req); err != nil {
 		return
 	}
 	r := h.record.Read()

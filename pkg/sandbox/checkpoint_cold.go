@@ -54,6 +54,11 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 			return opts, release, err
 		}
 		closes = append(closes, opts.checkpointOwner.Close)
+		if opts.checkpointStorage != nil {
+			if err := opts.checkpointStorage.RetainLiveAccess(opts.checkpointOwner); err != nil {
+				return opts, release, err
+			}
+		}
 	}
 	var ids []string
 	if pins != nil && opts.EnableCheckpoint {

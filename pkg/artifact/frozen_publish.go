@@ -27,6 +27,7 @@ type PublicationTargetKind string
 const (
 	PublicationStore     PublicationTargetKind = "store"
 	PublicationDirectory PublicationTargetKind = "directory"
+	PublicationLive      PublicationTargetKind = "live"
 )
 
 // PublicationTarget explicitly separates target kind from location naming.
@@ -46,6 +47,9 @@ type PublishDiskRequest struct {
 }
 
 func (s *ProcessStorage) PublishDisk(ctx context.Context, req PublishDiskRequest) (DiskExportResult, error) {
+	if req.Target.Kind == PublicationLive {
+		return DiskExportResult{}, errors.New("Live disk publication requires a retained Publisher.PlanLive result")
+	}
 	input := req.Source
 	if (input.Reference != "") == (input.Disk != nil) {
 		return DiskExportResult{}, errors.New("publish disk: select one frozen source")
@@ -100,6 +104,8 @@ func NewPublisher(storage *ProcessStorage, target PublicationTarget, locations c
 		return NewManifestPublisher(storage, storage.ManifestConfig(), locations, logf)
 	case PublicationDirectory:
 		return newDirectoryPublisher(storage, target.Location, target.Directory, locations, logf)
+	case PublicationLive:
+		return newPublisher(storage, locations, newLivePublishTarget(), logf), nil
 	default:
 		return nil, errors.New("publication requires an explicit target kind")
 	}
@@ -146,8 +152,12 @@ func (t PublicationTarget) validate() error {
 		if err := (manifest.Ref{Scheme: manifest.RefSchemeFile, Path: "probe.bundle", Location: t.Location}).Validate(); err != nil {
 			return err
 		}
+	case PublicationLive:
+		if t.Directory != "" || t.Location != "" {
+			return errors.New("Live target does not accept an output directory or location")
+		}
 	default:
-		return errors.New("publication target kind must be store or directory")
+		return errors.New("publication target kind must be store, directory or live")
 	}
 	return nil
 }

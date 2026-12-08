@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 	"path/filepath"
 	"reflect"
+	"strings"
 )
 
 type rewriteUse uint8
@@ -71,6 +72,19 @@ type publicationRewrite struct {
 	closes []func() error
 }
 
+// Keep Live resources in acquisition order alongside the frozen opener's
+// readers. Closing the plan reverses that order, releasing borrowers before
+// their owner. Ordinary publication keeps its existing operation cleanup.
+func (p *publicationRewrite) keep(closes ...func() error) {
+	if p.p.live != nil {
+		for _, close := range closes {
+			p.p.live.retain(close)
+		}
+		return
+	}
+	p.closes = append(p.closes, closes...)
+}
+
 // PublishWithOptions verifies a complete plan before emitting new objects.
 func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts RewriteOptions) (result PublishResult, retErr error) {
 	replacements := make([]string, len(opts.Replacements))
@@ -112,12 +126,15 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 		return result, err
 	}
 	verifiedStorage.ref = p.storage.ref
+	verifiedStorage.liveOwner, verifiedStorage.liveScope, verifiedStorage.liveImports = p.storage.liveOwner, p.storage.liveScope, p.storage.liveImports
+	verifiedStorage.liveAliases, verifiedStorage.liveBorrowed = p.storage.liveAliases, p.storage.liveBorrowed
 	if storageConfig == nil {
 		verifiedStorage.borrowedFetcher = p.storage.Fetcher()
 	}
 	operation := p.operation()
 	operation.storage = verifiedStorage
-	plan := &publicationRewrite{p: operation, rules: newRewriteSession(checked), closes: []func() error{verifiedStorage.Close}}
+	plan := &publicationRewrite{p: operation, rules: newRewriteSession(checked)}
+	plan.keep(verifiedStorage.Close)
 	defer func() {
 		for i := len(plan.closes) - 1; i >= 0; i-- {
 			retErr = errors.Join(retErr, plan.closes[i]())
@@ -149,7 +166,7 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	}
 	eroot, eerr := sandboxfile.Open(ctx, stream)
 	if eerr == nil {
-		plan.closes = append(plan.closes, eroot.FullStream.Close)
+		plan.keep(eroot.FullStream.Close)
 		if !root.Runtime.IsZero() {
 			return result, errors.New("runtime declaration requires a Snapshot root")
 		}
@@ -177,10 +194,26 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	if err != nil {
 		return result, errors.Join(eerr, err)
 	}
-	plan.closes = append(plan.closes, sroot.FullStream.Close)
+	plan.keep(sroot.FullStream.Close)
 	scfg, err := readRewriteSnapshot(sroot)
 	if err != nil {
 		return result, err
+	}
+	if child.liveAccess == nil {
+		needed := strings.HasPrefix(scfg.SandboxRef, "live://")
+		for _, raw := range scfg.FromRefs {
+			needed = needed || strings.HasPrefix(raw, "live://")
+		}
+		if needed {
+			access, closer, err := plan.p.storage.OpenCheckpointLiveAccess(ctx, child.relativeDir)
+			if err != nil {
+				return result, err
+			}
+			child.liveAccess = access
+			if closer != nil {
+				plan.keep(closer.Close)
+			}
+		}
 	}
 	if sroot.LocalCheckpoint != nil {
 		// An explicit root reduction consumes the complete local view plus
@@ -194,7 +227,7 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 			if err != nil {
 				return result, err
 			}
-			plan.closes = append(plan.closes, cleanup, materialized.Close)
+			plan.keep(cleanup, materialized.Close)
 			sroot = materialized
 			scfg, err = readRewriteSnapshot(sroot)
 			if err != nil {
@@ -263,7 +296,11 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 	} else if memory.target != nil {
 		format = memory.target.scope.format
 	}
-	ref, err := plan.p.put(ctx, RoleSnapshot, source, format)
+	id, err := rewriteLiveIdentity(child.live, []*rewriteChain{memory}, plan.p.live != nil)
+	if err != nil {
+		return result, err
+	}
+	ref, err := plan.p.put(ctx, RoleSnapshot, source, format, id)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -293,18 +330,31 @@ func (p *publicationRewrite) openSandbox(ctx context.Context, raw string, scope 
 	if err != nil {
 		return nil, err
 	}
-	p.closes = append(p.closes, root.FullStream.Close)
+	p.keep(root.FullStream.Close)
 	return p.sandbox(ctx, raw, child, root, apply)
 }
 func (p *publicationRewrite) sandbox(ctx context.Context, raw string, scope publishScope, root *sandboxfile.Root, apply bool) (*sandboxRewrite, error) {
+	if HasLiveGraph(root.Portable) && scope.liveAccess == nil {
+		access, closer, err := p.p.storage.OpenCheckpointLiveAccess(ctx, scope.relativeDir)
+		if err != nil {
+			return nil, err
+		}
+		scope.liveAccess = access
+		if closer != nil {
+			p.keep(closer.Close)
+		}
+	}
 	if root.Checkpoint != nil {
 		materialized, cleanup, err := p.p.materializeCheckpointRoot(ctx, scope, root)
 		if err != nil {
 			return nil, err
 		}
-		p.closes = append(p.closes, cleanup, materialized.Close)
+		p.keep(cleanup, materialized.Close)
 		root = materialized
 		scope.format = ""
+	}
+	if id := liveSourceIdentity(root.FullStream); id.Anchor != "" {
+		scope.live = id
 	}
 	cfg, err := root.Portable.Clone()
 	if err != nil {
@@ -366,7 +416,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 	if err != nil {
 		return nil, err
 	}
-	force := !ref.Portable() || p.p.transientLocations[ref.Location]
+	force := !ref.Portable() || ref.Scheme == manifest.RefSchemeLive || p.p.transientLocations[ref.Location]
 	if ref.Scheme == manifest.RefSchemeManifest {
 		if local, ok := scope.fetcher.(*manifestbundle.ManifestFetcher); ok {
 			key, err := manifest.ParseKeyRef(raw)
@@ -391,7 +441,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 		if err != nil {
 			return nil, err
 		}
-		p.closes = append(p.closes, root.FullStream.Close)
+		p.keep(root.FullStream.Close)
 		if _, err = readRewriteSnapshot(root); err != nil {
 			return nil, err
 		}
@@ -410,7 +460,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 	}
 	if use == rewritePureDisk {
 		out.payload, out.source, out.role = stream, stream, RoleOverlay
-		p.closes = append(p.closes, stream.Close)
+		p.keep(stream.Close)
 		return out, nil
 	}
 	required := ref.Scheme == manifest.RefSchemeFile && filepath.Ext(ref.Path) == ".sandbox"
@@ -423,10 +473,10 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 		if err != nil {
 			return nil, err
 		}
-		p.closes = append(p.closes, image.FullStream.Close)
+		p.keep(image.FullStream.Close)
 		out.payload, out.source, out.role, out.imageConfig = image.Payload, image.FullStream, RoleImage, image.ImageConfig
 	} else {
-		p.closes = append(p.closes, payload.Close)
+		p.keep(payload.Close)
 		out.payload, out.source, out.role = payload, payload, RoleOverlay
 	}
 	return out, nil
@@ -459,7 +509,7 @@ func (p *publicationRewrite) memoryTarget(ctx context.Context, raw string, scope
 		return nil, err
 	}
 	if stream.Size() == size {
-		p.closes = append(p.closes, stream.Close)
+		p.keep(stream.Close)
 		return &rewriteValue{raw: raw, scope: child, use: rewriteMemory, payload: stream, source: stream, role: RoleSnapshot}, nil
 	}
 	if err = stream.Close(); err != nil {
@@ -603,7 +653,7 @@ func (p *publicationRewrite) emitValue(ctx context.Context, value *rewriteValue)
 		return value.raw, nil
 	}
 	var err error
-	ref, err = p.p.put(ctx, value.role, value.source, value.scope.format)
+	ref, err = p.p.put(ctx, value.role, value.source, value.scope.format, value.scope.live)
 	if err == nil {
 		value.published = ref
 	}
@@ -618,7 +668,11 @@ func (p *publicationRewrite) emitChain(ctx context.Context, chain *rewriteChain)
 		var err error
 		switch {
 		case chain.automatic:
-			ref, err = p.p.put(ctx, chain.role, chain.source, "")
+			var id liveIdentity
+			id, err = rewriteLiveIdentity(liveIdentity{}, []*rewriteChain{chain}, p.p.live != nil)
+			if err == nil {
+				ref, err = p.p.put(ctx, chain.role, chain.source, "", id)
+			}
 		case chain.target != nil:
 			ref, err = p.emitValue(ctx, chain.target)
 		default:
@@ -671,8 +725,44 @@ func (p *publicationRewrite) emitSandbox(ctx context.Context, e *sandboxRewrite)
 			format = chain.target.scope.format
 		}
 	}
-	ref, err := p.p.put(ctx, RoleSandbox, source, format)
+	id, err := rewriteLiveIdentity(e.scope.live, e.chains, p.p.live != nil)
+	if err != nil {
+		return "", err
+	}
+	ref, err := p.p.put(ctx, RoleSandbox, source, format, id)
 	return ref, err
+}
+
+// A reduction's payload identity includes each ordered frozen input. The sink
+// separately binds the rebuilt metadata tail; neither step reads payload bytes.
+func rewriteLiveIdentity(root liveIdentity, chains []*rewriteChain, enabled bool) (liveIdentity, error) {
+	if !enabled {
+		return liveIdentity{}, nil
+	}
+	var inputs []savedDiskLayer
+	if root.Anchor != "" {
+		inputs = append(inputs, savedDiskLayer{live: root})
+	}
+	for _, chain := range chains {
+		values := chain.values
+		if chain.target != nil {
+			values = []*rewriteValue{chain.target}
+		}
+		for _, value := range values {
+			layer := savedDiskLayer{live: value.scope.live}
+			if !value.forceWrite && !chain.embedded {
+				layer.portable = value.raw
+			}
+			if layer.live.Anchor == "" {
+				layer.live = liveSourceIdentity(value.source)
+			}
+			inputs = append(inputs, layer)
+		}
+	}
+	if len(inputs) == 0 {
+		return liveIdentity{}, errors.New("Live rewrite lacks a frozen source identity")
+	}
+	return liveCompositeIdentity(inputs)
 }
 
 func equivalentJSON(left, right []byte) bool {

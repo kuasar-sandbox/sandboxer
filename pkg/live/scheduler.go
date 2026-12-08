@@ -1,0 +1,146 @@
+package live
+
+import (
+	"context"
+	"sync"
+)
+
+// A workQueue has two byte-accounted priorities and round-robins streams within
+// each priority. Work runs outside its lock. Responses go to one-slot futures,
+// so a slow stream writer cannot occupy a worker or the connection read pump.
+type workQueue struct {
+	mu              sync.Mutex
+	queues          [2][]*work
+	last            [2]any
+	foregroundBytes uint64
+	wake            chan struct{}
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+}
+
+type work struct {
+	ctx      context.Context
+	owner    any
+	priority uint8
+	bytes    uint64
+	run      func() Frame
+	result   chan Frame
+}
+
+func newWorkQueue(ctx context.Context, workers int) *workQueue {
+	ctx, cancel := context.WithCancel(ctx)
+	q := &workQueue{ctx: ctx, cancel: cancel, wake: make(chan struct{}, workers)}
+	for range workers {
+		q.wg.Add(1)
+		go q.worker()
+	}
+	return q
+}
+
+func (q *workQueue) close() {
+	q.cancel()
+	q.mu.Lock()
+	for i := range q.queues {
+		for _, w := range q.queues[i] {
+			w.result <- errorFrame(0, "CANCELLED")
+		}
+		q.queues[i] = nil
+	}
+	q.mu.Unlock()
+	q.wg.Wait()
+}
+
+func (q *workQueue) submit(w *work) <-chan Frame {
+	w.result = make(chan Frame, 1)
+	q.mu.Lock()
+	if q.ctx.Err() != nil {
+		q.mu.Unlock()
+		w.result <- errorFrame(0, "CANCELLED")
+		return w.result
+	}
+	q.queues[w.priority] = append(q.queues[w.priority], w)
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return w.result
+}
+
+func (q *workQueue) promote(owner any) {
+	q.mu.Lock()
+	var remain []*work
+	for _, w := range q.queues[1] {
+		if w.owner == owner {
+			w.priority = 0
+			q.queues[0] = append(q.queues[0], w)
+		} else {
+			remain = append(remain, w)
+		}
+	}
+	q.queues[1] = remain
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *workQueue) take() *work {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	priority := 0
+	if len(q.queues[0]) == 0 {
+		priority = 1
+	} else if len(q.queues[1]) > 0 && q.foregroundBytes >= 8*q.queues[1][0].bytes {
+		priority = 1
+	}
+	list := q.queues[priority]
+	if len(list) == 0 {
+		return nil
+	}
+	i := 0
+	for j, w := range list {
+		if w.owner != q.last[priority] {
+			i = j
+			break
+		}
+	}
+	w := list[i]
+	copy(list[i:], list[i+1:])
+	list[len(list)-1] = nil
+	q.queues[priority] = list[:len(list)-1]
+	q.last[priority] = w.owner
+	if priority == 0 && len(q.queues[1]) > 0 {
+		q.foregroundBytes += w.bytes
+	} else if priority == 1 {
+		q.foregroundBytes -= min(q.foregroundBytes, 8*w.bytes)
+	} else {
+		q.foregroundBytes = 0
+	}
+	return w
+}
+
+func (q *workQueue) worker() {
+	defer q.wg.Done()
+	for {
+		if q.ctx.Err() != nil {
+			return
+		}
+		w := q.take()
+		if w == nil {
+			select {
+			case <-q.ctx.Done():
+				return
+			case <-q.wake:
+			}
+			continue
+		}
+		if w.ctx.Err() != nil {
+			w.result <- errorFrame(0, "CANCELLED")
+			continue
+		}
+		w.result <- w.run()
+	}
+}

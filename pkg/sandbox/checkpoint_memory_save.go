@@ -55,7 +55,7 @@ func checkpointMemoryRetention(req ctl.Request, opts RunOptions) (bool, error) {
 	if !checkpointMemoryRetentionSupported(opts) {
 		return false, errors.New("memory checkpoint requires retained memory holder capability")
 	}
-	if _, err := req.SnapshotMode(); err != nil {
+	if _, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode); err != nil {
 		return false, err
 	}
 	if opts.CurrentRun != nil {
@@ -93,7 +93,7 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: memory history: %w", err)
 	}
-	newSink, err := checkpointMemorySink(ctx, req, opts)
+	newSink, err := checkpointMemorySink(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +127,11 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err != nil {
 		return nil, err
 	}
+	if opts.checkpointStorage != nil {
+		if liveOwner := opts.checkpointStorage.LiveOwner(); liveOwner != nil {
+			holder.SetLiveService(liveOwner.ServeHolder)
+		}
+	}
 	record := holder.Record()
 	r = record.Read()
 	op := r.HostOperationID
@@ -145,9 +150,13 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 // checkpointMemorySink fixes the encoding inputs before capture. The detached
 // writer retains only immutable configuration and the resolved customer key,
 // never the Runtime, ProcessStorage or a borrowed key-resolver closure.
-func checkpointMemorySink(ctx context.Context, req ctl.Request, opts RunOptions) (func() (snapshot.ArtifactSink, error), error) {
+func checkpointMemorySink(ctx context.Context, opts RunOptions) (func() (snapshot.ArtifactSink, error), error) {
 	directory, sid, codec, required, logf := opts.checkpointDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, opts.memoryLogf
-	if req.Mode != ctl.SnapshotModeBundle {
+	mode, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	if err != nil {
+		return nil, err
+	}
+	if mode != ctl.SnapshotModeBundle {
 		return func() (snapshot.ArtifactSink, error) {
 			return snapshot.NewFileSink(directory, sid, codec, required, logf), nil
 		}, nil

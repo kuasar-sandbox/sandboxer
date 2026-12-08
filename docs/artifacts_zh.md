@@ -10,6 +10,49 @@
 持久化和管理见[块存储](block-storage_zh.md#checkpoints)；内存页捕获与恢复见[内存子系统](memory_zh.md)。
 通用 tarstream、Manifest、Bundle 字节格式由 accelerator 定义，本页定义它们的 E/S 含义。
 
+## Live Publish
+
+Live Publish 从已经冻结的 E、S、DiskV1 或 checkpoint 交付引用。接收端取得必要元数据后即可按需读取，
+同时在后台接收所选图中全部可达 Live 层。接收复用普通 capture sink 与完成语义，不新增 fsync、持久化屏障、
+payload 预扫描或完成后的整层重读。完整合同见[提案 #521](https://github.com/kuasar-sandbox/sandboxer/issues/521)。
+
+```sh
+sandbox-ctl publish --live=dry-run --json SOURCE
+sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
+sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
+sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
+sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
+  --live-from uds:/run/sandbox/live.sock
+sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
+  --live-from fd:3 --live-from U=tcp:node-c:19090
+```
+
+kernel、runtime、manifest key 和宿主配置沿用普通 run/restore，两端使用相同 customer key 认证。
+调用方读取一条完整 ready 行即可继续；等待发布进程退出会等到服务生命周期结束。JSON 明确输出 `live`，
+为 true 时提供精确、排序后的 `liveRefs` 服务清单。无需服务时立即退出。日志和默认受保护 UDS 地址写入 stderr。
+裸 `--live` 不消耗后面的 SOURCE，显式值使用 `--live=...`。Live 不接受目录目标或输出载体 `--mode`，普通发布保持原行为。
+
+`live://` 标识冻结代次，不包含端点。可选的 `@source:T` 选择接收端路由，未限定子引用继承父上下文。
+默认和具名 `--live-from` 支持 UDS、TCP、已连接 FD。重复名称、不同 FD 编号实际指向同一 socket 都会被拒绝。
+resolver 不试探其他来源。精确匹配的完整本地绑定或有效本机 holder 可在原发布者离线后满足打开请求。
+`ProcessStorage.RequiredLiveSources` 查询已知引用所需的来源，不连接外部端点、不创建接收任务；
+仅能在线读取的根在实际打开后可能揭示更多来源。
+
+实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，统一控制新 memfd 转储、Live 接收和后续 BindDisk。
+显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
+没有第二个启用开关。VM 退役后，run 进程仍等待保留的 Live 任务和已借出的读者。各层独立切换到本地，新读不等旧读排空。
+全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
+
+SDK `Runtime.BindDiskWithFiles` 与 `ctl.BindDiskWithFiles` 接受 context、`BindDiskRequest` 和借入的 `[]*os.File`。
+`live_from` 每项可指定 `source`、可信 `binding_id`，并在 `endpoint` 和 `fd_index` 中恰选一项。
+endpoint 只允许 UDS/TCP；索引必须不重复且覆盖 FD 数组。需要重试时保存 `ctl.NewBindAttemptID()` 生成的 `attempt_id`
+及 `expected_run_id`。Done 表示拓扑已提交，不表示后台接收完成。已有绑定可复用，或用替换连接重新认证，
+不会另建接收器或 writer。网络准备不占用 capture gate。
+
+`LiveOwner.Status` 提供每层的来源、绑定、阶段、字节数、时间点、尝试次数和最近错误。写盘失败时，网络仍可用的前台读继续工作，
+ENOSPC 重试有次数上限。失败层保持未完成状态。缺少证明或记录中的载体缺失会明确报错，不扫描文件收养，也不自动重拉修补。
+checkpoint 清理遵循 reader pin，只删除自身接收目录中已记录且不再保留的 Live 载体。
+
 <a id="artifact-model"></a>
 
 ## 工件模型
@@ -221,7 +264,7 @@ sandbox-ctl publish \
 
 匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
-`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用创建时的 mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
+`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用实例启动时固定的 checkpoint-mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
 <a id="reference-rewriting"></a>
 

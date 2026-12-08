@@ -18,6 +18,9 @@ func (p *Publisher) WithMode(mode string) (*Publisher, error) {
 	if p == nil {
 		return nil, errors.New("publish: publisher is not initialized")
 	}
+	if _, live := p.target.(*livePublishTarget); live && mode != "" {
+		return nil, errors.New("Live publication does not select a destination carrier mode")
+	}
 	normalized, err := (ctl.Request{Mode: mode}).SnapshotMode()
 	if err != nil {
 		return nil, err
@@ -59,7 +62,14 @@ func (p *Publisher) directoryBundleWriter(ctx context.Context, location *locatio
 		retry: location.retry, fs: location.fs}, nil
 }
 
-func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Source, inherited string) (string, error) {
+func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Source, inherited string, identities ...liveIdentity) (string, error) {
+	if p.live != nil {
+		id := liveSourceIdentity(source)
+		if len(identities) != 0 {
+			id = identities[0]
+		}
+		return p.live.put(ctx, role, source, id)
+	}
 	if inherited == "" {
 		inherited = carrier.Of(source).Format
 	}

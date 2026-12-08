@@ -232,12 +232,14 @@ func (r *SnapshotCfgReader) openOptions(rootRef string, readOpts SnapshotCfgRead
 		LocalRequired: r.storage.LocalRequired(),
 		RefLocations:  readOpts.RefLocations,
 	}
-	if strings.HasPrefix(rootRef, "manifest://") || strings.HasPrefix(rootRef, "file://") {
+	if strings.HasPrefix(rootRef, "manifest://") || strings.HasPrefix(rootRef, "file://") || strings.HasPrefix(rootRef, "live://") {
 		ref, err := manifest.ParseRef(rootRef)
 		if err != nil {
 			return Options{}, err
 		}
 		switch ref.Scheme {
+		case manifest.RefSchemeLive:
+			opts.SnapshotRef = ref.String()
 		case manifest.RefSchemeManifest:
 			if _, err := manifest.ParseKeyRef(ref.Path); err != nil {
 				return Options{}, err

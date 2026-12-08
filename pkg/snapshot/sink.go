@@ -54,11 +54,31 @@ type ArtifactSink interface {
 // ---------------------------------------------------------------------------
 
 type FileSink struct {
-	outDir    string
-	sandboxID string
-	codec     tarstream.Codec
-	required  bool
-	logf      func(string, ...any)
+	outDir        string
+	sandboxID     string
+	codec         tarstream.Codec
+	required      bool
+	logf          func(string, ...any)
+	identityCheck func([32]byte) error
+}
+
+// WithIdentityCheck validates the normal encoder's logical digest before its
+// existing file commit. It performs no additional source read or sync.
+func (s *FileSink) WithIdentityCheck(check func([32]byte) error) *FileSink {
+	copy := *s
+	copy.identityCheck = check
+	return &copy
+}
+
+func (s *FileSink) AbsorbMemorySource(ctx context.Context, source sparse.Source) (string, string, error) {
+	if source == nil {
+		return "", "", errors.New("memory source is nil")
+	}
+	scheme, digest, path, err := s.writeArtifact(ctx, "memory", source)
+	if err != nil {
+		return "", "", err
+	}
+	return localArtifactRef(filepath.Base(path), scheme, digest), path, nil
 }
 
 func NewFileSink(outDir, sandboxID string, codec tarstream.Codec, required bool, logf func(string, ...any)) *FileSink {
@@ -183,6 +203,9 @@ func (s *FileSink) writeArtifact(ctx context.Context, kind string, src sparse.So
 		return "", "", "", fmt.Errorf("set %s temporary permissions: %w", kind, err)
 	}
 	var options []tarstream.WriteOption
+	if s.identityCheck != nil {
+		options = append(options, tarstream.WithIdentityCheck(s.identityCheck))
+	}
 	if kind == "snapshot" {
 		options = append(options, tarstream.WithIndexMemoryLimit(memoryIndexBudget))
 	}

@@ -72,6 +72,7 @@ type checkpointKeep struct {
 	memoryVersions     map[memorycheckpoint.Reference]bool
 	sourceDirectories  map[string]bool
 	sourceDiffVersions map[string]map[string]map[string]bool
+	liveEntries        map[string]map[string]bool
 }
 
 // retain resolves the physical source BEFORE comparing basenames. Memory and
@@ -84,6 +85,9 @@ func (k *checkpointKeep) retain(ctx context.Context, raw string, scope publishSc
 	}
 	if err := k.addLocation(ref); err != nil {
 		return "", err
+	}
+	if ref.Scheme == manifest.RefSchemeLive {
+		return k.retainLive(ref, scope)
 	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		if local, ok := scope.fetcher.(*manifestbundle.ManifestFetcher); ok {
@@ -339,7 +343,7 @@ func normalizeCheckpointSource(c Checkpoint, requireDirectory bool) (Checkpoint,
 		if *raw == "" {
 			continue
 		}
-		if !strings.HasPrefix(*raw, "file://") && !strings.HasPrefix(*raw, "manifest://") {
+		if !strings.HasPrefix(*raw, "file://") && !strings.HasPrefix(*raw, "manifest://") && !strings.HasPrefix(*raw, "live://") {
 			path := *raw
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(dir, path)
@@ -514,6 +518,15 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 			return errors.New("current disk parent differs from cleanup owner")
 		}
 		for _, dep := range currentSet.Dependencies {
+			ref, err := manifest.ParseRef(dep.Ref)
+			if err != nil {
+				return err
+			}
+			if ref.Scheme == manifest.RefSchemeLive {
+				if _, err := k.retainLive(ref, publishScope{relativeDir: dir}); err != nil {
+					return err
+				}
+			}
 			if filepath.Dir(dep.Path) == dir {
 				k.files[filepath.Base(dep.Path)] = true
 			}
@@ -567,6 +580,20 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 	}
 	for name := range refreshed.files {
 		k.files[name] = true
+	}
+	for directory, entries := range refreshed.liveEntries {
+		if k.liveEntries == nil {
+			k.liveEntries = map[string]map[string]bool{}
+		}
+		if k.liveEntries[directory] == nil {
+			k.liveEntries[directory] = map[string]bool{}
+		}
+		for key := range entries {
+			k.liveEntries[directory][key] = true
+		}
+	}
+	if err := s.cleanupLiveCheckpoint(ctx, dir, c.SandboxID, k.liveEntries); err != nil {
+		return err
 	}
 	for {
 		entries, err := f.ReadDir(128)

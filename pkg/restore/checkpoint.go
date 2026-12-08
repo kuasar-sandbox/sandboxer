@@ -54,6 +54,11 @@ func prepareRestoreCheckpoint(ctx context.Context, opts Options, source *openedS
 		}
 		closes = append(closes, owner.Close)
 		opts.checkpointOwner = owner
+		if opts.storage != nil {
+			if err := opts.storage.RetainLiveAccess(owner); err != nil {
+				return opts, source, release, err
+			}
+		}
 	}
 	if pins == nil {
 		return opts, source, release, nil

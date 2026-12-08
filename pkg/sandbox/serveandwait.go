@@ -105,6 +105,7 @@ type VMParams struct {
 	DiskCurrentRun     *artifact.CurrentRun
 	DiskPlan           *CheckpointDiskPlan
 	EnableCheckpoint   bool
+	CheckpointMode     string                    // local|bundle for newly saved checkpoint data
 	CheckpointOwner    *diffstore.DirectoryOwner // borrowed target owner, separate from source export pins
 	owner              *Runtime
 	Ctx                context.Context
@@ -252,6 +253,18 @@ type SnapDiskRef struct {
 // parts — config resolution, the CH cmdline, the post-spawn settle
 // protocol — stay in the callers via VMParams.BuildCmd / PostSpawn.
 func ServeAndWait(p VMParams) (exitCode int, retErr error) {
+	enabled := p.EnableCheckpoint
+	if p.owner != nil {
+		enabled = enabled || p.owner.spec.EnableCheckpoint
+		if p.CheckpointMode == "" {
+			p.CheckpointMode = p.owner.spec.CheckpointMode
+		}
+	}
+	mode, modeErr := NormalizeCheckpointMode(enabled, p.CheckpointMode)
+	if modeErr != nil {
+		return -1, modeErr
+	}
+	p.CheckpointMode = mode
 	if p.owner == nil {
 		p.owner, _ = p.Ctx.Value(runtimeOwnerKey{}).(*Runtime)
 	}
@@ -292,6 +305,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			r.mu.Lock()
 			if r.state == runtimeStarting {
 				r.state = runtimeRunning
+				r.launchSucceeded = true
 				r.readyOnce.Do(func() { close(r.readyDone) })
 			}
 			r.mu.Unlock()
@@ -744,10 +758,6 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 
 	// ctl.sock server for snapshot requests. SnapshotHandler is the
 	// shared bundle both Run and restore.Run use.
-	enabled := p.EnableCheckpoint
-	if p.owner != nil {
-		enabled = enabled || p.owner.spec.EnableCheckpoint
-	}
 	snapDisks = bindCheckpointDisks(snapDisks, p.Disks)
 	dirtyCollector := chapi.NewDirtyMemoryCollector(chapi.Client{Sock: chSock, RespDeadline: p.SnapCfg.CHApiDeadline()}, uint64(memfd.Size()))
 	snapHandler := &SnapshotHandler{
@@ -776,12 +786,14 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return view, err
 		},
 		EnableCheckpoint: enabled,
+		CheckpointMode:   p.CheckpointMode,
 		CheckpointDir:    filepath.Join(p.BaseDir, "checkpoint"),
 		Cfg:              p.SnapCfg,
 		PortableConfig:   p.PortableConfig,
 		SourceBinding:    p.SourceBinding,
 		MemoryBinding:    p.MemoryBinding,
 		ManifestCfg:      p.ManifestCfg,
+		Storage:          p.DiskStorage,
 		Fetcher:          p.Fetcher,
 		BundleReader:     p.BundleReader,
 		BundleFetcher:    p.BundleFetcher,
@@ -941,11 +953,15 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	if diskOwner != nil {
 		r := diskOwner
 		r.diskSnapshot = snapHandler
+		if snapHandler.Storage == nil {
+			snapHandler.Storage = r.diskStorage
+		}
 		r.diskFatal = reportReadFatal
 		if restoreSet != nil {
 			r.spec.Disks = restoredShapes
 			r.spec.CurrentRun = p.DiskCurrentRun
 			r.spec.EnableCheckpoint = p.EnableCheckpoint
+			r.spec.CheckpointMode = p.CheckpointMode
 			r.spec.checkpointPlan = p.DiskPlan
 			r.checkpointOwner = p.CheckpointOwner
 			defer func() { r.checkpointOwner = nil }()
@@ -958,6 +974,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			r.initDiskInventory(p.SnapCfg, p.Disks)
 		}
 		ctlSrv.DiskBindHandler = func(req ctl.BindDiskRequest) error { return r.BindDisk(backendCtx, req) }
+		ctlSrv.DiskBindLiveHandler = r.BindDiskWithFiles
 		ctlSrv.DiskListHandler = func() (ctl.DiskStateReport, error) { return r.ListDataDisks(backendCtx) }
 		defer func() {
 			cancelBackends()
@@ -1069,6 +1086,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			r.initDiskInventory(cfg, disks)
 			snapHandler.Cfg = cfg
 			snapHandler.PortableConfig = c0
+			snapHandler.Storage = r.diskStorage
 			snapHandler.SourceBinding = spec.SourceBinding
 			snapHandler.ManifestCfg = spec.ManifestConfig
 			if snapHandler.ManifestCfg == nil && spec.Storage != nil {

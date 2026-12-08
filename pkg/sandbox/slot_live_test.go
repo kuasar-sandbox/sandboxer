@@ -1,0 +1,322 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
+)
+
+type liveSlotBytes struct{}
+
+func (liveSlotBytes) Size() uint64 { return 8192 }
+func (s liveSlotBytes) RunAt(off, limit uint64) (sparse.Run, error) {
+	if off >= s.Size() {
+		return nil, io.EOF
+	}
+	return liveSlotRun{s, off, off + min(limit, s.Size()-off)}, nil
+}
+func (liveSlotBytes) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	for i := range b {
+		b[i] = byte(off + uint64(i))
+	}
+	return len(b), nil
+}
+
+type liveSlotRun struct {
+	s        liveSlotBytes
+	off, end uint64
+}
+
+func (r liveSlotRun) Offset() uint64       { return r.off }
+func (r liveSlotRun) End() uint64          { return r.end }
+func (r liveSlotRun) Kind() sparse.RunKind { return sparse.Data }
+func (r liveSlotRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	return r.s.ReadAt(ctx, b, r.off+off)
+}
+
+func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
+	t.Helper()
+	dir := t.TempDir()
+	runRoot, err := os.MkdirTemp("", "slot-holder-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(runRoot) })
+	storage, err := artifact.NewProcessStorageWithCustomerKey(nil, func() ([32]byte, error) { return [32]byte{0x81}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { storage.Close() })
+	owner, err := diffstore.LockDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { owner.Close() })
+	cache, err := diffstore.NewCache(64<<10, 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cache.Close() })
+	cfg := &config.SandboxConfig{}
+	portable := testRunFromPortable(t)
+	portable.Version = 2
+	portable.Boot.Disks = nil
+	var specs []vhost.BlockDeviceSpec
+	for i := range count {
+		name := string(rune('A' + i))
+		slot := &config.DiskSlotConfig{}
+		cfg.Boot.Disks = append(cfg.Boot.Disks, config.DiskConfig{Name: name, Slot: slot})
+		portable.Boot.Disks = append(portable.Boot.Disks, config.PortableDiskConfig{Name: name, Slot: slot})
+		portable.Mounts = append(portable.Mounts, config.MountConfig{Type: "disk", Source: name, Target: "/" + name})
+		specs = append(specs, vhost.BlockDeviceSpec{Slot: true})
+	}
+	set, err := vhost.NewBackendSet(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = set.Bind(make([]vhost.Backend, count)); err != nil {
+		t.Fatal(err)
+	}
+	h := &SnapshotHandler{Cfg: cfg, PortableConfig: portable, Disks: make([]SnapDiskRef, count+1), Storage: storage}
+	r := &Runtime{state: runtimeRunning, lifeCtx: ctx, sandboxID: "receiver", baseDir: filepath.Dir(dir), diskStorage: storage, diskCache: cache, diskBackends: set, diskSnapshot: h, checkpointOwner: owner,
+		spec: RuntimeSpec{EnableCheckpoint: true, CheckpointMode: "local", RunID: ctl.NewBindAttemptID(), RuntimeRoot: runRoot, checkpointPlan: &CheckpointDiskPlan{Directory: dir, Disks: make([]CheckpointDiskBinding, count+1)}}}
+	for i := range count {
+		h.Servers = append(h.Servers, vhost.NewServer("", set.DeviceBackends()[i], func(string, ...any) {}))
+		h.Disks[i+1] = SnapDiskRef{Slot: true}
+		r.diskInventory = append(r.diskInventory, diskEntry{DiskState: ctl.DiskState{Name: string(rune('A' + i)), Ordinal: i, State: diskUnbound}, deviceIndex: i, reserved: true, dynamic: true})
+	}
+	t.Cleanup(func() {
+		r.closeBoundDisks()
+		for _, o := range r.liveBindOwners {
+			o.Close()
+		}
+	})
+	return r
+}
+
+func serveSlowLiveSlot(t *testing.T, ctx context.Context, stops ...*func()) (string, string, <-chan struct{}, func()) {
+	t.Helper()
+	ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: "publisher", CheckpointID: "frozen", ArtifactID: "overlay/g1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}, 8), make(chan struct{})
+	server, err := live.NewServer([32]byte{0x81}, map[string]live.OpenArtifact{ref.String(): func(ctx context.Context) (*live.Artifact, error) {
+		entered <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+		}
+		return &live.Artifact{Metadata: live.Metadata{Ref: ref.String(), Role: "overlay", Entry: "overlay", Size: 8192, PayloadSize: 8192}, Source: liveSlotBytes{}, Close: func() error { return nil }}, nil
+	}}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, cancel := context.WithCancel(ctx)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go server.ServeConn(life, c)
+		}
+	}()
+	once := sync.OnceFunc(func() { close(release) })
+	for _, stop := range stops {
+		*stop = func() { cancel(); l.Close() }
+	}
+	t.Cleanup(func() { once(); cancel(); l.Close() })
+	return "tcp:" + l.Addr().String(), ref.String(), entered, once
+}
+
+func TestLiveSlotReusesKnownBindingAfterPublisherStops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := newLiveSlotRuntime(t, ctx, 3)
+	var stop func()
+	endpoint, ref, _, release := serveSlowLiveSlot(t, ctx, &stop)
+	release()
+	req := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID()}
+	if err := r.BindDisk(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	owner := r.liveBindOwners[0]
+	if err := owner.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := owner.BindingID("")
+	if !ok {
+		t.Fatal("missing authenticated binding")
+	}
+	stop()
+	req.SlotName, req.AttemptID = "B", ctl.NewBindAttemptID()
+	req.Disk.Base = ref + "@source:known"
+	req.LiveFrom = []ctl.LiveBindSource{{Source: "known", BindingID: id, Endpoint: "tcp:127.0.0.1:1"}}
+	if err := r.BindDisk(ctx, req); err != nil {
+		t.Fatalf("offline known binding: %v", err)
+	}
+	if len(r.liveBindOwners) != 1 || len(r.diskOwned) != 2 {
+		t.Fatalf("owners=%d writers=%d", len(r.liveBindOwners), len(r.diskOwned))
+	}
+	var b [1]byte
+	if _, err := r.diskBackends.DeviceBackends()[1].ReadAt(b[:], 4097); err != nil || b[0] != 1 {
+		t.Fatalf("cold read: %x %v", b, err)
+	}
+	req.AttemptID = ctl.NewBindAttemptID()
+	if err := r.BindDisk(ctx, req); err != nil {
+		t.Fatalf("retry reused binding: %v", err)
+	}
+	req.SlotName, req.AttemptID = "C", ctl.NewBindAttemptID()
+	req.LiveFrom[0].BindingID = "untrusted"
+	if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskConflict) {
+		t.Fatalf("unknown identity: %v", err)
+	}
+	if len(r.diskOwned) != 2 {
+		t.Fatal("unknown binding installed writer")
+	}
+}
+
+func TestLiveSlotPreparationLeavesCaptureAvailableAndMergesConcurrentSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	r := newLiveSlotRuntime(t, ctx, 2)
+	endpoint, ref, entered, release := serveSlowLiveSlot(t, ctx)
+	requests := make([]BindDiskRequest, 2)
+	results := make(chan error, 2)
+	for i := range requests {
+		requests[i] = BindDiskRequest{SlotName: string(rune('A' + i)), Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID(), ExpectedRunID: r.RunID()}
+		go func(i int) { results <- r.BindDisk(ctx, requests[i]) }(i)
+		select {
+		case <-entered:
+		case err := <-results:
+			t.Fatalf("bind returned before blocked preparation: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if err := r.diskSnapshot.capture.begin(); err != nil {
+		t.Fatalf("network preparation holds capture: %v", err)
+	}
+	for _, d := range r.diskSnapshot.PortableConfig.Boot.Disks {
+		if d.Binding != nil {
+			t.Fatal("partial bind exposed")
+		}
+	}
+	r.diskSnapshot.capture.finish(false)
+	release()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range r.diskSnapshot.PortableConfig.Boot.Disks {
+		if d.Binding == nil {
+			t.Fatalf("parallel commit lost %s", d.Name)
+		}
+	}
+	if len(r.diskOwned) != 2 {
+		t.Fatalf("writers=%d", len(r.diskOwned))
+	}
+	for _, req := range requests {
+		if err := r.BindDisk(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(r.diskOwned) != 2 {
+		t.Fatal("ACK retry installed another writer")
+	}
+	bad := requests[0]
+	bad.Disk.Base = ref + "@source:T"
+	if err := r.BindDisk(ctx, bad); !errors.Is(err, ctl.ErrDiskConflict) {
+		t.Fatalf("changed attempt: %v", err)
+	}
+	for i, backend := range r.diskBackends.DeviceBackends() {
+		var b [1]byte
+		if _, err := backend.ReadAt(b[:], 4097); err != nil || b[0] != 1 {
+			t.Fatalf("slot %d cold read: %x %v", i, b, err)
+		}
+	}
+	for _, owner := range r.liveBindOwners {
+		if err := owner.Wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry := requests[0]
+	retry.AttemptID = ctl.NewBindAttemptID()
+	if err := r.BindDisk(ctx, retry); err != nil {
+		t.Fatalf("same binding with new attempt: %v", err)
+	}
+	if len(r.diskOwned) != 2 || len(r.liveBindOwners) != 2 {
+		t.Fatal("new attempt created another writer or receive owner")
+	}
+	retry.AttemptID = ctl.NewBindAttemptID()
+	retry.LiveFrom = []ctl.LiveBindSource{{Endpoint: endpoint, BindingID: "different-owner"}}
+	if err := r.BindDisk(ctx, retry); !errors.Is(err, ctl.ErrDiskConflict) {
+		t.Fatalf("binding substitution: %v", err)
+	}
+}
+
+func TestLiveSlotCancellationAndRetirementDoNotPublishCandidate(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancel", true: "retire"}[terminal], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r := newLiveSlotRuntime(t, ctx, 1)
+			endpoint, ref, entered, release := serveSlowLiveSlot(t, ctx)
+			request := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID()}
+			attempt, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- r.BindDisk(attempt, request) }()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if terminal {
+				if err := r.diskSnapshot.capture.begin(); err != nil {
+					t.Fatal(err)
+				}
+				r.diskSnapshot.capture.finish(true)
+				release()
+			} else {
+				stop()
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("failed preparation committed")
+				}
+			case <-ctx.Done():
+				t.Fatal("cancellation cleanup blocked")
+			}
+			if len(r.diskOwned) != 0 || r.diskSnapshot.PortableConfig.Boot.Disks[0].Binding != nil {
+				t.Fatal("candidate became visible")
+			}
+		})
+	}
+}

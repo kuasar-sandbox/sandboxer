@@ -13,6 +13,12 @@ import (
 // open preserves Bundle source selection and gives local tarstreams the same
 // pinned-file, full-identity validation used by manifest-ctl transfers.
 func (p *publicationRewrite) open(ctx context.Context, raw string, scope publishScope) (fetch.Stream, publishScope, error) {
+	// Live uses the frozen-view opener and existing header/selector evidence.
+	// Ordinary rewrite's full transfer verification below would add a payload
+	// prescan; equivalence requiring it is rejected by the Live proof policy.
+	if p.p.live != nil {
+		return p.p.open(ctx, raw, scope)
+	}
 	ref, err := manifest.ParseRef(raw)
 	if err != nil {
 		return nil, scope, err

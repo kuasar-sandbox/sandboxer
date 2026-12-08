@@ -122,6 +122,12 @@ e2e-launch-recovery:
 	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
 		-o "$(E2E_FIXTURE_DIR)/launch-recovery" ./test/fixtures/launchrecovery
 
+.PHONY: e2e-live-bind
+e2e-live-bind:
+	@mkdir -p "$(E2E_FIXTURE_DIR)"
+	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) \
+		-o "$(E2E_FIXTURE_DIR)/live-bind" ./test/fixtures/livebind
+
 e2e-dirty-memory: e2e-dirty-memory-guest e2e-memorycompare e2e-memorybaseline
 
 e2e-dirty-memory-guest:

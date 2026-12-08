@@ -25,6 +25,7 @@ type View struct {
 	cipher     *xts.Cipher
 	presence   []byte
 	root       uint64
+	generation uint64 // The already persisted checkpoint epoch; zero for an active view.
 	next       uint64
 	cache      *pageCache
 	overlay    map[uint64][]byte
@@ -33,6 +34,10 @@ type View struct {
 
 func (v *View) Info() Info   { return v.info }
 func (v *View) Size() uint64 { return uint64(v.info.LogicalSize) }
+
+// FrozenGeneration identifies the selected fixed version without reading data.
+// An active view has no frozen identity.
+func (v *View) FrozenGeneration() uint64 { return v.generation }
 func (v *View) read(page uint64) ([]byte, error) {
 	if b, ok := v.overlay[page]; ok {
 		return b, nil
@@ -158,6 +163,7 @@ func openView(ctx context.Context, f *os.File, lockPath, id string, info Info, x
 					return fail(err)
 				}
 				v.root = cp.Root
+				v.generation = cp.Epoch
 				v.presence, err = readSnapshotPresence(v.read, cp, info.LogicalSize, ctrl.Next)
 				if err != nil {
 					return fail(err)

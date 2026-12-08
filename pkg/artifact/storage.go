@@ -40,6 +40,11 @@ type ProcessStorage struct {
 	// templateFetcher preserves Store identity separately from a Bundle-scoped
 	// base graph. Borrowers never own its clients or change its source policy.
 	templateFetcher fetch.Fetcher
+	liveOwner       *LiveOwner
+	liveScope       string
+	liveImports     *liveImportResolver
+	liveAliases     map[string]string
+	liveBorrowed    map[string]*LiveOwner
 }
 
 // NewProcessStorage initializes process-local artifact access from cfg and the
@@ -124,7 +129,8 @@ func (s *ProcessStorage) BorrowWithFetcher(fetcher fetch.Fetcher) *ProcessStorag
 		return nil
 	}
 	return &ProcessStorage{cfg: s.cfg, keyFn: s.keyFn, localCodec: s.localCodec, ref: s.ref,
-		localRequired: s.localRequired, borrowedFetcher: fetcher, templateFetcher: s.templateFetcher}
+		localRequired: s.localRequired, borrowedFetcher: fetcher, templateFetcher: s.templateFetcher,
+		liveOwner: s.liveOwner, liveScope: s.liveScope, liveImports: s.liveImports, liveAliases: s.liveAliases, liveBorrowed: s.liveBorrowed}
 }
 
 func newProcessStorage(cfg *config.ManifestConfig, customerKey ingest.CustomerKeyFunc) (*ProcessStorage, error) {

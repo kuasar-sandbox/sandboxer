@@ -7,6 +7,11 @@
   ],
   "helpers": [
     {
+      "name": "live-bind",
+      "env": "LIVE_BIND_BIN",
+      "cases": ["snapshot.live-publish.sh"]
+    },
+    {
       "name": "artifact-ref",
       "env": "ARTIFACT_REF_BIN",
       "cases": [

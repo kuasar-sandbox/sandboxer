@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
@@ -32,6 +33,9 @@ func DiffCheckpointBaseID(root config.PortableRootConfig) string {
 		}
 		if ref.Scheme == manifest.RefSchemeManifest {
 			return "manifest:" + ref.Path
+		}
+		if ref.Scheme == manifest.RefSchemeLive {
+			return ref.Base().String()
 		}
 		return ref.DigestScheme + ":" + ref.Digest
 	}
@@ -62,6 +66,9 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if root.Checkpoint == nil {
 		return root, func() error { return nil }, nil
 	}
+	if p.live != nil && root.Checkpoint.Generation == "" {
+		return nil, nil, fmt.Errorf("checkpoint %s: 缺少稳定冻结身份，不能 Live 发布", root.Checkpoint.CheckpointID)
+	}
 	if scope.relativeDir == "" {
 		return nil, nil, errors.New("checkpoint source has no local carrier directory")
 	}
@@ -85,7 +92,17 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	}()
 	var err error
 	if pins == nil {
+		var guard *CheckpointSourceGuard
+		if p.live != nil {
+			guard, err = LockCheckpointSources(ctx, scope.relativeDir)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 		pins, err = p.storage.PinDiffCheckpoints(ctx, scope.relativeDir, root.Checkpoint)
+		if guard != nil {
+			err = errors.Join(err, guard.Close())
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -130,16 +147,25 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			continue
 		}
 		var raw string
+		identity := liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, pins.Disks[disk.Name])
 		if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
 			view, e := p.checkpointFullDisk(ctx, scope, disk, pins.Disks[disk.Name])
 			if e != nil {
 				return nil, nil, e
 			}
 			closes = append(closes, view.Close)
-			raw, err = p.registerFrozenSource(ctx, RoleOverlay, view)
+			var source sparse.Source = view
+			if p.live != nil {
+				source = &liveFrozenSource{Source: view, identity: identity}
+			}
+			raw, err = p.registerFrozenSource(ctx, RoleOverlay, source)
 			graph.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
 		} else {
-			raw, err = p.registerFrozenSource(ctx, RoleOverlay, pins.Disks[disk.Name])
+			var source sparse.Source = pins.Disks[disk.Name]
+			if p.live != nil {
+				source = &liveFrozenSource{Source: source, identity: identity}
+			}
+			raw, err = p.registerFrozenSource(ctx, RoleOverlay, source)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -161,6 +187,9 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	materialized, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
 	if err != nil {
 		return nil, nil, err
+	}
+	if p.live != nil {
+		materialized.FullStream = &liveFrozenSource{Source: materialized.FullStream, identity: liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, pins.Root)}
 	}
 	return materialized, cleanup, nil
 }
@@ -199,6 +228,9 @@ func (p *Publisher) keepPortable(ctx context.Context, raw string, scope publishS
 		return "", false, err
 	}
 	if p.transientLocations[ref.Location] {
+		return "", false, nil
+	}
+	if ref.Scheme == manifest.RefSchemeLive {
 		return "", false, nil
 	}
 	// A portable file ref is already published. Retaining its identity is not

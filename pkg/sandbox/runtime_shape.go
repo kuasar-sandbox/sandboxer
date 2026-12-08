@@ -24,6 +24,7 @@ type DeriveRuntimeOptions struct {
 	// Candidate source writers are inspected without taking directory ownership;
 	// Launch rechecks them after acquiring the owner. No writer is opened here.
 	EnableCheckpoint bool
+	CheckpointMode   string // local|bundle for newly saved checkpoint data
 	// SandboxID enables inspection of the default root/data DIFF paths. BaseRoot
 	// and PathID then default exactly as in StartRuntime. Without SandboxID no
 	// default DIFF is inspected: a future generated identity is not yet known.
@@ -129,6 +130,11 @@ func DeriveRuntimeSpecWithOptions(ctx context.Context, cfg *config.SandboxConfig
 }
 
 func normalizeDeriveRuntimeOptions(opts DeriveRuntimeOptions) (DeriveRuntimeOptions, error) {
+	mode, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	if err != nil {
+		return opts, err
+	}
+	opts.CheckpointMode = mode
 	if opts.SandboxID != "" {
 		if err := validateSandboxID(opts.SandboxID); err != nil {
 			return opts, err
@@ -335,6 +341,7 @@ func deriveBoundRuntimeSpec(ctx context.Context, cfg *config.SandboxConfig, opts
 	}
 	spec := runtimeSpecFromConfig(cfg, shapes)
 	spec.EnableCheckpoint = opts.EnableCheckpoint
+	spec.CheckpointMode = opts.CheckpointMode
 	spec.BaseRoot, spec.SandboxID, spec.PathID = opts.BaseRoot, opts.SandboxID, opts.PathID
 	return spec, nil
 }

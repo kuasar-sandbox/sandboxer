@@ -61,8 +61,8 @@ func captureCommand(operation string, args []string) int {
 	if explicit["disk"] && disk == "" {
 		return bad(errors.New("disk name cannot be empty"))
 	}
-	if checkpoint && disk != "" && explicit["mode"] {
-		return bad(errors.New("single-disk checkpoint does not accept a carrier mode"))
+	if checkpoint && explicit["mode"] {
+		return bad(errors.New("checkpoint create does not accept mode; set --checkpoint-mode when starting the instance"))
 	}
 	if fs.NArg() != 0 || *timeout < 0 {
 		return bad(errors.New("unexpected arguments or negative timeout"))
@@ -86,9 +86,6 @@ func captureCommand(operation string, args []string) int {
 		req.Type = ctl.TypeSnapshotRequest
 	default:
 		req.Type = ctl.TypeExportRequest
-	}
-	if checkpoint && !memory && explicit["mode"] {
-		return bad(errors.New("disk checkpoint does not accept a carrier mode"))
 	}
 	if !memory && explicit["no-wait-for-previous-memory-save"] {
 		return bad(errors.New("memory-save options require --snapshot=true"))

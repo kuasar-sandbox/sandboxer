@@ -227,13 +227,15 @@ func capturePairStdout(t *testing.T, call func()) []byte {
 	return out
 }
 
-func TestDiskCheckpointRejectsModeBeforeRuntimeIO(t *testing.T) {
-	for _, mode := range []string{"local", "bundle", ""} {
-		rc, stdout, stderr := captureInfoOutput(t, func() int {
-			return checkpointCmd([]string{"create", "--checkpoint", "cp", "--path-id", "missing", "--run-root", t.TempDir(), "--mode=" + mode})
-		})
-		if rc != 2 || stdout != "" || !strings.Contains(stderr, "disk checkpoint does not accept") {
-			t.Fatalf("mode %q: %d %q %q", mode, rc, stdout, stderr)
+func TestCheckpointRejectsModeBeforeRuntimeIO(t *testing.T) {
+	for _, memory := range []string{"true", "false"} {
+		for _, mode := range []string{"local", "bundle", ""} {
+			rc, stdout, stderr := captureInfoOutput(t, func() int {
+				return checkpointCmd([]string{"create", "--checkpoint", "cp", "--snapshot=" + memory, "--path-id", "missing", "--run-root", t.TempDir(), "--mode=" + mode})
+			})
+			if rc != 2 || stdout != "" || !strings.Contains(stderr, "checkpoint create does not accept mode") {
+				t.Fatalf("memory %s mode %q: %d %q %q", memory, mode, rc, stdout, stderr)
+			}
 		}
 	}
 }

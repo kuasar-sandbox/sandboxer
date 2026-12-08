@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,9 @@ type diskPublishInput struct {
 
 type savedDiskLayer struct {
 	fetch.Stream
+	live liveIdentity
+	// Close imported bindings only after every selected layer reader closes.
+	liveAccess io.Closer
 	// Published pure block layers need no open unless capacity must be read or
 	// the complete view must be compacted. A retained layer may have no Stream.
 	portable string
@@ -180,6 +184,14 @@ func (p *Publisher) withDiskTable(ctx context.Context, req diskPublishInput, rea
 		if e != nil || !bytes.Equal(canonical, metadata) {
 			return errors.New("disk export: noncanonical snapshot configuration")
 		}
+		var access io.Closer
+		scope, access, e = p.liveDiskAccess(ctx, scope, sc.SandboxRef)
+		if e != nil {
+			return e
+		}
+		if access != nil {
+			defer func() { retErr = errors.Join(retErr, access.Close()) }()
+		}
 		paired, child, e := p.open(ctx, sc.SandboxRef, scope)
 		if e != nil {
 			return e
@@ -201,6 +213,11 @@ func closeDiskLayers(layers []savedDiskLayer) error {
 			err = errors.Join(err, l.Close())
 		}
 	}
+	for _, l := range layers {
+		if l.liveAccess != nil {
+			err = errors.Join(err, l.liveAccess.Close())
+		}
+	}
 	return err
 }
 
@@ -218,6 +235,9 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 	}
 	var upper fetch.Stream
 	if cp != nil {
+		if p.live != nil && cp.Generation == "" {
+			return nil, fmt.Errorf("checkpoint %s: 缺少稳定冻结身份，不能 Live 发布", cp.CheckpointID)
+		}
 		// Older checkpoints permit a different ordering from boot.disks[].
 		j := slices.IndexFunc(cp.Disks, func(cd sandboxfile.CheckpointNamedDisk) bool { return cd.Name == disk.Name })
 		if j < 0 {
@@ -230,7 +250,18 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 		if scope.relativeDir == "" {
 			return nil, errors.New("named checkpoint requires local DIFF directory")
 		}
+		var guard *CheckpointSourceGuard
+		if p.live != nil {
+			var e error
+			guard, e = LockCheckpointSources(ctx, scope.relativeDir)
+			if e != nil {
+				return nil, e
+			}
+		}
 		view, e := p.storage.openCheckpointVersion(ctx, scope.relativeDir, cp.CheckpointID, cd.DiffID)
+		if guard != nil {
+			e = errors.Join(e, guard.Close())
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -238,6 +269,10 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 			return nil, errors.Join(fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name), view.Close())
 		}
 		upper = view
+		if p.live != nil {
+			p.live.retain(view.Close)
+			upper = &liveFrozenSource{Source: view, identity: liveDiffIdentity(cp.Generation, cp.CheckpointID, view)}
+		}
 	}
 	return p.openDiskLayers(ctx, disk, scope, upper)
 }
@@ -245,17 +280,28 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 // openDiskLayers takes ownership of upper, when present. Count it before
 // deciding whether retained parents can stay unopened or must be compacted.
 func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDiskConfig, scope publishScope, upper fetch.Stream) (layers []savedDiskLayer, retErr error) {
+	var access io.Closer
 	defer func() {
 		if retErr != nil {
 			retErr = errors.Join(retErr, closeDiskLayers(layers))
+			if access != nil {
+				retErr = errors.Join(retErr, access.Close())
+			}
 			layers = nil
+		} else if access != nil {
+			layers[0].liveAccess = access
 		}
 	}()
 	if upper != nil {
-		layers = append(layers, savedDiskLayer{Stream: upper, size: upper.Size()})
+		layers = append(layers, savedDiskLayer{Stream: upper, size: upper.Size(), live: liveSourceIdentity(upper)})
 	}
 	if disk.Base != "" {
 		refs := append([]string{disk.Base}, disk.BaseFromRefs...)
+		var err error
+		scope, access, err = p.liveDiskAccess(ctx, scope, refs...)
+		if err != nil {
+			return layers, err
+		}
 		compact := len(layers)+len(refs) > config.MaxPortableLayerRefs+1
 		for _, raw := range refs {
 			if p.report != nil {
@@ -278,7 +324,7 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 				return layers, e
 			}
 			ref, _ := manifest.ParseRef(raw)
-			layer := savedDiskLayer{Stream: st, format: child.format}
+			layer := savedDiskLayer{Stream: st, format: child.format, live: child.live}
 			if keep {
 				layer.portable = portable
 			}
@@ -307,12 +353,20 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 		return layers, errors.New("saved disk has no block source")
 	}
 	if len(layers) > config.MaxPortableLayerRefs+1 {
+		identity := liveIdentity{}
+		if p.live != nil {
+			var err error
+			identity, err = liveCompositeIdentity(layers)
+			if err != nil {
+				return nil, err
+			}
+		}
 		streams := make([]fetch.Stream, len(layers))
 		for i, layer := range layers {
 			streams[i] = layer.Stream
 		}
 		// The joined stream owns its children and retains hole/zero semantics.
-		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: layers[0].size}}
+		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: layers[0].size, live: identity}}
 	}
 	return layers, nil
 }

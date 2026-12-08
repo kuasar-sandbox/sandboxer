@@ -22,9 +22,12 @@ const (
 )
 
 type BindDiskRequest struct {
-	SlotName     string              `json:"slot_name"`
-	Disk         config.DiskV1       `json:"disk"`
-	RefLocations config.RefLocations `json:"ref_locations,omitempty"`
+	SlotName      string              `json:"slot_name"`
+	Disk          config.DiskV1       `json:"disk"`
+	RefLocations  config.RefLocations `json:"ref_locations,omitempty"`
+	LiveFrom      []LiveBindSource    `json:"live_from,omitempty"`
+	AttemptID     string              `json:"attempt_id,omitempty"`
+	ExpectedRunID string              `json:"expected_run_id,omitempty"`
 }
 
 type DiskState struct {
@@ -69,6 +72,9 @@ func diskResponse(conn net.Conn, want string) (Response, error) {
 }
 
 func BindDisk(ctx context.Context, path string, req BindDiskRequest) error {
+	if req.IsLive() {
+		return BindDiskWithFiles(ctx, path, req, nil)
+	}
 	data, err := req.MarshalBounded()
 	if err != nil {
 		return err
@@ -143,6 +149,9 @@ func (s *Server) serveDisk(conn net.Conn, req Request) error {
 		}
 		if d.Decode(new(any)) != io.EOF {
 			return fmt.Errorf("%w: trailing disk bind data", ErrDiskInvalid)
+		}
+		if bind.IsLive() {
+			return fmt.Errorf("%w: Live bind requires disk_bind_live_v1", ErrDiskInvalid)
 		}
 		if err := s.DiskBindHandler(bind); err != nil {
 			return err

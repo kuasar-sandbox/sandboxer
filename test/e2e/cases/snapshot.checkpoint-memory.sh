@@ -254,11 +254,11 @@ start() {
 }
 
 capture() {
-    local id=$1 mode=$2
-    shift 2
+    local id=$1
+    shift
     python3 - "$OUT/$id.json" "$OUT/$id.timing.json" "$OUT/$id.stderr" \
         "$BIN/sandbox-ctl" checkpoint create --snapshot=true --path-id "$PATH_ID" --run-root "$RUN_ROOT" \
-        --checkpoint "$id" --mode "$mode" --json "$@" <<'PY'
+        --checkpoint "$id" --json "$@" <<'PY'
 import json, subprocess, sys, time
 start = time.monotonic()
 with open(sys.argv[1], 'w') as out, open(sys.argv[3], 'w') as err:
@@ -343,9 +343,9 @@ PY_PAYLOAD_RELEASE
 }
 
 case_phase_begin capture-retirement-and-enospc
-start cold "$PATH_ID" --config "$WORK/cold.yaml" --enable-checkpoint
+start cold "$PATH_ID" --config "$WORK/cold.yaml" --enable-checkpoint --checkpoint-mode "$FIRST_FORMAT"
 FIRST_RUN=$RUN_PID
-capture first "$FIRST_FORMAT"
+capture first
 S_FIRST="$(snapshot_path first)"
 # Success must precede this round's payload publication, but follow retirement.
 "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/publish.yaml" \
@@ -354,7 +354,7 @@ check_pending_memory initial
 hold_payload_failure first "$OUT/cold.log"
 
 case_phase_begin restore-publish-and-second-capture
-start resumed "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint
+start resumed "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"
 SECOND_RUN=$RUN_PID
 check_memory resumed
 python3 - "$RUN_ROOT/$PATH_ID" "$SID" "$OUT/resumed-run-identity.json" <<'PY'
@@ -383,7 +383,7 @@ for field, mode in [('snapshotRef', sys.argv[3]), ('sandboxRef', sys.argv[4])]:
 assert all('@location:' in ref or ref.startswith('manifest://') for ref in report['removedRefs']), report
 PY_FORMAT
 # The second pause creates a second holder while the first still cannot save.
-capture second "$SECOND_FORMAT" --no-wait-for-previous-memory-save
+capture second --no-wait-for-previous-memory-save
 S_SECOND="$(snapshot_path second)"
 python3 - "$CP_DIR" "$OUT/first-record.json" "$OUT/second-record.json" "$OUT/second.json" "$OUT/keep-second.json" "$FIXTURE_DIRECTORY" <<'PY'
 import hashlib,json,pathlib,sys
@@ -410,7 +410,7 @@ assert_contains "$OUT/referenced-delete.stderr" "durable source"
 # Restore an older branch while both obligations exist. The current locator
 # names second, but the selected source is first; neither selects the RAM ledger.
 case_phase_begin branch-and-independent-delete
-start branched "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint
+start branched "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"
 THIRD_RUN=$RUN_PID
 check_memory branched
 python3 - "$RUN_ROOT/$PATH_ID" "$SID" "$OUT/branched-run-identity.json" <<'PY'
@@ -447,7 +447,7 @@ case_phase_begin release-and-materialize
 mount -o remount,size=512m "$CP_DIR"
 release_payload_failure first
 wait "$FIRST_RUN"
-capture third "$SECOND_FORMAT"
+capture third
 S_THIRD="$(snapshot_path third)"
 wait "$THIRD_RUN"
 python3 - "$CP_DIR" <<'PY'
@@ -470,7 +470,7 @@ for checkpoint,mode in zip(('first','third'),sys.argv[2:4]):
     else:assert '@digest:' in ref and tarfile.is_tarfile(root/name),ref
 PY
 case_phase_begin materialized-restore
-start next-resume "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_THIRD" --enable-checkpoint
+start next-resume "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_THIRD" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"
 check_memory next-resume
 kill -TERM "$RUN_PID"
 wait "$RUN_PID" || true

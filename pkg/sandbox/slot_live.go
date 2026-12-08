@@ -1,0 +1,355 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+)
+
+type liveBindAttempt struct {
+	intent              string
+	run                 string
+	slot                int
+	generation          uint64
+	committedGeneration uint64
+	done                chan struct{}
+	committed           bool
+	err                 error
+	owner               *artifact.LiveOwner
+	request             BindDiskRequest
+	bindings            map[string]string
+}
+
+func liveBindIntent(req BindDiskRequest) (string, error) {
+	req.AttemptID, req.ExpectedRunID = "", ""
+	req.LiveFrom = slices.Clone(req.LiveFrom)
+	for i := range req.LiveFrom {
+		if req.LiveFrom[i].Endpoint != "" {
+			e, err := live.ParseEndpoint(req.LiveFrom[i].Endpoint)
+			if err != nil {
+				return "", err
+			}
+			req.LiveFrom[i].Endpoint = e.String()
+		}
+	}
+	data, err := json.Marshal(req)
+	return string(data), err
+}
+
+// Wait only for the existing capture gate. Network work is never inside it.
+func (r *Runtime) enterLiveCommit(ctx context.Context) error {
+	if err := r.lifeCtx.Err(); err != nil {
+		return err
+	}
+	return r.diskSnapshot.capture.enterLive(ctx, false)
+}
+
+// BindDiskWithFiles borrows the caller's originals and shares ordinary slot
+// writer installation. An operation reserves a slot, prepares outside capture,
+// and merges only that slot into the latest topology on commit.
+func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, files []*os.File) (retErr error) {
+	if !req.IsLive() && len(files) == 0 {
+		return r.BindDisk(ctx, req)
+	}
+	if req.AttemptID == "" {
+		req.AttemptID = ctl.NewBindAttemptID()
+	}
+	if err := req.ValidateLive(len(files)); err != nil {
+		return err
+	}
+	if err := live.ValidateFDs(files); err != nil {
+		return fmt.Errorf("%w: %w", ctl.ErrDiskInvalid, err)
+	}
+	var err error
+	req.Disk, err = req.Disk.NormalizeCreate()
+	if err != nil {
+		return err
+	}
+	intent, err := liveBindIntent(req)
+	if err != nil {
+		return err
+	}
+	if err := r.beginOperation(); err != nil {
+		return err
+	}
+	defer r.opsWG.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.lifeCtx, cancel)
+	defer stop()
+	if !r.spec.EnableCheckpoint || r.checkpointOwner == nil {
+		return fmt.Errorf("%w: Live bind requires checkpoint ownership", ctl.ErrDiskUnsupported)
+	}
+	if r.diskSnapshot == nil || r.diskBackends == nil || r.diskStorage == nil {
+		return fmt.Errorf("%w: slot owner unavailable", ctl.ErrDiskUnsupported)
+	}
+	runID := r.RunID()
+	if req.ExpectedRunID != "" && req.ExpectedRunID != runID {
+		return fmt.Errorf("%w: expected run changed", ctl.ErrDiskConflict)
+	}
+	h := r.diskSnapshot
+	if err := h.capture.begin(); err != nil {
+		return fmt.Errorf("%w: %w", ctl.ErrDiskBusy, err)
+	}
+	if old := r.liveBindAttempts[req.AttemptID]; old != nil {
+		h.capture.finish(false)
+		if old.run != runID || old.intent != intent {
+			return fmt.Errorf("%w: attempt intent changed", ctl.ErrDiskConflict)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-old.done:
+		}
+		if old.committed && errors.Is(old.err, ctl.ErrDiskPending) && r.spec.CurrentRun != nil {
+			if err := r.enterLiveCommit(ctx); err != nil {
+				return err
+			}
+			defer h.capture.finish(false)
+			if r.diskInventory[old.slot].generation != old.committedGeneration {
+				return fmt.Errorf("%w: committed slot generation changed", ctl.ErrDiskConflict)
+			}
+			if err := syncDiskDirectory(r.checkpointOwner.Directory); err != nil {
+				return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
+			}
+			return nil
+		}
+		return old.err
+	}
+	ordinal := slices.IndexFunc(r.diskInventory, func(d diskEntry) bool { return d.Name == req.SlotName })
+	if ordinal < 0 {
+		h.capture.finish(false)
+		return fmt.Errorf("%w: unknown slot", ctl.ErrDiskNotFound)
+	}
+	entry := r.diskInventory[ordinal]
+	if !entry.reserved {
+		h.capture.finish(false)
+		return fmt.Errorf("%w: disk is not a slot", ctl.ErrDiskUnsupported)
+	}
+	if entry.liveAttempt != "" {
+		h.capture.finish(false)
+		return fmt.Errorf("%w: slot is reserved", ctl.ErrDiskBusy)
+	}
+	var prior *liveBindAttempt
+	if entry.State != diskUnbound {
+		for _, old := range r.liveBindAttempts {
+			if old.committed && old.slot == ordinal && old.run == runID && old.request.Disk.Identity() == req.Disk.Identity() {
+				prior = old
+				break
+			}
+		}
+		if prior == nil {
+			h.capture.finish(false)
+			return fmt.Errorf("%w: slot is bound to another intent", ctl.ErrDiskConflict)
+		}
+	}
+	locations, err := mergeDiskLocations(r.diskLaunch.RefLocations, req.RefLocations)
+	if err != nil {
+		h.capture.finish(false)
+		return err
+	}
+	initial := r.spec.checkpointPlan
+	baseAccess := r.diskStorage
+	r.mu.Lock()
+	liveOwners := append(slices.Clone(r.liveBindOwners), r.liveOwner)
+	r.mu.Unlock()
+	attempt := &liveBindAttempt{intent: intent, run: runID, slot: ordinal, generation: entry.generation, done: make(chan struct{}), request: req}
+	if r.liveBindAttempts == nil {
+		r.liveBindAttempts = map[string]*liveBindAttempt{}
+	}
+	r.liveBindAttempts[req.AttemptID] = attempt
+	r.diskStateMu.Lock()
+	r.diskInventory[ordinal].liveAttempt = req.AttemptID
+	r.diskStateMu.Unlock()
+	h.capture.finish(false)
+	defer func() {
+		// Joining this attempt cannot race retirement: opsWG includes this cleanup.
+		_ = h.capture.enterLive(context.Background(), true)
+		if !attempt.committed {
+			if r.diskInventory[ordinal].liveAttempt == req.AttemptID {
+				r.diskStateMu.Lock()
+				r.diskInventory[ordinal].liveAttempt = ""
+				r.diskStateMu.Unlock()
+			}
+			delete(r.liveBindAttempts, req.AttemptID)
+		}
+		attempt.err = retErr
+		if attempt.committed {
+			attempt.committedGeneration = r.diskInventory[ordinal].generation
+		}
+		close(attempt.done)
+		h.capture.finish(false)
+		if !attempt.committed && attempt.owner != nil {
+			retErr = errors.Join(retErr, attempt.owner.Close())
+		}
+	}()
+	inputs := make([]live.Input, 0, len(req.LiveFrom))
+	borrowed := map[int]*os.File{}
+	known := map[string]string{}
+	reconnect := map[*artifact.LiveOwner][]artifact.LiveReconnect{}
+	for _, item := range req.LiveFrom {
+		var endpoint live.Endpoint
+		var file *os.File
+		if item.FDIndex != nil {
+			index := int(*item.FDIndex)
+			endpoint = live.Endpoint{Network: "fd", FD: index}
+			file = files[index]
+		} else {
+			endpoint, err = live.ParseEndpoint(item.Endpoint)
+			if err != nil {
+				return err
+			}
+		}
+		id := item.BindingID
+		if prior != nil {
+			oldID := prior.bindings[item.Source]
+			if oldID == "" || (id != "" && id != oldID) {
+				return fmt.Errorf("%w: retry source binding changed", ctl.ErrDiskConflict)
+			}
+			id = oldID
+		}
+		if id == "" {
+			inputs = append(inputs, live.Input{Source: item.Source, Endpoint: endpoint})
+			if file != nil {
+				borrowed[endpoint.FD] = file
+			}
+			continue
+		}
+		known[item.Source] = id
+		for _, owner := range liveOwners {
+			if owner == nil {
+				continue
+			}
+			if actual, ok := owner.BindingID("b" + id); ok && actual == id {
+				reconnect[owner] = append(reconnect[owner], artifact.LiveReconnect{Source: "b" + id, BindingID: id, Endpoint: endpoint, File: file})
+				break
+			}
+		}
+	}
+	if prior != nil && len(known) != len(prior.bindings) {
+		return fmt.Errorf("%w: retry source set changed", ctl.ErrDiskConflict)
+	}
+	// Validate saved identities before acquiring a new connection. Addresses and
+	// caller aliases alone never authorize reuse of another operation's binding.
+	if _, err := baseAccess.WithLiveBindings(known); err != nil {
+		return fmt.Errorf("%w: %w", ctl.ErrDiskConflict, err)
+	}
+	access := baseAccess
+	if len(inputs) != 0 {
+		directory := filepath.Join(r.checkpointOwner.Directory, ".live", "binds", req.AttemptID)
+		owner, err := baseAccess.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: directory, Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: true, Inputs: inputs, Files: borrowed})
+		if err != nil {
+			return err
+		}
+		attempt.owner = owner
+		access = baseAccess.WithLiveOwner(owner)
+	}
+	access, err = access.WithLiveBindings(known)
+	if err != nil {
+		return err
+	}
+	var groups []artifact.LiveReconnectGroup
+	for owner, requests := range reconnect {
+		groups = append(groups, artifact.LiveReconnectGroup{Owner: owner, Inputs: requests})
+	}
+	// New owners have already reserved their entire FD batch without sending
+	// bytes. ReconnectLive reserves all remaining replacement FDs before auth.
+	if err := artifact.ReconnectLive(ctx, groups); err != nil {
+		return err
+	}
+	enter := func() (config.RefLocations, func(), error) {
+		if attempt.owner != nil {
+			if err := attempt.owner.Seal(ctx, r.spec.RuntimeRoot); err != nil {
+				return nil, nil, err
+			}
+		}
+		attempt.bindings = make(map[string]string, len(req.LiveFrom))
+		for _, input := range req.LiveFrom {
+			id := known[input.Source]
+			if id == "" && attempt.owner != nil {
+				id, _ = attempt.owner.BindingID(input.Source)
+			}
+			if id == "" {
+				return nil, nil, fmt.Errorf("%w: unauthenticated Live source %q", ctl.ErrDiskInvalid, input.Source)
+			}
+			attempt.bindings[input.Source] = id
+		}
+		if err := r.enterLiveCommit(ctx); err != nil {
+			return nil, nil, err
+		}
+		leave := func() { h.capture.finish(false) }
+		current := r.diskInventory[ordinal]
+		if current.liveAttempt != req.AttemptID || current.generation != attempt.generation || current.State != entry.State || r.RunID() != attempt.run {
+			leave()
+			return nil, nil, fmt.Errorf("%w: slot or run changed during preparation", ctl.ErrDiskConflict)
+		}
+		next, err := mergeDiskLocations(r.diskLaunch.RefLocations, req.RefLocations)
+		if err != nil {
+			leave()
+			return nil, nil, err
+		}
+		if err := access.RetainLiveAccess(r.checkpointOwner); err != nil {
+			leave()
+			return nil, nil, err
+		}
+		// Import only the exact saved identities for subsequent capture/restore.
+		view, closer, err := r.diskStorage.OpenCheckpointLiveAccess(context.Background(), r.checkpointOwner.Directory)
+		if err != nil {
+			leave()
+			return nil, nil, err
+		}
+		r.diskStorage = view
+		h.Storage = view
+		if closer != nil {
+			r.liveBindAccess = append(r.liveBindAccess, closer)
+		}
+		return next, leave, nil
+	}
+	if prior != nil {
+		next, leave, err := enter()
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(r.diskLaunch.RefLocations, next) {
+			if err = r.retainSlotLocations(ctx, next); err != nil && !errors.Is(err, artifact.ErrCurrentMetadataPublished) {
+				leave()
+				return err
+			}
+		}
+		r.diskLaunch.RefLocations, h.RefLocations = next, next
+		r.diskStateMu.Lock()
+		r.diskInventory[ordinal].liveAttempt = ""
+		r.diskStateMu.Unlock()
+		attempt.committed = true
+		leave()
+	} else {
+		if err := r.publishDiskSlotWithAccess(ctx, entry, req.Disk, locations, access, initial, enter); err != nil {
+			return err
+		}
+		_ = h.capture.enterLive(context.Background(), true)
+		attempt.committed = true
+		h.capture.finish(false)
+	}
+	// Installation completed before control cancellation can reach this owner.
+	if attempt.owner != nil {
+		r.mu.Lock()
+		r.liveBindOwners = append(r.liveBindOwners, attempt.owner)
+		r.mu.Unlock()
+	}
+	if r.spec.CurrentRun != nil {
+		if err := syncDiskDirectory(r.checkpointOwner.Directory); err != nil {
+			return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
+		}
+	}
+	return nil
+}

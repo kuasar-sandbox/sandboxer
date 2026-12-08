@@ -500,6 +500,14 @@ func scopedRef(raw string, scope publishScope) string {
 	}
 	ref = ref.Base()
 	raw = ref.String()
+	if ref.Scheme == manifest.RefSchemeLive {
+		if scope.liveAccess != nil {
+			if scoped, err := scope.liveAccess.ScopeLiveRef(raw); err == nil {
+				return scoped
+			}
+		}
+		return raw
+	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		if bound, ok := scope.bindings[raw]; ok {
 			return bound

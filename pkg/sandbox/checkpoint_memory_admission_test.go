@@ -67,11 +67,11 @@ func TestCheckpointMemorySocketAdmission(t *testing.T) {
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				var captures atomic.Int64
-				h := &SnapshotHandler{EnableCheckpoint: true, CurrentRun: tc.current,
+				h := &SnapshotHandler{EnableCheckpoint: true, CheckpointMode: mode, CurrentRun: tc.current,
 					CheckpointDir: directory, runtime: &Runtime{hooks: tc.hooks},
 					CHProcess: func() processSignaler { captures.Add(1); return nil },
 				}
-				req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", Mode: mode,
+				req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next",
 					HostRetirement: tc.permit, NoWaitForPreviousMemorySave: !tc.wait}
 				_, directErr := h.Handle(req)
 				if directErr == nil || !strings.Contains(directErr.Error(), tc.message) || captures.Load() != tc.captures {

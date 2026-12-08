@@ -22,6 +22,15 @@ type CheckpointBundleSink struct {
 	keyFn             ingest.CustomerKeyFunc
 	admission         store.WriteAdmission
 	logf              func(string, ...any)
+	beforeCommit      func() error
+}
+
+// WithBeforeCommit checks evidence collected by the caller in the normal
+// ingest pass, before the existing carrier finalize/rename boundary.
+func (s *CheckpointBundleSink) WithBeforeCommit(check func() error) *CheckpointBundleSink {
+	copy := *s
+	copy.beforeCommit = check
+	return &copy
 }
 
 func NewCheckpointBundleSink(outDir, sandboxID string, cfg *manifest.Config, keyFn ingest.CustomerKeyFunc, admission store.WriteAdmission, logf func(string, ...any)) (*CheckpointBundleSink, error) {
@@ -34,7 +43,7 @@ func NewCheckpointBundleSink(outDir, sandboxID string, cfg *manifest.Config, key
 	if err := probe.Close(); err != nil {
 		return nil, err
 	}
-	return &CheckpointBundleSink{outDir, sandboxID, cfg, keyFn, admission, logf}, nil
+	return &CheckpointBundleSink{outDir: outDir, sandboxID: sandboxID, cfg: cfg, keyFn: keyFn, admission: admission, logf: logf}, nil
 }
 
 func (s *CheckpointBundleSink) absorb(ctx context.Context, source sparse.Source) (ref, path string, retErr error) {
@@ -50,6 +59,11 @@ func (s *CheckpointBundleSink) absorb(ctx context.Context, source sparse.Source)
 	key, err := manifest.ParseKeyRef(ref)
 	if err != nil {
 		return "", "", err
+	}
+	if s.beforeCommit != nil {
+		if err := s.beforeCommit(); err != nil {
+			return "", "", err
+		}
 	}
 	if err := sink.finalize(ctx, key, HexKey(key)+".bundle", ""); err != nil {
 		return "", "", err

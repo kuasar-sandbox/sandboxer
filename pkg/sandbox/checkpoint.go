@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
@@ -31,6 +32,9 @@ func checkpointLayer(ctx context.Context, raw, relativeDir string, opts RunOptio
 	ref, err := manifest.ParseRef(raw)
 	if err != nil {
 		return "", false, err
+	}
+	if ref.Scheme == manifest.RefSchemeLive {
+		return "", false, nil
 	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		lookup := sandboxBundleLookup(opts)
@@ -370,7 +374,7 @@ func prepareCheckpointDisks(ctx context.Context, opts RunOptions, disks []SnapDi
 			actual := opts.Cfg.Boot.Disks[i-1].SourceDefinition()
 			key := fmt.Sprintf("pure-disk-%d", i)
 			pureGroups[key] = func(ctx context.Context) (fetch.Stream, error) {
-				access, err := artifact.NewProcessStorageWithLocalAccess(opts.ManifestCfg, opts.CustomerKeyFn, opts.LocalCodec, opts.LocalRequired, opts.Fetcher)
+				access, err := borrowRunStorage(opts)
 				if err != nil {
 					return nil, err
 				}
@@ -487,6 +491,17 @@ func openCheckpointPureLayer(ctx context.Context, raw string, access *artifact.P
 		*selected = original
 		return nil
 	}
+	if ref.Scheme == manifest.RefSchemeLive {
+		qualified, err := access.ScopeLiveRef(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := record(qualified); err != nil {
+			return nil, err
+		}
+		stream, _, err := access.OpenLive(ctx, ref)
+		return stream, err
+	}
 	if ref.Scheme == manifest.RefSchemeManifest {
 		if fetcher, ok := access.Fetcher().(*manifestbundle.ManifestFetcher); selected != nil && ok {
 			key, err := manifest.ParseKeyRef(ref.Path)
@@ -557,6 +572,15 @@ func retainedCheckpointDependency(ctx context.Context, dep artifactDependency, o
 	if out != owned {
 		return "", false, nil
 	}
+	if strings.HasPrefix(dep.raw, "live://") {
+		access, err := borrowRunStorage(opts)
+		if err != nil {
+			return "", false, err
+		}
+		defer access.Close()
+		qualified, err := access.ScopeLiveRef(dep.raw)
+		return qualified, err == nil, err
+	}
 	raw, relative := dep.raw, ""
 	memory := dep.role == dependencyMemorySnapshot
 	if memory && opts.MemoryBinding != nil {
@@ -611,6 +635,9 @@ func memoryParentViewEqual(declared, actual []string) bool {
 		}
 		if r.Scheme == manifest.RefSchemeManifest {
 			return "manifest:" + r.Path
+		}
+		if r.Scheme == manifest.RefSchemeLive {
+			return r.Base().String()
 		}
 		if r.Digest == "" {
 			return ""
