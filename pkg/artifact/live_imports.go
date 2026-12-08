@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
-	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
@@ -40,13 +39,10 @@ func readLiveImports(directory string) (map[string]liveImport, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, config.MaxPortableConfigBytes+1))
+	data, err := io.ReadAll(file)
 	err = errors.Join(err, file.Close())
 	if err != nil {
 		return nil, err
-	}
-	if len(data) > config.MaxPortableConfigBytes {
-		return nil, errors.New("Live import index exceeds size limit")
 	}
 	var index map[string]liveImport
 	if err := strictLiveJSON(data, &index); err != nil {
@@ -192,9 +188,6 @@ func writeLiveMetadata(directory, name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
-	}
-	if len(data) > config.MaxPortableConfigBytes {
-		return errors.New("Live metadata exceeds size limit")
 	}
 	file, err := os.CreateTemp(directory, ".binding-")
 	if err != nil {

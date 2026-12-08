@@ -3,7 +3,13 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/sandboxer/internal/writebudget"
+	"golang.org/x/sys/unix"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -100,33 +106,94 @@ func TestLiveDiskBudgetFailurePreservesForegroundAndBoundsRetries(t *testing.T) 
 	}
 }
 
-func TestLiveDiskBudgetReservationIsSharedAndCancellationReleasesWaiter(t *testing.T) {
-	_, owner, _, _ := budgetLiveFixture(t, (1<<20)+1024)
-	source, _ := sparse.NewSource(bytes.NewReader(make([]byte, 512)), 512, nil)
-	release, err := owner.reserveReceiveDisk(t.Context(), source)
+func TestLiveDiskBudgetCountsWritesOnceAndSharesOwnerQuota(t *testing.T) {
+	owner := &LiveOwner{diskBudget: 100}
+	first := &liveDiskReservation{owner: owner, device: ^uint64(0)}
+	second := &liveDiskReservation{owner: owner, device: first.device}
+	reserve := func(r *liveDiskReservation, n, free uint64) (func(int), error) {
+		liveReceiving.Lock()
+		defer liveReceiving.Unlock()
+		return r.reserveLocked(n, free)
+	}
+	finish, err := reserve(first, 80, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		undo, err := owner.reserveReceiveDisk(ctx, source)
-		if undo != nil {
-			undo()
-		}
-		done <- err
-	}()
-	cancel()
-	if err := <-done; err != context.Canceled {
-		t.Fatalf("budget waiter: %v", err)
+	if _, err := reserve(second, 30, 100); !errors.Is(err, unix.ENOSPC) {
+		t.Fatal("in-flight space and owner quota not shared", err)
 	}
-	release()
-	release()
-	undo, err := owner.reserveReceiveDisk(t.Context(), source)
+	finish(40)                           // Partial write: only 40 bytes remain charged to this carrier.
+	next, err := reserve(second, 10, 60) // Statfs already accounts the first 40.
+	if err != nil {
+		t.Fatal("written bytes charged twice", err)
+	}
+	next(10)
+	if owner.diskReserved != 50 {
+		t.Fatal(owner.diskReserved)
+	}
+	if _, err := reserve(first, 51, 1000); !errors.Is(err, unix.ENOSPC) {
+		t.Fatal("owner quota not enforced", err)
+	}
+	first.release()
+	first.release()
+	second.release()
+	if owner.diskReserved != 0 || liveReceiving.disk[first.device] != 0 {
+		t.Fatal("leaked reservation")
+	}
+}
+
+func TestLiveDiskBudgetUsesActualCarrierBytes(t *testing.T) {
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	undo()
+	defer storage.Close()
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, budget := range []uint64{1 << 20, 1} {
+				t.Run(fmt.Sprint(budget), func(t *testing.T) {
+					dir := t.TempDir()
+					owner := &LiveOwner{directory: dir, diskBudget: budget}
+					reservation, err := owner.beginReceiveDisk()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer reservation.release()
+					ctx := writebudget.WithReservation(t.Context(), func(n int) (func(int), error) { return reservation.reserve(t.Context(), n) })
+					source, _ := sparse.NewSource(bytes.NewReader(bytes.Repeat([]byte{3}, 512)), 512, nil)
+					ref, _ := manifest.NewLiveRef(manifest.LiveLocator{ArtifactID: "overlay/budget"})
+					_, local, err := storage.ReceiveLive(ctx, dir, "budget", mode, live.Metadata{Ref: ref.String(), Role: "overlay", Entry: "overlay", Size: 512, PayloadSize: 512}, source)
+					if budget == 1 {
+						if !errors.Is(err, unix.ENOSPC) || local != nil {
+							t.Fatal(err)
+						}
+						files, _ := os.ReadDir(dir)
+						if len(files) != 0 {
+							t.Fatal("failed carrier retained", files)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					local.Close()
+					files, _ := os.ReadDir(dir)
+					var size uint64
+					for _, file := range files {
+						info, err := file.Info()
+						if err != nil {
+							t.Fatal(err)
+						}
+						size += uint64(info.Size())
+					}
+					if size != reservation.written || size >= budget {
+						t.Fatalf("encoded=%d charged=%d budget=%d", size, reservation.written, budget)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestLiveForegroundDoesNotWaitForBindingFileIO(t *testing.T) {

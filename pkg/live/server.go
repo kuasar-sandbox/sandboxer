@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -51,7 +52,9 @@ func NewServer(key [32]byte, objects map[string]OpenArtifact, maxStreams uint32)
 		return nil, errors.New("live: empty service inventory")
 	}
 	if maxStreams == 0 {
-		maxStreams = 32
+		// Do not impose a product stream cap. Zero in http2.Server would
+		// select its library default rather than remove the limit.
+		maxStreams = math.MaxUint32
 	}
 	return &Server{key: key, scope: scope, objects: copy, maxStreams: maxStreams}, nil
 }
@@ -207,7 +210,7 @@ func (s *serverStream) sendLayout() {
 	var offset uint64
 	for offset < s.artifact.Metadata.Size {
 		start := offset
-		work := &work{ctx: s.ctx, owner: &s.layoutOwner, priority: uint8(s.priority.Load()), bytes: 9*MaxRuns + 10, run: func() Frame {
+		work := &work{ctx: s.ctx, owner: &s.layoutOwner, promotion: &s.priority, bytes: 9*MaxRuns + 10, run: func() Frame {
 			b := make([]byte, 10, 10+MaxRuns*9)
 			binary.BigEndian.PutUint64(b[:8], start)
 			var count uint16

@@ -19,7 +19,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
-	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/internal/writebudget"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"golang.org/x/sys/unix"
@@ -36,7 +36,7 @@ type LiveOptions struct {
 	Inputs           []live.Input
 	Files            map[int]*os.File
 	// ReceiveConcurrency defaults to two. Foreground registration/read never
-	// enters this queue. DiskBytes bounds concurrent uncommitted carriers;
+	// enters this queue. DiskBytes bounds encoded bytes in concurrent uncommitted carriers;
 	// zero uses the filesystem's available-space budget.
 	ReceiveConcurrency int
 	DiskBytes          uint64
@@ -75,13 +75,15 @@ type liveOwnerRecord struct {
 }
 
 type liveEntry struct {
-	ready   chan struct{}
-	source  *live.SwitchingSource
-	err     error
-	done    chan struct{}
-	local   bool // owner.mu; set only after SwitchLocal
-	started bool // owner.mu; metadata opening has one owner
-	bytes   atomic.Uint64
+	ready    chan struct{}
+	source   *live.SwitchingSource
+	err      error
+	done     chan struct{}
+	local    bool          // owner.mu; set only after SwitchLocal
+	started  bool          // owner.mu; metadata opening has one owner
+	demand   chan struct{} // non-nil for declared cold layers; closed under owner.mu on demand
+	demanded bool
+	bytes    atomic.Uint64
 }
 
 // LiveOwner owns one graph's sessions and receiving tasks independently of VM
@@ -147,8 +149,8 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 	if opts.ReceiveConcurrency == 0 {
 		opts.ReceiveConcurrency = 2
 	}
-	if opts.ReceiveConcurrency < 1 || opts.ReceiveConcurrency > 32 {
-		return nil, errors.New("Live receive concurrency must be 1..32")
+	if opts.ReceiveConcurrency < 1 {
+		return nil, errors.New("Live receive concurrency must be positive")
 	}
 	if s == nil || s.CustomerKeyFunc() == nil {
 		return nil, errors.New("Live reception requires customer key")
@@ -374,6 +376,10 @@ func (o *LiveOwner) Open(ctx context.Context, ref manifest.Ref, inherited string
 		entry = &liveEntry{ready: make(chan struct{}), done: make(chan struct{})}
 		o.entries[key] = entry
 	}
+	if entry.demand != nil && !entry.demanded {
+		entry.demanded = true
+		close(entry.demand)
+	}
 	if !entry.started {
 		entry.started = true
 		o.jobs.Add(1)
@@ -439,7 +445,7 @@ func (o *LiveOwner) openEntry(key, id, name string, ref manifest.Ref, entry *liv
 			}
 			wireRef = saved.HolderRef
 		}
-		remote, err := group.Open(o.jobCtx, wireRef, false)
+		remote, err := openLiveEntry(o.jobCtx, group, wireRef, entry.demand)
 		if err != nil {
 			entry.err = err
 			close(entry.ready)
@@ -566,11 +572,12 @@ func (o *LiveOwner) receiveEntry(key string, entry *liveEntry, saved *liveEntryR
 			saved.StartedAt = time.Now().UnixNano()
 		}
 		o.mu.Unlock()
-		var release func()
-		release, err = o.reserveReceiveDisk(o.jobCtx, stable)
+		var budget *liveDiskReservation
+		budget, err = o.beginReceiveDisk()
 		if err == nil {
-			received, local, err = o.storage.ReceiveLive(o.jobCtx, o.directory, key, o.mode, metadata, &liveCountingSource{Source: stable, bytes: &entry.bytes})
-			release()
+			ctx := writebudget.WithReservation(o.jobCtx, func(n int) (func(int), error) { return budget.reserve(o.jobCtx, n) })
+			received, local, err = o.storage.ReceiveLive(ctx, o.directory, key, o.mode, metadata, &liveCountingSource{Source: stable, bytes: &entry.bytes})
+			budget.release()
 		}
 		if err == nil || received.LocalRef != "" || !errors.Is(err, unix.ENOSPC) || attempt == 2 {
 			break
@@ -615,9 +622,6 @@ func (o *LiveOwner) saveLocked() (retErr error) {
 	data, err := json.Marshal(&o.record)
 	if err != nil {
 		return err
-	}
-	if len(data) > config.MaxPortableConfigBytes {
-		return errors.New("Live binding record exceeds size limit")
 	}
 	o.metadataVersion++
 	version := o.metadataVersion

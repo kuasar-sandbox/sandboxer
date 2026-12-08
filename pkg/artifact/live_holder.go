@@ -13,7 +13,6 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
-	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
@@ -101,7 +100,7 @@ func (o *LiveOwner) Seal(ctx context.Context, runRoot string) (retErr error) {
 		o.sealed = true
 		return nil
 	}
-	server, err := live.NewServer(o.key, objects, 32)
+	server, err := live.NewServer(o.key, objects, 0)
 	if err != nil {
 		return err
 	}
@@ -165,13 +164,10 @@ func readLiveOwnerRecord(directory string) (liveOwnerRecord, error) {
 	if err != nil {
 		return record, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, config.MaxPortableConfigBytes+1))
+	data, err := io.ReadAll(file)
 	err = errors.Join(err, file.Close())
 	if err != nil {
 		return record, err
-	}
-	if len(data) > config.MaxPortableConfigBytes {
-		return record, errors.New("Live binding record exceeds size limit")
 	}
 	if err := strictLiveJSON(data, &record); err != nil {
 		return record, err

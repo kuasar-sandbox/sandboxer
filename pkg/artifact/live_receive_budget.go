@@ -2,7 +2,6 @@ package artifact
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -20,77 +19,72 @@ var liveReceiving = struct {
 	sync.Mutex
 	workers chan struct{}
 	disk    map[uint64]uint64
-	changed chan struct{}
-}{workers: make(chan struct{}, 8), disk: map[uint64]uint64{}, changed: make(chan struct{})}
+}{workers: make(chan struct{}, 8), disk: map[uint64]uint64{}}
 
-func (o *LiveOwner) reserveReceiveDisk(ctx context.Context, source sparse.Source) (func(), error) {
-	// Count only the already-verified layout, never read payload for admission.
-	// Include bounded encoding/index overhead. Holes and explicit zero runs
-	// require no full-size carrier reservation in the ordinary sparse sinks.
-	need := uint64(1 << 20)
-	for off := uint64(0); off < source.Size(); {
-		run, err := source.RunAt(off, source.Size()-off)
-		if err != nil {
-			return nil, err
-		}
-		if run == nil || run.Offset() != off || run.End() <= off || run.End() > source.Size() {
-			return nil, errors.New("Live receive has invalid layout")
-		}
-		growth := uint64(64)
-		if run.Kind() == sparse.Data {
-			growth += run.End() - off
-		}
-		if math.MaxUint64-need < growth {
-			return nil, fmt.Errorf("Live disk budget overflow: %w", unix.ENOSPC)
-		}
-		need += growth
-		off = run.End()
-	}
+// A reservation accounts encoded bytes of this attempt against the owner's
+// budget. The filesystem reservation covers only writes currently in flight:
+// completed writes are already reflected by Statfs and must not be counted twice.
+type liveDiskReservation struct {
+	owner   *LiveOwner
+	device  uint64
+	written uint64 // liveReceiving.Mutex, includes writes in flight
+}
+
+func (o *LiveOwner) beginReceiveDisk() (*liveDiskReservation, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(o.directory, &st); err != nil {
 		return nil, err
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var fs unix.Statfs_t
-		if err := unix.Statfs(o.directory, &fs); err != nil {
-			return nil, err
-		}
-		available := fs.Bavail * uint64(fs.Bsize)
-		limit := available
-		if o.diskBudget != 0 {
-			limit = min(limit, o.diskBudget)
-		}
-		if need > limit {
-			return nil, fmt.Errorf("Live carrier needs %d budget bytes, available=%d: %w", need, limit, unix.ENOSPC)
-		}
-		liveReceiving.Lock()
-		if o.diskReserved <= limit-need && liveReceiving.disk[st.Dev] <= available-need {
-			o.diskReserved += need
-			liveReceiving.disk[st.Dev] += need
-			liveReceiving.Unlock()
-			return sync.OnceFunc(func() {
-				liveReceiving.Lock()
-				defer liveReceiving.Unlock()
-				o.diskReserved -= need
-				liveReceiving.disk[st.Dev] -= need
-				if liveReceiving.disk[st.Dev] == 0 {
-					delete(liveReceiving.disk, st.Dev)
-				}
-				close(liveReceiving.changed)
-				liveReceiving.changed = make(chan struct{})
-			}), nil
-		}
-		changed := liveReceiving.changed
-		liveReceiving.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-changed:
-		}
+	return &liveDiskReservation{owner: o, device: st.Dev}, nil
+}
+
+func (r *liveDiskReservation) reserve(ctx context.Context, count int) (func(int), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	liveReceiving.Lock()
+	defer liveReceiving.Unlock()
+	var fs unix.Statfs_t
+	if err := unix.Statfs(r.owner.directory, &fs); err != nil {
+		return nil, err
+	}
+	return r.reserveLocked(uint64(count), fs.Bavail*uint64(fs.Bsize))
+}
+
+func (r *liveDiskReservation) reserveLocked(need, available uint64) (func(int), error) {
+	o := r.owner
+	if liveReceiving.disk[r.device] > available || need > available-liveReceiving.disk[r.device] {
+		return nil, fmt.Errorf("Live carrier write needs %d bytes, filesystem available=%d: %w", need, available, unix.ENOSPC)
+	}
+	if o.diskBudget != 0 && (o.diskReserved > o.diskBudget || need > o.diskBudget-o.diskReserved) {
+		// Waiting with partial carriers could deadlock every receiver. The normal
+		// failed-attempt cleanup and bounded ENOSPC retry return their space first.
+		return nil, fmt.Errorf("Live carrier write exceeds disk budget %d: %w", o.diskBudget, unix.ENOSPC)
+	}
+	if need > math.MaxUint64-o.diskReserved {
+		return nil, unix.ENOSPC
+	}
+	o.diskReserved += need
+	r.written += need
+	liveReceiving.disk[r.device] += need
+	return func(written int) {
+		liveReceiving.Lock()
+		defer liveReceiving.Unlock()
+		unused := need - uint64(written)
+		r.written -= unused
+		o.diskReserved -= unused
+		liveReceiving.disk[r.device] -= need
+		if liveReceiving.disk[r.device] == 0 {
+			delete(liveReceiving.disk, r.device)
+		}
+	}, nil
+}
+
+func (r *liveDiskReservation) release() {
+	liveReceiving.Lock()
+	defer liveReceiving.Unlock()
+	r.owner.diskReserved -= r.written
+	r.written = 0
 }
 
 type liveCountingSource struct {
