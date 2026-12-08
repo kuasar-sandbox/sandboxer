@@ -83,10 +83,7 @@ func (r *registration) open(ctx context.Context) error {
 	}()
 	response, err := r.session.conn.RoundTrip(request)
 	r.session.mu.Lock()
-	if r.session.opening == r {
-		r.session.opening = nil
-		r.session.signal()
-	}
+	r.session.signal()
 	r.session.mu.Unlock()
 	if err != nil {
 		_ = reader.CloseWithError(err)
@@ -192,9 +189,6 @@ func (r *registration) fail(err error) {
 	var fatal *ArtifactError
 	if errors.As(err, &fatal) && (fatal.Code == "STALE" || fatal.Code == "INTEGRITY") {
 		r.source.fatal = err
-	}
-	if r.session.opening == r {
-		r.session.opening = nil
 	}
 	r.session.signal()
 	r.session.mu.Unlock()

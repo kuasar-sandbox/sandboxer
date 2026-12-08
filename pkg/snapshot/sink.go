@@ -24,6 +24,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
+	"github.com/kuasar-sandbox/sandboxer/internal/writebudget"
 	"golang.org/x/sys/unix"
 )
 
@@ -212,7 +213,7 @@ func (s *FileSink) writeArtifact(ctx context.Context, kind string, src sparse.So
 	if s.codec != nil {
 		options = append(options, tarstream.WithCodec(s.codec, s.required))
 	}
-	scheme, digest, err := tarstream.WriteTo(ctx, f, kind, src, options...)
+	scheme, digest, err := tarstream.WriteTo(ctx, writebudget.Writer(ctx, f), kind, src, options...)
 	if err != nil {
 		_ = f.Close()
 		return "", "", "", fmt.Errorf("pack %s: %w", kind, err)
@@ -373,6 +374,10 @@ func NewBundleSink(ctx context.Context, outDir, sandboxID string, cfg *manifest.
 // NewPlannedBundleSink constructs one Bundle after the caller has resolved its
 // sole admission and complete ordered flat refs plan. It never admits again.
 func NewPlannedBundleSink(outDir, sandboxID string, cfg *manifest.Config, keyFn ingest.CustomerKeyFunc, admission store.WriteAdmission, refs []string, logf func(string, ...any)) (*BundleSink, error) {
+	return newPlannedBundleSink(context.Background(), outDir, sandboxID, cfg, keyFn, admission, refs, logf)
+}
+
+func newPlannedBundleSink(ctx context.Context, outDir, sandboxID string, cfg *manifest.Config, keyFn ingest.CustomerKeyFunc, admission store.WriteAdmission, refs []string, logf func(string, ...any)) (*BundleSink, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("snapshot Bundle requires manifest configuration")
 	}
@@ -397,7 +402,7 @@ func NewPlannedBundleSink(outDir, sandboxID string, cfg *manifest.Config, keyFn 
 	if err := f.Chmod(0o644); err != nil {
 		return fail(fmt.Errorf("snapshot Bundle temporary permissions: %w", err))
 	}
-	writer, err := manifestbundle.NewWriter(f, admission, manifestbundle.WriterOptions{Refs: refs})
+	writer, err := manifestbundle.NewWriter(writebudget.Writer(ctx, f), admission, manifestbundle.WriterOptions{Refs: refs})
 	if err != nil {
 		return fail(err)
 	}

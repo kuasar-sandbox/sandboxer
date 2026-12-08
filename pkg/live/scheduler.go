@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // A workQueue has two byte-accounted priorities and round-robins streams within
@@ -20,21 +21,25 @@ type workQueue struct {
 }
 
 type work struct {
-	ctx      context.Context
-	owner    any
-	priority uint8
-	bytes    uint64
-	run      func() Frame
-	result   chan Frame
+	ctx       context.Context
+	owner     any
+	priority  uint8
+	promotion *atomic.Uint32
+	bytes     uint64
+	run       func() Frame
+	result    chan Frame
 }
 
 func newWorkQueue(ctx context.Context, workers int) *workQueue {
 	ctx, cancel := context.WithCancel(ctx)
-	q := &workQueue{ctx: ctx, cancel: cancel, wake: make(chan struct{}, workers)}
+	q := &workQueue{ctx: ctx, cancel: cancel, wake: make(chan struct{})}
 	for range workers {
 		q.wg.Add(1)
-		go q.worker()
+		go q.worker(false)
 	}
+	// A non-preemptible background read cannot consume this demand slot.
+	q.wg.Add(1)
+	go q.worker(true)
 	return q
 }
 
@@ -59,12 +64,12 @@ func (q *workQueue) submit(w *work) <-chan Frame {
 		w.result <- errorFrame(0, "CANCELLED")
 		return w.result
 	}
-	q.queues[w.priority] = append(q.queues[w.priority], w)
-	q.mu.Unlock()
-	select {
-	case q.wake <- struct{}{}:
-	default:
+	if w.promotion != nil {
+		w.priority = uint8(w.promotion.Load())
 	}
+	q.queues[w.priority] = append(q.queues[w.priority], w)
+	q.signal()
+	q.mu.Unlock()
 	return w.result
 }
 
@@ -80,25 +85,24 @@ func (q *workQueue) promote(owner any) {
 		}
 	}
 	q.queues[1] = remain
+	q.signal()
 	q.mu.Unlock()
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
 }
 
-func (q *workQueue) take() *work {
+func (q *workQueue) signal() { close(q.wake); q.wake = make(chan struct{}) }
+
+func (q *workQueue) take(foregroundOnly bool) (*work, <-chan struct{}) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	priority := 0
-	if len(q.queues[0]) == 0 {
+	if !foregroundOnly && len(q.queues[0]) == 0 {
 		priority = 1
-	} else if len(q.queues[1]) > 0 && q.foregroundBytes >= 8*q.queues[1][0].bytes {
+	} else if !foregroundOnly && len(q.queues[1]) > 0 && q.foregroundBytes >= 8*q.queues[1][0].bytes {
 		priority = 1
 	}
 	list := q.queues[priority]
 	if len(list) == 0 {
-		return nil
+		return nil, q.wake
 	}
 	i := 0
 	for j, w := range list {
@@ -119,21 +123,21 @@ func (q *workQueue) take() *work {
 	} else {
 		q.foregroundBytes = 0
 	}
-	return w
+	return w, nil
 }
 
-func (q *workQueue) worker() {
+func (q *workQueue) worker(foregroundOnly bool) {
 	defer q.wg.Done()
 	for {
 		if q.ctx.Err() != nil {
 			return
 		}
-		w := q.take()
+		w, wake := q.take(foregroundOnly)
 		if w == nil {
 			select {
 			case <-q.ctx.Done():
 				return
-			case <-q.wake:
+			case <-wake:
 			}
 			continue
 		}

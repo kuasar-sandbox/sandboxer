@@ -23,7 +23,6 @@ type Session struct {
 	changed         chan struct{}
 	sources         map[string]*Source
 	streams         map[*registration]bool
-	opening         *registration
 	closed          bool
 	calls           map[readKey]*readCall
 	demandReaders   int
@@ -136,10 +135,9 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 		if priority == 1 && limit > 1 {
 			limit--
 		}
-		if source.reg == nil && s.opening == nil && len(s.streams) < limit {
+		if source.reg == nil && len(s.streams) < limit {
 			r := newRegistration(s, source, priority)
 			r.opening = true
-			s.opening = r
 			s.streams[r] = true
 			source.reg = r
 			go s.openRegistration(r)
@@ -160,7 +158,7 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			continue
 		}
 		var candidate *registration
-		if s.opening == nil && (source.reg == nil || source.reg.yield) {
+		if source.reg == nil || source.reg.yield {
 			for r := range s.streams {
 				if r.closing || r.opening {
 					continue
@@ -197,9 +195,6 @@ func (s *Session) openRegistration(r *registration) {
 		r.fail(err)
 	}
 	s.mu.Lock()
-	if s.opening == r {
-		s.opening = nil
-	}
 	r.openErr, r.opening = err, false
 	close(r.opened)
 	s.signal()
@@ -302,7 +297,7 @@ func (s *Session) reserve(call *readCall, remaining int) (int, func(), error) {
 				count = min(count, 64<<10)
 			}
 		}
-		if !background && s.demandWire < MaxPending || background && s.backgroundBytes+uint64(count) <= limit {
+		if !background || s.backgroundBytes+uint64(count) <= limit {
 			if background {
 				s.backgroundBytes += uint64(count)
 			} else {

@@ -64,7 +64,7 @@ func (o *LiveOwner) Declare(ref manifest.Ref, inherited string) error {
 	if o.entries[key] != nil || o.readOnly {
 		return nil
 	}
-	entry := &liveEntry{ready: make(chan struct{}), done: make(chan struct{})}
+	entry := &liveEntry{ready: make(chan struct{}), done: make(chan struct{}), demand: make(chan struct{})}
 	o.entries[key] = entry
 	o.jobs.Add(1)
 	go func() {
@@ -94,6 +94,39 @@ func (o *LiveOwner) Declare(ref manifest.Ref, inherited string) error {
 		<-entry.ready
 	}()
 	return nil
+}
+
+// A demand joins the same coalesced registration, so it promotes queued layout
+// without waiting for a metadata worker or creating another receiving writer.
+func openLiveEntry(ctx context.Context, group *live.Group, ref string, demand <-chan struct{}) (*live.RemoteSource, error) {
+	if demand == nil {
+		return group.Open(ctx, ref, false)
+	}
+	select {
+	case <-demand:
+		return group.Open(ctx, ref, false)
+	default:
+	}
+	background, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		source *live.RemoteSource
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() { source, err := group.Open(background, ref, true); done <- result{source, err} }()
+	select {
+	case opened := <-done:
+		return opened.source, opened.err
+	case <-demand:
+		source, err := group.Open(ctx, ref, false)
+		cancel()
+		opened := <-done
+		if opened.source != nil {
+			opened.source.Close()
+		}
+		return source, err
+	}
 }
 
 type deferredLiveDiskKey struct{}

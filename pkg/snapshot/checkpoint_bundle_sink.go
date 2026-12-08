@@ -47,7 +47,7 @@ func NewCheckpointBundleSink(outDir, sandboxID string, cfg *manifest.Config, key
 }
 
 func (s *CheckpointBundleSink) absorb(ctx context.Context, source sparse.Source) (ref, path string, retErr error) {
-	sink, err := NewPlannedBundleSink(s.outDir, s.sandboxID, s.cfg, s.keyFn, s.admission, nil, s.logf)
+	sink, err := newPlannedBundleSink(ctx, s.outDir, s.sandboxID, s.cfg, s.keyFn, s.admission, nil, s.logf)
 	if err != nil {
 		return "", "", err
 	}
