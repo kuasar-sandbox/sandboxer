@@ -41,15 +41,39 @@ func NewSession(ctx context.Context, conn net.Conn, key [32]byte, expected *[32]
 		return nil, err
 	}
 	transport := &http2.Transport{AllowHTTP: true, DisableCompression: true, MaxHeaderListSize: MaxJSON, StrictMaxConcurrentStreams: true}
-	client, err := transport.NewClientConn(tunnel)
+	observed := &sessionConn{Conn: tunnel}
+	client, err := transport.NewClientConn(observed)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	life, cancel := context.WithCancel(ctx)
 	s := &Session{ctx: life, cancel: cancel, conn: client, scope: scope, changed: make(chan struct{}), sources: map[string]*Source{}, streams: map[*registration]bool{}, calls: map[readKey]*readCall{}}
+	observed.session.Store(s)
 	context.AfterFunc(life, func() { _ = client.Close(); s.mu.Lock(); s.closed = true; s.signal(); s.mu.Unlock() })
 	return s, nil
+}
+
+// The HTTP/2 reader processes the preceding frames before requesting more bytes.
+// Wake admission when SETTINGS changes, even if the first artifact is still
+// waiting for response headers. This adds neither a PING nor a polling delay.
+type sessionConn struct {
+	net.Conn
+	session    atomic.Pointer[Session]
+	maxStreams uint32 // connection reader only
+}
+
+func (c *sessionConn) Read(b []byte) (int, error) {
+	if s := c.session.Load(); s != nil {
+		limit := s.conn.State().MaxConcurrentStreams
+		if limit != c.maxStreams {
+			c.maxStreams = limit
+			s.mu.Lock()
+			s.signal()
+			s.mu.Unlock()
+		}
+	}
+	return c.Conn.Read(b)
 }
 
 func (s *Session) Scope() [32]byte { return s.scope }

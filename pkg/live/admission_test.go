@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -188,5 +189,117 @@ func TestSharedWorkersPreserveBackgroundByteShare(t *testing.T) {
 	got, _ := q.take(false)
 	if got != background {
 		t.Fatal("background did not receive its byte share")
+	}
+}
+
+func TestInitialSettingsWakeIndependentRegistration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	slowRef, fastRef := testRef(t, "overlay/initial-slow"), testRef(t, "overlay/initial-fast")
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	server, err := NewServer([32]byte{}, map[string]OpenArtifact{
+		slowRef: func(ctx context.Context) (*Artifact, error) {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return testObject(t, slowRef, "overlay", &testSparse{size: 512}, nil)(ctx)
+		},
+		fastRef: testObject(t, fastRef, "overlay", &testSparse{size: 512}, nil),
+	}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	settings := make(chan struct{})
+	sendSettings := sync.OnceFunc(func() { close(settings) })
+	defer sendSettings()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		tunnel, err := AuthenticateServer(ctx, conn, [32]byte{}, server.Scope())
+		if err != nil {
+			return
+		}
+		select {
+		case <-settings:
+			server.serveAuthenticated(ctx, tunnel)
+		case <-ctx.Done():
+		}
+	}()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := NewSession(ctx, conn, [32]byte{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	slowDone := make(chan error, 1)
+	go func() {
+		source, err := session.Open(ctx, slowRef, true)
+		if source != nil {
+			source.Close()
+		}
+		slowDone <- err
+	}()
+	for {
+		session.mu.Lock()
+		n := len(session.streams)
+		session.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	fastDone := make(chan error, 1)
+	go func() {
+		source, err := session.Open(ctx, fastRef, false)
+		if source != nil {
+			source.Close()
+		}
+		fastDone <- err
+	}()
+	// Wait until demand has entered admission while peer SETTINGS is unknown.
+	for {
+		session.mu.Lock()
+		n := session.demandReaders
+		session.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	sendSettings()
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("SETTINGS did not wake demand admission", ctx.Err())
+	}
+	release()
+	if err := <-slowDone; err != nil {
+		t.Fatal(err)
 	}
 }
