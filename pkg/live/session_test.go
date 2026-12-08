@@ -135,13 +135,68 @@ func testObject(t *testing.T, ref, role string, source *testSparse, opened *atom
 		if opened != nil {
 			opened.Add(1)
 		}
-		return &Artifact{Metadata: Metadata{Ref: ref, Role: role, Entry: "image", Size: source.Size(), PayloadSize: source.Size()}, Source: source, Close: func() error {
-			if source.active.Load() != 0 {
-				t.Error("closed source pin before a read drained")
-			}
-			return nil
-		}}, nil
+		pin := &testPinnedSource{source: source, t: t}
+		return &Artifact{Metadata: Metadata{Ref: ref, Role: role, Entry: "image", Size: source.Size(), PayloadSize: source.Size()}, Source: pin, Close: pin.close}, nil
 	}
+}
+
+// Each registration owns a distinct pin, including re-registrations of the same
+// immutable backing source. A new registration may read while an older pin is
+// being released; only reads through that older pin must have drained.
+type testPinnedSource struct {
+	source *testSparse
+	t      *testing.T
+	mu     sync.Mutex
+	active int
+	closed bool
+}
+
+func (p *testPinnedSource) Size() uint64 { return p.source.Size() }
+func (p *testPinnedSource) enter() func() {
+	p.mu.Lock()
+	if p.closed {
+		p.t.Error("read through a released source pin")
+	}
+	p.active++
+	p.mu.Unlock()
+	return func() { p.mu.Lock(); p.active--; p.mu.Unlock() }
+}
+func (p *testPinnedSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	leave := p.enter()
+	defer leave()
+	return p.source.ReadAt(ctx, b, off)
+}
+func (p *testPinnedSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	leave := p.enter()
+	defer leave()
+	run, err := p.source.RunAt(off, limit)
+	if err != nil {
+		return nil, err
+	}
+	return testPinnedRun{p, run}, nil
+}
+func (p *testPinnedSource) close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active != 0 {
+		p.t.Error("closed source pin before its own reads drained")
+	}
+	if p.closed {
+		p.t.Error("closed source pin twice")
+	}
+	p.closed = true
+	return nil
+}
+
+type testPinnedRun struct {
+	pin *testPinnedSource
+	sparse.Run
+}
+
+func (r testPinnedRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	leave := r.pin.enter()
+	defer leave()
+	return r.Run.ReadAt(ctx, b, off)
 }
 
 func TestFirstRegistrationWaiterCancellationDoesNotCancelOtherBorrower(t *testing.T) {
