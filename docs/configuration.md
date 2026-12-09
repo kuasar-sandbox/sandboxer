@@ -651,7 +651,9 @@ share or reserve cache for other disks.
 
 Admission permits one complete request initially, then paces subsequent
 requests by the admitted request's full cost. Idle time does not accumulate
-burst credit. A request larger than a second's bandwidth quota can complete;
+burst credit. If a waiting request wakes late, consecutive requests can use up
+to 2 ms of quota that fell due during the wait. A request larger than a
+second's bandwidth quota can complete;
 its complete cost delays the next request. Waiting quota is interruptible by
 queue stop, disable and snapshot quiesce. Resume retries the unstarted request
 without requiring another guest kick. Actual started I/O still drains before
