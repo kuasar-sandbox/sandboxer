@@ -11,6 +11,10 @@ import (
 
 var errIOAdmissionYield = errors.New("vhost: retry unstarted request after admission interruption")
 
+// Limit how much late wake-up time a pending request can recover. Two
+// milliseconds covers a millisecond timer wake with some scheduling jitter.
+const ioMaxCatchUp = 2 * time.Millisecond
+
 // A failed completion notification must leave the waiting request unstarted,
 // but is not a terminal storage error or a reason to ACK that request.
 type ioAdmissionNotifyError struct{ err error }
@@ -32,12 +36,11 @@ type IOLimits struct {
 type ioMeter struct {
 	rate, debt, fraction uint64
 	last                 time.Time
+	lag                  time.Duration // wall time minus charge time at the last admission
 }
 
 func (m *ioMeter) delay(now time.Time) time.Duration {
 	if m.rate == 0 || m.debt == 0 {
-		m.last = now
-		m.fraction = 0
 		return 0
 	}
 	elapsed := now.Sub(m.last)
@@ -47,17 +50,21 @@ func (m *ioMeter) delay(now time.Time) time.Duration {
 		hi, _ = bits.Add64(hi, 0, carry)
 		dhi, dlo := bits.Mul64(m.debt, uint64(time.Second))
 		if hi > dhi || hi == dhi && lo >= dlo {
+			// Keep the instant the debt was repaid. A late waiter may use
+			// time after this point, even if another disk checked first.
+			m.last = m.last.Add(m.remaining())
 			m.debt, m.fraction = 0, 0
-		} else {
-			paid, fraction := bits.Div64(hi, lo, uint64(time.Second))
-			m.debt -= paid
-			m.fraction = fraction
+			return 0
 		}
+		paid, fraction := bits.Div64(hi, lo, uint64(time.Second))
+		m.debt -= paid
+		m.fraction = fraction
 		m.last = now
 	}
-	if m.debt == 0 {
-		return 0
-	}
+	return m.remaining()
+}
+
+func (m *ioMeter) remaining() time.Duration {
 	hi, lo := bits.Mul64(m.debt, uint64(time.Second))
 	lo, borrow := bits.Sub64(lo, m.fraction, 0)
 	hi, _ = bits.Sub64(hi, 0, borrow)
@@ -72,6 +79,23 @@ func (m *ioMeter) delay(now time.Time) time.Duration {
 		ns++
 	}
 	return time.Duration(ns)
+}
+
+// charge runs only after all four meters are ready. eligible is now on a
+// first attempt, or the deadline the pending request was waiting for. Start
+// there to recover a late wake, but never reuse time spent by another grant.
+func (m *ioMeter) charge(now, eligible time.Time, cost uint64) {
+	// last is the virtual finish of the previous charge. Adding its lag
+	// gives the finish had it been charged at wall time. Until that point
+	// a follow-on request can spend the remaining catch-up time. After it,
+	// the meter was idle and a fresh request starts at its arrival.
+	start := eligible
+	if eligible.Before(m.last.Add(m.lag)) {
+		start = m.last
+	}
+	m.lag = min(now.Sub(start), ioMaxCatchUp)
+	m.last = now.Add(-m.lag)
+	m.debt = cost
 }
 
 // IOController owns the aggregate and uniform per-disk rate policy for one
@@ -110,15 +134,17 @@ func interrupted(ch <-chan struct{}) bool {
 	}
 }
 
-func (d *DiskIOBudget) try(ctx context.Context, write bool, size uint64, a, b <-chan struct{}) (time.Duration, error) {
+// tryAdmit charges the request or returns its next eligible time. A fresh
+// request passes a zero retryAt; a waiting request passes its last deadline.
+func (d *DiskIOBudget) tryAdmit(ctx context.Context, write bool, size uint64, a, b <-chan struct{}, retryAt time.Time) (time.Time, error) {
 	c := d.owner
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return time.Time{}, err
 	}
 	if interrupted(a) || interrupted(b) {
-		return 0, errIOAdmissionYield
+		return time.Time{}, errIOAdmissionYield
 	}
 	dir := 0
 	if write {
@@ -131,31 +157,41 @@ func (d *DiskIOBudget) try(ctx context.Context, write bool, size uint64, a, b <-
 		delay = max(delay, m.delay(now))
 	}
 	if delay != 0 {
-		return delay, nil
+		return now.Add(delay), nil
+	}
+	if retryAt.IsZero() {
+		retryAt = now
 	}
 	for i, m := range meters {
 		if m.rate != 0 {
-			m.debt = 1
+			cost := uint64(1)
 			if i%2 == 0 {
-				m.debt = size
+				cost = size
 			}
-			m.last, m.fraction = now, 0
+			m.charge(now, retryAt, cost)
 		}
 	}
-	return 0, nil
+	return time.Time{}, nil
 }
 
 func (d *DiskIOBudget) wait(ctx context.Context, write bool, size uint64, a, b <-chan struct{}, beforeWait func() error) error {
+	var retryAt time.Time
 	for {
-		delay, err := d.try(ctx, write, size, a, b)
-		if err != nil || delay == 0 {
+		deadline, err := d.tryAdmit(ctx, write, size, a, b, retryAt)
+		if err != nil || deadline.IsZero() {
 			return err
 		}
+		retryAt = deadline
 		if beforeWait != nil {
 			if err := beforeWait(); err != nil {
 				return err
 			}
 			beforeWait = nil
+		}
+		// Notifying the guest can take the rest of a short rate wait.
+		delay := deadline.Sub(d.owner.now())
+		if delay <= 0 {
+			continue
 		}
 		if d.owner.waiting != nil {
 			d.owner.waiting()
