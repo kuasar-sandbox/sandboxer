@@ -12,10 +12,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/emptyext4"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
+	"gopkg.in/yaml.v3"
 )
 
 // DiskV1 describes a complete disk, including each immutable dependency in
@@ -68,7 +68,7 @@ func (d DiskV1) validateNormalized() error {
 		return errors.New("disk: require a base or template and a base for any parents")
 	}
 	if len(d.BaseFromRefs) > MaxPortableLayerRefs {
-		return fmt.Errorf("disk: at most %d parent layers", MaxPortableLayerRefs)
+		return fmt.Errorf("disk: at most %d parent layers: %w", MaxPortableLayerRefs, layerlimit.ErrExceeded)
 	}
 	check := func(raw string) error {
 		r, err := manifest.ParseBaseRef(raw)

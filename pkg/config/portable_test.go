@@ -2,11 +2,14 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 const (
@@ -169,7 +172,7 @@ func TestPortableLayerRefLimitsAndDuplicates(t *testing.T) {
 	for i := range cfg.Boot.Root.BaseFromRefs {
 		cfg.Boot.Root.BaseFromRefs[i] = ref
 	}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") {
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("layer limit error = %v", err)
 	}
 

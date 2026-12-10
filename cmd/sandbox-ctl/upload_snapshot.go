@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 )
@@ -64,7 +65,13 @@ func publishArtifactCmd(command string, args []string) int {
 	}
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	bad := func(e error) int { fmt.Fprintln(os.Stderr, e); return 2 }
+	bad := func(e error) int {
+		fmt.Fprintln(os.Stderr, e)
+		if errors.Is(e, layerlimit.ErrExceeded) {
+			return layerlimit.ExitCode
+		}
+		return 2
+	}
 	if err := validateLiveFlags(liveFlag, liveOptions, explicit); err != nil {
 		return bad(err)
 	}
@@ -137,7 +144,7 @@ func publishArtifactCmd(command string, args []string) int {
 			raw, e := readDiskDescriptor(path)
 			if e != nil {
 				fmt.Fprintln(os.Stderr, e)
-				return 1
+				return layerlimit.ExitStatus(e)
 			}
 			disk, e := config.ParseCapturedDisk(raw, filepath.Dir(path))
 			if e != nil {
@@ -155,12 +162,12 @@ func publishArtifactCmd(command string, args []string) int {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	storage, err := newCLIStorage(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
@@ -169,7 +176,7 @@ func publishArtifactCmd(command string, args []string) int {
 		err = errors.Join(err, storage.Close())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return layerlimit.ExitStatus(err)
 		}
 		return 0
 	}
@@ -188,7 +195,7 @@ func publishArtifactCmd(command string, args []string) int {
 		}
 		if e != nil {
 			fmt.Fprintln(os.Stderr, e)
-			return 1
+			return layerlimit.ExitStatus(e)
 		}
 		return 0
 	}
@@ -200,13 +207,13 @@ func publishArtifactCmd(command string, args []string) int {
 	publisher, err := artifact.NewPublisher(storage, target, locations, logf)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	configured, err := publisher.WithMode(*mode)
 	if err != nil {
 		_ = publisher.Close()
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	publisher = configured
 	var result artifact.PublishResult
@@ -218,7 +225,7 @@ func publishArtifactCmd(command string, args []string) int {
 	err = errors.Join(err, publisher.Close(), storage.Close())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	if *jsonOutput {
 		report, e := result.Report()
@@ -227,12 +234,12 @@ func publishArtifactCmd(command string, args []string) int {
 		}
 		if e != nil {
 			fmt.Fprintln(os.Stderr, e)
-			return 1
+			return layerlimit.ExitStatus(e)
 		}
 	} else {
 		if _, err := fmt.Fprintln(os.Stdout, result.Ref); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return layerlimit.ExitStatus(err)
 		}
 	}
 	return 0

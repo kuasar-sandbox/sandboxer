@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
@@ -206,7 +207,7 @@ func TestExportRejectsOverlongProspectiveLayerChainBeforePause(t *testing.T) {
 		}}},
 		Quiescer: quiescer,
 	}, &captureSink{}, true)
-	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") {
+	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("Export error = %v, want prospective C1 layer-limit rejection", err)
 	}
 	if quiescer.quiesce != 0 || quiescer.resume != 0 {
