@@ -101,7 +101,7 @@ func snapshotAdmissionSocketRequest(t *testing.T, h *SnapshotHandler, req ctl.Re
 	life, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &ctl.Server{Path: filepath.Join(directory, "ctl.sock"),
-		SnapshotAdmissionHandler: h.snapshotAdmission(life), SnapshotHandler: h.Handle}
+		SnapshotAdmissionHandler: h.snapshotAdmission(life), SnapshotRejected: h.rejectedCheckpoint, SnapshotHandler: h.Handle}
 	if err := s.Listen(); err != nil {
 		t.Fatal(err)
 	}

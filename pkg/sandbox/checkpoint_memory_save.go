@@ -491,6 +491,14 @@ func (h *SnapshotHandler) captureState(ctx context.Context, q ctl.CaptureStateQu
 	if err := ctx.Err(); err != nil {
 		return state, err
 	}
+	if err := q.Validate(); err != nil {
+		return state, err
+	}
+	if q.CheckpointID != "" {
+		state.CheckpointID = q.CheckpointID
+		state.RuntimeOutcome = h.checkpointRuntimeOutcome(q.CheckpointID)
+		return state, nil
+	}
 	if q.ForCapture {
 		supported := checkpointMemoryRetentionSupported(RunOptions{EnableCheckpoint: h.EnableCheckpoint, runtime: h.runtime})
 		state.RetentionSupported = &supported
