@@ -732,25 +732,39 @@ func (c *Cache) read(ctx context.Context, cow *Disk, buf []byte, offset int64) (
 }
 
 // Starts at a missing aligned page, with mu held; returns with it unlocked.
-// Only the requested cold run is read. No dirty, writeback, loading, clean hit,
-// base page or hole is included. The fixed pointer array adds no payload buffer.
+// Checkpoint reads can span cached pages while holding the store lock once.
+// Copy each hit while it is resident, since subsequent admission may evict it.
 func (c *Cache) readColdRunLocked(ctx context.Context, cow *Disk, buf []byte, offset int64) (int, error) {
 	var reserved [maxDiffScratchSize / cowBlockSize]*cachePage
+	var hits [len(reserved)]bool
+	checkpoint, isCheckpoint := cow.diff.(*checkpointDiff)
+	hasHits := false
 	count := 0
 	for count < min(len(reserved), len(buf)/cowBlockSize) {
 		key := cacheKey{cow, offset/cowBlockSize + int64(count)}
-		if c.pages[key] != nil {
-			break
-		}
-		reserved[count] = c.reserveLocked(key, false)
-		if reserved[count] != nil {
-			c.acquireDataLocked(reserved[count])
+		if p := c.pages[key]; p != nil {
+			if !isCheckpoint || p.state == cacheLoading || p.state == cacheConstructing || p.state == cacheDiscarding {
+				break
+			}
+			page := buf[count*cowBlockSize : (count+1)*cowBlockSize]
+			if p.zero {
+				clear(page)
+			} else {
+				copy(page, p.data[:])
+			}
+			if p.state == cacheClean {
+				c.touchCleanLocked(p)
+			}
+			hits[count], hasHits = true, true
+		} else if p := c.reserveLocked(key, false); p != nil {
+			c.acquireDataLocked(p)
+			reserved[count] = p
 		}
 		count++
 	}
 	c.mu.Unlock()
 	length := count * cowBlockSize
-	err := cow.diff.withDirectRead(length, offset, func(plain []byte) error {
+	publish := func(plain []byte) error {
 		// Loading entries are privately owned until publication: eviction,
 		// writes and discard cannot release or change them, and the COW's
 		// operation lifetime prevents detach. Fill from owned plaintext before
@@ -774,13 +788,23 @@ func (c *Cache) readColdRunLocked(ctx context.Context, cow *Disk, buf []byte, of
 		}
 		c.signalLocked()
 		c.mu.Unlock()
-		// Publish from private plaintext before exposing any bytes to the caller.
 		copy(buf[:length], plain)
 		if c.hooks.afterReadCopy != nil {
 			c.hooks.afterReadCopy()
 		}
 		return nil
-	})
+	}
+	var done int
+	var err error
+	if hasHits {
+		done, err = checkpoint.store.ReadUncachedPages(ctx, buf[:length], offset, hits[:count])
+		if err == nil {
+			done = 0
+			err = publish(buf[:length])
+		}
+	} else {
+		err = cow.diff.withDirectRead(length, offset, publish)
+	}
 	if err != nil {
 		c.mu.Lock()
 		for _, p := range reserved[:count] {
@@ -790,7 +814,7 @@ func (c *Cache) readColdRunLocked(ctx context.Context, cow *Disk, buf []byte, of
 		}
 		c.signalLocked()
 		c.mu.Unlock()
-		return 0, err
+		return done, err
 	}
 	return length, nil
 }

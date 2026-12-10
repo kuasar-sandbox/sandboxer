@@ -1018,10 +1018,12 @@ The header binds DiffID, immutable BaseID, logical capacity and encryption polic
 the control page names the active root, epoch, current-capture marker, checkpoint
 chain and free/garbage lists. The existing cursor field is reserved; pure GC progress stays in memory. Each checkpoint record stores
 its ID, root, epoch, predecessor/successor and visible/retained state. Slot
-descriptors record birth epoch, kind and chain linkage. The 512-page bounded
-metadata cache does not build an all-block in-memory map of every version.
-Raw and decoded pages share this budget (about 4 MiB per owner/view). Four shared
-anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
+descriptors record birth epoch, kind and chain linkage. The active owner's
+metadata cache grows on demand using a capacity derived from the logical disk
+size. Each active disk can retain up to 256 MiB of raw metadata pages, plus
+decoded nodes and cache bookkeeping, outside `diff_cow.cache_size`. Checkpoint
+views and metadata-only handles use a 512-page cache. Four shared anonymous
+8 MiB direct-I/O workspaces bound process-wide aligned scratch at
 32 MiB, independently of checkpoint count; shared mappings remain safe across
 concurrent fork. XTS uses 512-byte logical sector numbers, regardless of the
 physical slot selected by COW.
@@ -1032,11 +1034,13 @@ pages, metadata slots, holes and fragmented mappings split runs. The active owne
 keeps its Store lock through lookup, read, decryption and copying, protecting slot
 lifetimes against writes and GC. Payloads are consumed directly from the existing
 shared workspace, which is cleared before reuse; no per-page payload copy is
-allocated on the Go heap. Short reads return only the complete-page prefix and
-leave the unfinished suffix untouched. This changes neither the DIFF format nor
-writeback/durability semantics. Large cold contiguous reads benefit; single-page
-random reads, fragmented data and COW-cache hits have little or no batching
-opportunity. XTS still decrypts each logical sector, and full-call locking still
+allocated on the Go heap. When an aligned COW read spans cache hits and misses,
+the cache supplies the hits and the active owner holds the Store lock once for
+all miss ranges in the window of up to 1 MiB. On failure, the read reports the
+completed prefix and returns the error. The DIFF format and writeback and
+durability semantics remain compatible. Contiguous physical ranges benefit from batched
+direct I/O, while mixed cache hits and misses benefit from sharing a lock
+acquisition. XTS still decrypts each logical sector, and full-call locking still
 serializes concurrent storage operations.
 
 Physical page numbers are distinct from guest logical block numbers:
