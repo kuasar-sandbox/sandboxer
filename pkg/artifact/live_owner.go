@@ -340,9 +340,26 @@ func (o *LiveOwner) launchBatch(ctx context.Context, input live.Input, refs []st
 	for _, raw := range refs {
 		args = append(args, "--live-ref", raw)
 	}
-	process, err := o.storage.StartHolder(o.executable, args, inherited, os.Stderr)
+	// The child has a separate process-local socket registry. Reserve the
+	// connected capability here as well, before any child can use the stream.
+	reservations, err := live.AcquireFDs(inherited)
 	if err != nil {
 		return err
+	}
+	release := func() {
+		for _, conn := range reservations {
+			_ = conn.Close()
+		}
+	}
+	process, err := o.storage.StartHolder(o.executable, args, inherited, os.Stderr)
+	if err != nil {
+		release()
+		return err
+	}
+	if len(reservations) != 0 {
+		// Ready errors and closing the SDK handle do not prove child death.
+		// Release only after the reaper confirms the exact process has exited.
+		go func() { <-process.Done(); release() }()
 	}
 	o.mu.Lock()
 	o.processes = append(o.processes, process)

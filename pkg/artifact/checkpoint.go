@@ -75,6 +75,24 @@ type checkpointKeep struct {
 	liveEntries        map[string]map[string]bool
 }
 
+// mergeFilesAndLive preserves authenticated carrier roots across a GC replan.
+func (k *checkpointKeep) mergeFilesAndLive(previous *checkpointKeep) {
+	for name := range previous.files {
+		k.files[name] = true
+	}
+	for directory, entries := range previous.liveEntries {
+		if k.liveEntries == nil {
+			k.liveEntries = map[string]map[string]bool{}
+		}
+		if k.liveEntries[directory] == nil {
+			k.liveEntries[directory] = map[string]bool{}
+		}
+		for key := range entries {
+			k.liveEntries[directory][key] = true
+		}
+	}
+}
+
 // retain resolves the physical source BEFORE comparing basenames. Memory and
 // disk lowers are flat payload layers: their historical execution/disk configs
 // do not contribute edges. Bundle selection reads indexes, never leaf payloads.
@@ -573,12 +591,10 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 	if err != nil {
 		return err
 	}
-	// Keep the separately authenticated current-disk files from the first
-	// plan too. A concurrent root removal can defer GC once, never delete a
-	// still-live current dependency during this collection.
-	for name := range previousKeep.files {
-		k.files[name] = true
-	}
+	// Keep the separately authenticated current-disk files and Live roots
+	// from the first plan too. A concurrent root removal can defer GC once,
+	// never delete a still-live current dependency during this collection.
+	k.mergeFilesAndLive(previousKeep)
 	if busy {
 		return ErrCheckpointMemoryReadersBusy
 	}
@@ -610,20 +626,7 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 	if err != nil {
 		return err
 	}
-	for name := range refreshed.files {
-		k.files[name] = true
-	}
-	for directory, entries := range refreshed.liveEntries {
-		if k.liveEntries == nil {
-			k.liveEntries = map[string]map[string]bool{}
-		}
-		if k.liveEntries[directory] == nil {
-			k.liveEntries[directory] = map[string]bool{}
-		}
-		for key := range entries {
-			k.liveEntries[directory][key] = true
-		}
-	}
+	k.mergeFilesAndLive(refreshed)
 	if err := s.cleanupLiveCheckpoint(ctx, dir, c.SandboxID, k.liveEntries); err != nil {
 		return err
 	}
