@@ -1005,6 +1005,10 @@ func (c *Cache) run(w *cacheWorker) {
 			limit := maxWritebackPages
 			if anchor.zero {
 				limit = maxWritebackMutations
+			} else if anchor.key.cow.versions != nil {
+				// Freeze only the Data pages the v4 Store can commit in
+				// one transaction. The rest stay writable in the dirty queue.
+				limit = MaxBatchPages
 			}
 			for p := anchor; p != nil && count < limit; p = p.next {
 				if p.zero == anchor.zero {
@@ -1012,7 +1016,6 @@ func (c *Cache) run(w *cacheWorker) {
 					count++
 				}
 			}
-			// Data retains its existing 256-page workspace and transaction path.
 			// Zero uses only metadata and can fill a larger bounded batch.
 			for _, candidate := range candidates[:count] {
 				if len(batch) == limit {
@@ -1063,8 +1066,8 @@ func (c *Cache) run(w *cacheWorker) {
 			// remains healthy. Keep this Data batch frozen while completing
 			// one finite cohort of already accepted same-owner Zero mutations.
 			if err = c.repairSpacePressure(cow); err == nil {
-				// Successful prefix transactions may be replayed using these
-				// immutable Data buffers. A second pressure failure is fatal.
+				// Retry the same immutable Data after reclaiming space.
+				// A second pressure failure is fatal.
 				err = c.writeFrozen(cow, batch, pages)
 			}
 		}

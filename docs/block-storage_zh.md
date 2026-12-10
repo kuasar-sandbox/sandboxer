@@ -441,7 +441,7 @@ WRITE_ZEROES 或按内容扫描的压缩。
 重新出现。Zero 没有 4 KiB payload。Data 转 Zero 时清零旧 buffer 并归还到有界 Data 池；
 后续部分写取得已清零 buffer，保留写入范围外为零，不读取旧后端、template 或 base。
 
-每盘 worker 每批只处理一种页：最多 256 个 Data 页进入 1 MiB 工作区，
+v4 的每盘 worker 每次冻结最多 64 个 Data 页（一个 Store 事务），
 或最多 1024 个 Zero 页且不使用 payload 工作区。正常选批保留最老 eligible FIFO 锚点。
 `Store.DiscardPages` 校验有界且不重复的块集合，合并相邻范围，连同 presence 和
 retirement 更新一起移除映射。在预分配或 Data/redo 写入前精确检查已有元数据页的
@@ -450,7 +450,7 @@ redo 镜像数量，超限窗口重建为较小事务，保留原 1536 页预算
 
 只有 `Store.WritePagesForCache` 可以把耗尽的 Data 预留 ENOSPC/EDQUOT 暂缓为
 `SpacePressureError`：失败槽清理必须成功，失败事务尚未写 Data/redo，且 Store 仍
-健康；此前 64 页事务可能已经提交。Worker 保持原 Data 窗口冻结，捕获同盘当前 dirty
+健康。Worker 保持该 Data 批次冻结，捕获同盘当前 dirty
 Zero，以每批最多 1024 页完成这个有限集合，再对原 Data 窗口重试恰好一次。后到 Zero
 不能延长恢复；全程保留 active I/O 所有权及未完成的额度。Zero 失败、Data 重试失败
 或独立出现的 cache fatal 均进入既有 sticky failure。普通 `Store.WritePages` 保留
@@ -689,8 +689,9 @@ goroutine 或无界 payload 队列。块条带锁序列化前台同块访问；w
 ### 回写与 FLUSH
 
 每个可写磁盘一个 worker，拥有独立 dirty FIFO、kick 和聚合窗口。正常选批以本盘最老
-eligible 脏页为锚点，热点覆盖不移到队尾。每批限于同种类：最多 256 个 Data 页（1 MiB）
-或 1024 个 Zero 页，不填 hole 或预分配间隙。固定 1 ms 聚合窗口让低速流量推进。
+eligible 脏页为锚点，热点覆盖不移到队尾。每批限于同种类：v3 Data 最多 256 页（1 MiB），
+v4 Data 最多 64 页（256 KiB），Zero 最多 1024 页。不填 hole 或预分配间隙。
+固定 1 ms 聚合窗口让低速流量推进。
 普通写入和单盘 Drain 只唤醒本盘；共享容量/脏额度压力、全量 Drain 及 fatal 关闭唤醒所有相关 worker。
 选中的页成为冻结 writeback，仍可读取，同页写等待。v3 将冻结 Data 页直接复制到
 每文件 aligned MAP_SHARED 写工作区，在该副本上加密。v4 先将每个物理连续区间复制到
@@ -706,8 +707,8 @@ Worker 通过有界页索引收集同文件连续脏邻居，不要求到达顺�
 
 Zero 批次只写元数据，不复制或加密 payload；成功后归还总量和两级脏额度，不占 clean LRU。
 待回写 Zero 仍占额度、可能淘汰不相关 clean Data，并增加同页写等待。
-`WrittenBytes` 只计已完成的逻辑 Data，不计 Zero 或有界[空间压力恢复](#discard-and-reclamation)
-中重放的前缀。后端元数据工作仍在 Store 内串行，不相关 cache miss 仍可能等待。
+`WrittenBytes` 只计成功完成的逻辑 Data，每笔回写在有界[空间压力恢复](#discard-and-reclamation)后也只计一次。
+后端元数据工作仍在 Store 内串行，不相关 cache miss 仍可能等待。
 缓存 ACK 不承诺宿主空间可立即复用。
 
 健康且合法的 guest **FLUSH 是 no-op**，不发起回写、不等待脏页、不调用 Drain、fsync 或

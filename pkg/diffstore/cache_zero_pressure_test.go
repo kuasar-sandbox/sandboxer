@@ -45,7 +45,7 @@ func backendHasPayload(ctx context.Context, d diffBackend, block uint64) (bool, 
 }
 
 func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
-	const dataPages = maxWritebackPages
+	const dataPages = MaxBatchPages
 	const zeroPages = 2*maxWritebackMutations + 7
 	const total = dataPages + zeroPages
 	selectGate := newWorkerGate()
@@ -77,11 +77,6 @@ func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
 			return fmt.Errorf("Data batch size %d, want %d", len(pages), dataPages)
 		}
 		if attempt == 1 {
-			// A real first transaction may commit before the next reservation
-			// fails. The retry must keep and replay the entire frozen buffer set.
-			if err := base.writePages(ctx, pages[:64]); err != nil {
-				return err
-			}
 			return cachePressureError()
 		}
 		have, err := backendHasPayload(ctx, base, total-1)
@@ -116,7 +111,7 @@ func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
 		t.Fatalf("Data attempts=%d Zero batches/pages=%d/%d", dataAttempts.Load(), zeroBatches.Load(), zeroCount.Load())
 	}
 	if cache.Stats().WrittenBytes-before != dataPages*cowBlockSize {
-		t.Fatal("replayed Data prefix or Zero was counted as extra logical payload")
+		t.Fatal("retried Data or Zero was counted as extra logical payload")
 	}
 	want := make([]byte, total*cowBlockSize)
 	copy(want, bytes.Repeat([]byte{0x53}, dataPages*cowBlockSize))
