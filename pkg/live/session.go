@@ -149,6 +149,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 // an idle S stream even while its logical Source stays open, permitting E to
 // open on peers whose maximum concurrent stream setting is one.
 func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (*registration, error) {
+	refusedRetry := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -201,6 +202,15 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			err := r.openErr
 			s.mu.Unlock()
 			if err != nil {
+				// A cancelled stream can still occupy the peer's concurrency slot
+				// while its reset drains. REFUSED_STREAM guarantees this new OPEN
+				// was not processed. Retry it once on the same authenticated
+				// connection with a fresh registration; never replay other errors.
+				var streamErr http2.StreamError
+				if !refusedRetry && errors.As(err, &streamErr) && streamErr.Code == http2.ErrCodeRefusedStream {
+					refusedRetry = true
+					continue
+				}
 				return nil, err
 			}
 			continue
