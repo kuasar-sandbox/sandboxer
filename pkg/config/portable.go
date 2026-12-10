@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/util"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
@@ -912,7 +913,7 @@ func containsPortableRef(refs []string, target string) bool {
 
 func validatePortableRefList(field string, refs []string) error {
 	if len(refs) > MaxPortableLayerRefs {
-		return fmt.Errorf("portable %s exceeds %d entries", field, MaxPortableLayerRefs)
+		return fmt.Errorf("portable %s exceeds %d entries: %w", field, MaxPortableLayerRefs, layerlimit.ErrExceeded)
 	}
 	seen := make(map[string]int, len(refs))
 	for i, ref := range refs {

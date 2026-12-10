@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"gopkg.in/yaml.v3"
 )
 
@@ -37,7 +38,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if len(c.FromRefs) > MaxMemoryFromRefs {
-		return fmt.Errorf("snapshot from_refs exceeds %d entries", MaxMemoryFromRefs)
+		return fmt.Errorf("snapshot from_refs exceeds %d entries: %w", MaxMemoryFromRefs, layerlimit.ErrExceeded)
 	}
 	seen := make(map[string]int, len(c.FromRefs))
 	for i, raw := range c.FromRefs {

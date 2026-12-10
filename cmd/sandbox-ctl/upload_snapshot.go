@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 type repeatedFlag []string
@@ -91,14 +92,14 @@ func publishArtifactCmd(command string, args []string) int {
 	if loadErr != nil {
 		if *toRefLocation == "" || !errors.Is(loadErr, manifest.ErrConfigNotProvided) {
 			fmt.Fprintln(os.Stderr, loadErr)
-			return 1
+			return layerlimit.ExitStatus(err)
 		}
 		manifestCfg = nil
 	}
 	storage, err := newCLIStorage(manifestCfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	var publisher *artifact.Publisher
 	if targetName == "" {
@@ -108,12 +109,12 @@ func publishArtifactCmd(command string, args []string) int {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	configured, err := publisher.WithMode(*mode)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, errors.Join(err, publisher.Close(), storage.Close()))
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	publisher = configured
 	ctx, stopSignals := commandContext()
@@ -122,7 +123,7 @@ func publishArtifactCmd(command string, args []string) int {
 	closeErr := publisher.Close()
 	if err := errors.Join(publishErr, closeErr); err != nil {
 		fmt.Fprintln(os.Stderr, errors.Join(err, storage.Close()))
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	cleanupErr := error(nil)
 	if *deleteCheckpoint {
@@ -150,13 +151,13 @@ func publishArtifactCmd(command string, args []string) int {
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return layerlimit.ExitStatus(err)
 		}
 		return exitCode
 	}
 	if _, err := fmt.Fprintln(os.Stdout, result.Ref); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return layerlimit.ExitStatus(err)
 	}
 	return exitCode
 }

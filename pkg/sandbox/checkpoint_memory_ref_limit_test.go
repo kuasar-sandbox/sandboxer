@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
@@ -35,7 +37,7 @@ func TestCheckpointWorkingSetRefLimitBeforeHolderPreparation(t *testing.T) {
 		}
 	}()
 	save, err := prepareCheckpointMemorySave(context.Background(), req, opts, nil, runDir)
-	if save != nil || err == nil || !strings.Contains(err.Error(), "from_refs exceeds 64 entries") {
+	if save != nil || err == nil || !strings.Contains(err.Error(), "from_refs exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("working-set history overflow was not rejected: save=%v err=%v", save, err)
 	}
 	after, err := os.ReadDir(opts.checkpointDir)
@@ -70,7 +72,7 @@ func TestCheckpointMemoryRefBudget(t *testing.T) {
 			opts := checkpointMemoryRefLimitOptions(t, tc.local, tc.external)
 			parents, external, err := checkpointMemoryParents(context.Background(), opts, tc.working)
 			if tc.wantOverflow {
-				if err == nil || !strings.Contains(err.Error(), "from_refs exceeds 64 entries") {
+				if err == nil || !strings.Contains(err.Error(), "from_refs exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 					t.Fatalf("expected reference overflow, got %v", err)
 				}
 				return

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 const (
@@ -95,6 +97,12 @@ func ReadCheckpointList(r io.Reader) ([]DiffCheckpointRef, error) {
 }
 
 func CaptureError(resp Response) error {
+	switch resp.Code {
+	case layerlimit.RejectedCode:
+		return errors.Join(ErrCaptureRejected, layerlimit.ErrExceeded, errors.New(resp.Msg))
+	case layerlimit.Code:
+		return errors.Join(layerlimit.ErrExceeded, errors.New(resp.Msg))
+	}
 	if resp.Code == CheckpointUnsupportedCode ||
 		resp.Msg == "unknown type: "+TypeCheckpointSnapshotRequest ||
 		resp.Msg == "unknown type: "+TypeCheckpointExportRequest {

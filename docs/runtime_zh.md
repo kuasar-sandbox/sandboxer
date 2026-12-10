@@ -1089,3 +1089,11 @@ Benchmark分别覆盖local tarstream/Bundle create、Bundle read、sparse merge�
 [Sandbox 配置参考](configuration_zh.md) | [Sandbox 与 Snapshot 制品](artifacts_zh.md) | [Guest 内存与按需恢复](memory_zh.md) | [块存储：设备、可写状态与 Checkpoint](block-storage_zh.md) | [资源控制与 Usage 计量](resources_zh.md) | [Guest ABI：启动、应用与 Host 协议](guest-abi_zh.md) | [VMM 集成与 Cloud Hypervisor 补丁](vmm_zh.md)
 
 [组件入口](../README_zh.md) · [构建与补丁材料](../native-deps/README_zh.md)
+
+<a id="checkpoint-layer-limit-errors"></a>
+
+## Checkpoint 引用数超限错误
+
+可移植内存 `from_refs` 和磁盘父引用列表有长度上限。超限错误包装 `layerlimit.ErrExceeded`，供 `errors.Is` 判断；错误文字仅用于诊断。ctl 错误码为 `checkpoint_layer_limit_exceeded`。若捕获生命周期另外证明错误发生于提交前拒绝，则使用 `checkpoint_layer_limit_exceeded_before_commit`，解码后同时保留超限与捕获拒绝类别。不通过匹配错误文字进行分类。
+
+捕获 CLI 和离线 publish 对专用引用数超限错误返回退出码 **80**；若 ctl 结果同时证明提交前拒绝，则返回 **81**。宿主可据 81 终止尚未提交的退役 intent；仅有 80 不能证明回滚。既有已提交记录的恢复优先于这两个退出码。普通错误保持原退出状态。保留 checkpoint 名称的配额与引用列表上限是不同约束；本合同不改变捕获、合并或压平策略。运行时、CLI 与调用宿主须配套升级。

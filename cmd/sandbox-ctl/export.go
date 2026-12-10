@@ -20,6 +20,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"golang.org/x/sys/unix"
@@ -287,6 +288,22 @@ func liveExport(pathID, outDir string, upload bool, mode string, modeSet, resume
 		return 1
 	}
 	if resp.Type == ctl.TypeError {
+		if resp.Code == layerlimit.RejectedCode {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.RejectedExitCode
+		}
+		if resp.Code == layerlimit.Code {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.ExitCode
+		}
+		if resp.Code == layerlimit.RejectedCode {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.RejectedExitCode
+		}
+		if resp.Code == layerlimit.Code {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.ExitCode
+		}
 		if errors.Is(ctl.CaptureError(resp), ctl.ErrCheckpointUnsupported) {
 			fmt.Fprintln(os.Stderr, ctl.CaptureError(resp))
 			return 78
