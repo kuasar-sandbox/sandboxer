@@ -110,7 +110,7 @@ func TestCaptureQuiesceBoundary(t *testing.T) {
 					Cfg: &config.SandboxConfig{}, PortableConfig: portable,
 					EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeLocal, CheckpointDir: filepath.Join(dir, "checkpoint"),
 					CurrentRun: &artifact.CurrentRun{SandboxID: "sid", InstanceID: "instance", RunID: "run"},
-					runtime:    &Runtime{state: runtimeRunning},
+					runtime:    &Runtime{state: runtimeRunning, spec: RuntimeSpec{HolderExecutable: testHolderBinary}},
 					Reattach: func() error {
 						attempts++
 						if tc.failAttach {
