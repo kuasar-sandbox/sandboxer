@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 )
 
@@ -148,6 +149,14 @@ func snapshotCmd(args []string) int {
 		return 1
 	}
 	if resp.Type == ctl.TypeError {
+		if resp.Code == layerlimit.RejectedCode {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.RejectedExitCode
+		}
+		if resp.Code == layerlimit.Code {
+			fmt.Fprintln(os.Stderr, resp.Msg)
+			return layerlimit.ExitCode
+		}
 		fmt.Fprintf(os.Stderr, "snapshot: error from sandbox: %s\n", resp.Msg)
 		if errors.Is(ctl.CaptureError(resp), ctl.ErrCheckpointUnsupported) {
 			return 78

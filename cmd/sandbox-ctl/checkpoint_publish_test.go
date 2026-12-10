@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
@@ -115,7 +116,7 @@ func TestPublishCheckpointCleanupFailureReturns79WithUsableJSONArtifact(t *testi
 
 func TestCheckpointCaptureExitCodes(t *testing.T) {
 	for _, command := range []string{"snapshot", "export"} {
-		for _, failure := range []string{"unsupported", "older-runtime", "io"} {
+		for _, failure := range []string{"unsupported", "older-runtime", "io", "layer-limit", "layer-limit-rejected"} {
 			t.Run(command+"/"+failure, func(t *testing.T) {
 				directory, err := os.MkdirTemp("", "checkpoint-cli-")
 				if err != nil {
@@ -146,6 +147,10 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 					}
 					resp := ctl.Response{Type: ctl.TypeError, Msg: "checkpoint storage I/O failure"}
 					switch failure {
+					case "layer-limit":
+						resp.Code = layerlimit.Code
+					case "layer-limit-rejected":
+						resp.Code = layerlimit.RejectedCode
 					case "unsupported":
 						resp.Code = ctl.CheckpointUnsupportedCode
 					case "older-runtime":
@@ -166,6 +171,12 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 				want := 78
 				if failure == "io" {
 					want = 1
+				}
+				if failure == "layer-limit" {
+					want = layerlimit.ExitCode
+				}
+				if failure == "layer-limit-rejected" {
+					want = layerlimit.RejectedExitCode
 				}
 				if rc != want || stdout != "" || stderr == "" {
 					t.Fatalf("rc=%d want=%d stdout=%q stderr=%q", rc, want, stdout, stderr)

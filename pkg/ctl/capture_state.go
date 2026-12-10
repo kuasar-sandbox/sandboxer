@@ -8,6 +8,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 const HostRetirementVersion = 1
@@ -166,6 +168,11 @@ func (s *Server) admitSnapshot(c *net.UnixConn, req Request) error {
 
 func captureErrorCode(err error) string {
 	switch {
+	case errors.Is(err, layerlimit.ErrExceeded):
+		if errors.Is(err, ErrCaptureRejected) {
+			return layerlimit.RejectedCode
+		}
+		return layerlimit.Code
 	case errors.Is(err, ErrCheckpointUnsupported):
 		return CheckpointUnsupportedCode
 	case errors.Is(err, ErrMemorySavePending):
