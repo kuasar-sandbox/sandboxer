@@ -1020,7 +1020,14 @@ chain and free/garbage lists. The existing cursor field is reserved; pure GC pro
 its ID, root, epoch, predecessor/successor and visible/retained state. Slot
 descriptors record birth epoch, kind and chain linkage. The 512-page bounded
 metadata cache does not build an all-block in-memory map of every version.
-Raw and decoded pages share this budget (about 4 MiB per owner/view). Four shared
+Raw and decoded pages share this budget (about 4 MiB per owner/view).
+The active store gives internal B+ nodes a limited number of extra turns before
+eviction. This reduces index reads for scattered accesses but can slow warmup
+after a working set change. Export views use ordinary LRU. Within each write
+attempt the store validates every requested range and its boundaries before
+reusing the resulting leaf mappings. A retry starts from the current root.
+
+Four shared
 anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
 32 MiB, independently of checkpoint count; shared mappings remain safe across
 concurrent fork. XTS uses 512-byte logical sector numbers, regardless of the

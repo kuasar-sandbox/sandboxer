@@ -16,13 +16,18 @@ const MaxPresencePages = 256
 // comes from P rather than an index walk. Callers hold the Store lock. Failure
 // is reported before payload reads/writes or metadata publication.
 func (s *Store) validatePayloadRange(ctx context.Context, start, end uint64) error {
+	return s.visitPayloadRange(ctx, start, end, nil)
+}
+
+// visitPayloadRange checks the same boundaries whether or not the caller
+// needs the mappings. Do not use any reported slots until the walk succeeds.
+func (s *Store) visitPayloadRange(ctx context.Context, start, end uint64, visit func(entry)) error {
 	if s.ctrl.Root == 0 {
 		return nil
 	}
-	var scratch [MaxPresencePages]bool
 	for start < end {
 		next := min(end, start+MaxPresencePages)
-		if err := payloadRange(ctx, storeReader{s}, s.ctrl.Root, start, next, scratch[:next-start], 0, uint64(s.Size()/PageSize)-1, 0); err != nil {
+		if err := walkPayloadRange(ctx, storeReader{s}, s.ctrl.Root, start, next, visit, 0, uint64(s.Size()/PageSize)-1, 0); err != nil {
 			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 				return err
 			}
@@ -70,6 +75,12 @@ func (s *Store) activeNode(slot uint64) (node, error) {
 }
 
 func payloadRange(ctx context.Context, r pageReader, slot, start, end uint64, present []bool, lower, upper uint64, depth int) error {
+	return walkPayloadRange(ctx, r, slot, start, end, func(e entry) {
+		present[e.key-start] = true
+	}, lower, upper, depth)
+}
+
+func walkPayloadRange(ctx context.Context, r pageReader, slot, start, end uint64, visit func(entry), lower, upper uint64, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -92,7 +103,9 @@ func payloadRange(ctx context.Context, r pageReader, slot, start, end uint64, pr
 			if e.key >= end {
 				break
 			}
-			present[e.key-start] = true
+			if visit != nil {
+				visit(e)
+			}
 			continue
 		}
 		childLower := lower
@@ -102,7 +115,7 @@ func payloadRange(ctx context.Context, r pageReader, slot, start, end uint64, pr
 		if childLower >= end {
 			break
 		}
-		if err := payloadRange(ctx, r, e.slot, start, end, present, childLower, e.key, depth+1); err != nil {
+		if err := walkPayloadRange(ctx, r, e.slot, start, end, visit, childLower, e.key, depth+1); err != nil {
 			return err
 		}
 	}

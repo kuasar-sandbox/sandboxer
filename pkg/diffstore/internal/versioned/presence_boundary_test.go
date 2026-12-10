@@ -172,6 +172,20 @@ func TestPresenceRejectsHiddenMappingsAcrossSkippedBoundaries(t *testing.T) {
 			if again := s.PayloadPresence(ctx, 0, make([]bool, 1)); again != err {
 				t.Fatal("fatal owner continued serving", again)
 			}
+
+			// Use a fresh owner so the earlier sticky read failure cannot
+			// mask a write that bypasses the malformed boundary.
+			s.Close()
+			writer, err := Open(path, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			written := writer.Stats().DataWritten
+			err = writer.WritePages(ctx, []Page{{0, pageFor(0, 2)}, {hidden, pageFor(hidden, 2)}})
+			if err == nil || !errors.Is(writer.Err(), err) || writer.Stats().DataWritten != written {
+				t.Fatal("write did not reject corrupt mapping before payload I/O", err, writer.Err())
+			}
 		})
 	}
 }
