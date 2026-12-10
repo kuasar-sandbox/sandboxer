@@ -484,29 +484,22 @@ func (s *Store) writePages(ctx context.Context, pages []Page, deferSpaceFailure 
 		}
 		err := s.mutateWithReservationPolicy(ctx, func(t *transaction) error {
 			// Last write to a repeated block wins within this bounded batch.
-			index := make(map[uint64]int, len(part))
-			checked := make([]uint64, 0, len(part))
-			t.data = make([]dataWrite, 0, len(part))
+			unique := make(map[uint64][]byte, len(part))
+			order := make([]uint64, 0, len(part))
 			for _, p := range part {
-				if i, ok := index[p.Block]; ok {
-					t.data[i].data = p.Data
-					continue
+				if _, ok := unique[p.Block]; !ok {
+					order = append(order, p.Block)
 				}
-				index[p.Block] = len(t.data)
-				checked = append(checked, p.Block)
-				t.data = append(t.data, dataWrite{block: p.Block, data: p.Data})
+				unique[p.Block] = p.Data
 			}
-			// The validation walk already visits the mapped leaf entries.
-			// Remember their slots only within this attempt, before any tree
-			// change. Holes retain slot zero. Keep allocation in input order.
-			record := func(e entry) { t.data[index[e.key]].slot = e.slot }
+			checked := append([]uint64(nil), order...)
 			sort.Slice(checked, func(i, j int) bool { return checked[i] < checked[j] })
 			for i := 0; i < len(checked); {
 				j := i + 1
 				for j < len(checked) && checked[j] == checked[j-1]+1 {
 					j++
 				}
-				if err := s.visitPayloadRange(ctx, checked[i], checked[j-1]+1, record); err != nil {
+				if err := s.validatePayloadRange(ctx, checked[i], checked[j-1]+1); err != nil {
 					return err
 				}
 				i = j
@@ -514,9 +507,12 @@ func (s *Store) writePages(ctx context.Context, pages []Page, deferSpaceFailure 
 			// Reserve the batch's data slots before allocating any B+ pages. This
 			// keeps unrelated logical pages physically adjacent whenever possible.
 			var mappings []entry
-			for i := range t.data {
-				block, slot := t.data[i].block, t.data[i].slot
+			for _, block := range order {
 				if err := t.setPresence(block); err != nil {
+					return err
+				}
+				slot, err := lookup(t, t.ctrl.Root, block)
+				if err != nil {
 					return err
 				}
 				if slot != 0 {
@@ -525,6 +521,7 @@ func (s *Store) writePages(ctx context.Context, pages []Page, deferSpaceFailure 
 						return err
 					}
 					if private {
+						t.data = append(t.data, dataWrite{slot, block, unique[block]})
 						continue
 					}
 				}
@@ -532,7 +529,7 @@ func (s *Store) writePages(ctx context.Context, pages []Page, deferSpaceFailure 
 				if err != nil {
 					return err
 				}
-				t.data[i].slot = newSlot
+				t.data = append(t.data, dataWrite{newSlot, block, unique[block]})
 				if slot != 0 {
 					if err = t.retire(slot); err != nil {
 						return err
