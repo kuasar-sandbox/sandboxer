@@ -240,7 +240,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		if opts.storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
 		}
-		owner, err := opts.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, Executable: opts.HolderExecutable})
+		owner, err := opts.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(opts.HostCfg, opts.SnapshotRef), Executable: opts.HolderExecutable})
 		if err != nil {
 			return -1, err
 		}
@@ -248,6 +248,16 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 			defer owner.Close()
 		}
 		opts.storage = opts.storage.WithLiveOwner(owner)
+	}
+	if len(opts.LiveFrom) == 0 && opts.EnableCheckpoint {
+		scoped, closer, err := opts.storage.OpenCheckpointLiveAccess(ctx, filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"))
+		if err != nil {
+			return -1, err
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		opts.storage = scoped
 	}
 	if owner := opts.storage.LiveOwner(); owner != nil {
 		sandbox.RetainLiveOwner(ctx, owner, len(opts.LiveFrom) > 0)

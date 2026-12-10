@@ -331,8 +331,8 @@ func (s *checkpointMemorySave) start(opts RunOptions) error {
 				split = true
 			} else {
 				var rejected *resource.ControllerError
-				if errors.As(err, &rejected) && rejected.Reason != "resource_retry" && rejected.Reason != "session_required" {
-					if rejected.Reason != "holder_pending" || time.Now().After(registrationDeadline) {
+				if errors.As(err, &rejected) {
+					if rejected.Reason == "split_not_committed" || rejected.Reason == "holder_pending" && time.Now().After(registrationDeadline) {
 						// An explicit reply follows Split replay lookup. No uncertain
 						// transport result is treated as permission to drop the source.
 						stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)

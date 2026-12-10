@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +84,21 @@ func TestHolderMemoryBothCarriersPreserveSparseViewAndShortDescriptor(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
+				prepare := task.Prepare
+				recordsDir := filepath.Join(directory, ".holder")
+				if os.Geteuid() != 0 {
+					// An equivalent metadata publication must not rewrite its
+					// record or dispose of the sole inherited memfd on ENOSPC/
+					// permission failure. The producer drops its copy below.
+					task.Prepare = func(ctx context.Context) (fetch.Stream, holder.Metadata, error) {
+						stream, m, err := prepare(ctx)
+						if err == nil {
+							err = os.Chmod(recordsDir, 0500)
+						}
+						return stream, m, err
+					}
+					defer os.Chmod(recordsDir, 0700)
+				}
 				save := task.Save
 				entered, proceed := make(chan struct{}), make(chan struct{})
 				task.Save = func(ctx context.Context, s sparse.Source, r holder.Record) (holder.Completion, fetch.Stream, error) {
@@ -105,6 +122,14 @@ func TestHolderMemoryBothCarriersPreserveSparseViewAndShortDescriptor(t *testing
 					t.Fatal(err)
 				}
 				if err = runtime.PublishProvider(); err != nil {
+					t.Fatal(err)
+				}
+				guard, _, err := store.Protect(d.MemoryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				guard.Close()
+				if err = mem.Close(); err != nil {
 					t.Fatal(err)
 				}
 				done := make(chan error, 1)
@@ -144,6 +169,9 @@ func TestHolderMemoryBothCarriersPreserveSparseViewAndShortDescriptor(t *testing
 					}
 				}
 				check()
+				if err := os.Chmod(recordsDir, 0700); err != nil {
+					t.Fatal(err)
+				}
 				close(proceed)
 				select {
 				case err = <-done:

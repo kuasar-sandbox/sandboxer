@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -46,7 +47,7 @@ func checkLiveDigest(ref manifest.Ref, digest [32]byte, key [32]byte) error {
 	if ref.DigestScheme != "" {
 		expected, err := hex.DecodeString(ref.Digest)
 		if err != nil || !hmac.Equal(expected, actual) {
-			return fmt.Errorf("Live object %s: INTEGRITY, declared %s constraint failed", ref.Service().String(), ref.DigestScheme)
+			return fmt.Errorf("Live object %s: %w, declared %s constraint failed", ref.Service().String(), holder.ErrIntegrity, ref.DigestScheme)
 		}
 	}
 	return nil

@@ -41,6 +41,9 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 		return holder.Task{}, err
 	}
 	record.Owner = owner
+	if !record.Complete {
+		record.Provider = nil
+	}
 	open := func(ctx context.Context, raw string) (fetch.Stream, error) {
 		ref, err := manifest.ParseRef(raw)
 		if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Digest == "" {
@@ -100,11 +103,9 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 		if err != nil {
 			return holder.Completion{}, nil, err
 		}
-		local, err := open(ctx, ref)
-		if err != nil {
-			return holder.Completion{}, nil, err
-		}
-		return holder.Completion{Ref: ref}, local, nil
+		// A successful dump is final even if a subsequent local open fails.
+		// Runtime owns the separate Local validation/retry phase.
+		return holder.Completion{Ref: ref}, nil, nil
 	}
 	return task, nil
 }

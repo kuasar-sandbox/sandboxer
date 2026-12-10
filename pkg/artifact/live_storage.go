@@ -174,8 +174,10 @@ func (s *ProcessStorage) RequiredLiveSources(ctx context.Context, refs []string)
 		owner.mu.Lock()
 		id := owner.record.Aliases[name]
 		version := owner.record.Version
+		entry := owner.record.Entries[liveObjectKey(id, ref)]
+		legacy := version == 1 || entry != nil && entry.Legacy
 		owner.mu.Unlock()
-		if version == 1 {
+		if legacy {
 			stream, _, err := owner.openLegacy(ctx, ref, name)
 			if err != nil {
 				return nil, err

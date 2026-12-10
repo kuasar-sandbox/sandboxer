@@ -340,6 +340,15 @@ func (r rpcRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
 	return r.s.ReadAt(ctx, b, r.start+off)
 }
 
+// activatedOrigin permits only the first authenticated scope fill for the
+// same binding. It is shared by successful OPEN and completion/EOF recovery.
+func activatedOrigin(before, after Origin) bool {
+	if before.Kind == "live" && before.Scope == "" {
+		before.Scope = after.Scope
+	}
+	return sameOrigin(before, after)
+}
+
 // Source keeps object reader protection across the RPC-to-local handoff.
 // Closing it interrupts transport reads and never initiates a reconnect.
 type Source struct {
@@ -381,7 +390,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 			// A completed record is the authority even if its notification or
 			// the connection disappeared. Do not probe/reconnect an old owner.
 			latest, readErr := store.Read(id)
-			if readErr != nil || !latest.Complete || !sameOrigin(r.Origin, latest.Origin) {
+			if readErr != nil || !latest.Complete || latest.Deleting || !activatedOrigin(r.Origin, latest.Origin) {
 				return nil, errors.Join(err, readErr, ErrUnavailable)
 			}
 			r = latest
@@ -391,11 +400,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 			// and metadata while OPEN was pending. Bind that exact committed
 			// identity before exposing the newly verified source to callers.
 			latest, readErr := store.Read(id)
-			expected := r.Origin
-			if expected.Kind == "live" && expected.Scope == "" {
-				expected.Scope = latest.Origin.Scope
-			}
-			if readErr != nil || latest.Deleting || !sameOrigin(expected, latest.Origin) || latest.Metadata == nil || *latest.Metadata != remote.metadata {
+			if readErr != nil || latest.Deleting || !activatedOrigin(r.Origin, latest.Origin) || latest.Metadata == nil || *latest.Metadata != remote.metadata {
 				remote.Close()
 				return nil, errors.Join(readErr, ErrConflict)
 			}

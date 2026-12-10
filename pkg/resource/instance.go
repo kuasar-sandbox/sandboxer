@@ -125,6 +125,7 @@ type ClientAccount struct {
 	Phase          string          `json:"phase"`
 	Pool           string          `json:"pool"`
 	Memory         uint64          `json:"memory_quota"`
+	Cache          uint64          `json:"cache_quota,omitempty"`
 	Revision       uint64          `json:"revision"`
 	Process        ProcessIdentity `json:"process"`
 	LeasePath      string          `json:"lease_path"`
@@ -160,6 +161,9 @@ func (a ClientAccount) Validate() error {
 	}
 	if a.Role == RoleRuntime && a.Phase == PhaseRetiring && a.Memory != 0 {
 		return errors.New("resource: retiring runtime must have zero transferred balance")
+	}
+	if a.Role == RoleHolder && a.Cache != 0 || a.Phase == PhaseReleased && a.Cache != 0 {
+		return errors.New("resource: cache responsibility belongs only to an unreleased runtime")
 	}
 	if a.Role == RoleHolder {
 		if a.Phase == PhasePending && (a.SourceClientID == "" || a.SplitSource != "") {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"unicode/utf8"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
@@ -30,6 +31,9 @@ var ErrDeleting = errors.New("holder: DELETING")
 var ErrInUse = errors.New("holder: IN_USE")
 var ErrConflict = errors.New("holder: CONFLICT")
 var ErrUnavailable = errors.New("holder: UNAVAILABLE")
+var ErrNotFound = errors.New("holder: NOT_FOUND")
+var ErrIntegrity = errors.New("holder: INTEGRITY")
+var ErrRange = errors.New("holder: RANGE")
 
 type Provider struct {
 	Ref  string                    `json:"ref"`
@@ -271,10 +275,34 @@ func encodeLayouts(source sparse.Source, emit func([]byte) error) error {
 }
 
 func errorCode(err error) string {
+	var remote *live.ArtifactError
+	if errors.As(err, &remote) {
+		switch remote.Code {
+		case "NOT_FOUND", "INTEGRITY", "STALE", "RANGE", "CONFLICT", "UNAVAILABLE", "PROTOCOL":
+			return remote.Code
+		case "BUSY":
+			return "UNAVAILABLE"
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "NOT_FOUND"
+	}
+	if errors.Is(err, live.ErrNewConnection) {
+		return "UNAVAILABLE"
+	}
+	if errors.Is(err, live.ErrScopeChanged) {
+		return "STALE"
+	}
+	if errors.Is(err, live.ErrAuthentication) {
+		return "CONFLICT"
+	}
+	if errors.Is(err, live.ErrProtocol) {
+		return "PROTOCOL"
+	}
 	for _, e := range []struct {
 		err  error
 		code string
-	}{{ErrProtocol, "PROTOCOL"}, {ErrStale, "STALE"}, {ErrDeleted, "DELETED"}, {ErrDeleting, "DELETING"}, {ErrInUse, "IN_USE"}, {ErrConflict, "CONFLICT"}, {ErrUnavailable, "UNAVAILABLE"}} {
+	}{{ErrNotFound, "NOT_FOUND"}, {ErrIntegrity, "INTEGRITY"}, {ErrRange, "RANGE"}, {ErrProtocol, "PROTOCOL"}, {ErrStale, "STALE"}, {ErrDeleted, "DELETED"}, {ErrDeleting, "DELETING"}, {ErrInUse, "IN_USE"}, {ErrConflict, "CONFLICT"}, {ErrUnavailable, "UNAVAILABLE"}} {
 		if errors.Is(err, e.err) {
 			return e.code
 		}
@@ -284,6 +312,12 @@ func errorCode(err error) string {
 
 func codeError(code string) error {
 	switch code {
+	case "NOT_FOUND":
+		return ErrNotFound
+	case "INTEGRITY":
+		return ErrIntegrity
+	case "RANGE":
+		return ErrRange
 	case "PROTOCOL", "VERSION":
 		return ErrProtocol
 	case "STALE":

@@ -732,7 +732,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if r.storage.LiveOwner() != nil {
 			return fail(errors.New("Live sources already have a receiving owner"))
 		}
-		owner, err := r.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(r.baseDir, "checkpoint"), Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: r.spec.EnableCheckpoint, Inputs: r.spec.LiveFrom, Files: r.spec.LiveFiles, Refs: r.spec.LiveRefs, Executable: r.spec.HolderExecutable})
+		owner, err := r.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(r.baseDir, "checkpoint"), Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: r.spec.EnableCheckpoint, Inputs: r.spec.LiveFrom, Files: r.spec.LiveFiles, Refs: r.spec.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(cfg), Executable: r.spec.HolderExecutable})
 		if err != nil {
 			return fail(err)
 		}

@@ -106,7 +106,7 @@ func (k *checkpointKeep) retainLive(ref manifest.Ref, scope publishScope) (strin
 		}
 		path := local.Path
 		if !filepath.IsAbs(path) {
-			if record.Version == 1 {
+			if record.Version == 1 || entry.Legacy {
 				path = filepath.Join(directory, ".live", path)
 			} else {
 				path = filepath.Join(directory, path)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"os"
+	"path/filepath"
 )
 
 type LiveReconnect struct {
@@ -64,6 +66,29 @@ func ReconnectLive(ctx context.Context, groups []LiveReconnectGroup) error {
 			}
 			if len(refs) == 0 {
 				continue
+			}
+			store, err := holder.NewStore(filepath.Dir(o.directory))
+			if err != nil {
+				return err
+			}
+			for _, raw := range refs {
+				ref, err := manifest.ParseRef(raw)
+				if err != nil {
+					return err
+				}
+				r, err := store.Read(liveObjectKey(id, ref))
+				if err != nil {
+					return err
+				}
+				if r.Provider != nil && r.Provider.Peer != nil {
+					alive, err := r.Provider.Peer.Alive()
+					if err != nil {
+						return err
+					}
+					if alive {
+						return holder.ErrInUse
+					}
+				}
 			}
 			if err := o.launch(ctx, live.Input{Source: request.Source, Endpoint: request.Endpoint}, refs, map[int]*os.File{request.Endpoint.FD: request.File}); err != nil {
 				return err

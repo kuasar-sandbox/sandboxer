@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"golang.org/x/sys/unix"
@@ -223,6 +224,10 @@ func (s *Store) Update(id, owner string, change func(*Record) error) error {
 		if r.Owner != owner {
 			return ErrStale
 		}
+		original, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
 		before := r.Origin
 		var metadata *Metadata
 		if r.Metadata != nil {
@@ -240,6 +245,13 @@ func (s *Store) Update(id, owner string, change func(*Record) error) error {
 		}
 		if r.Deleting || r.Deleted || retired && !r.ExecutionRetired || metadata != nil && (r.Metadata == nil || *metadata != *r.Metadata) || complete && (!r.Complete || r.LocalRef != localRef || !bytes.Equal(r.Evidence, evidence)) {
 			return ErrConflict
+		}
+		next, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(original, next) {
+			return nil
 		}
 		return s.write(r)
 	})
@@ -306,9 +318,26 @@ func (s *Store) BindScope(id, owner, scope string) error {
 
 // Claim holds every nonblocking writer lock before changing records. It never
 // consumes an inherited Live stream while another writer owns any object.
-type Claim struct{ files []*os.File }
+type Claim struct {
+	mu    sync.Mutex
+	files map[string]*os.File
+}
 
+// Release ends one object's writer ownership after its actual I/O has drained.
+// The rest of the fixed batch keeps its independent claims.
+func (c *Claim) Release(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f := c.files[id]
+	if f == nil {
+		return nil
+	}
+	delete(c.files, id)
+	return f.Close()
+}
 func (c *Claim) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var err error
 	for _, f := range c.files {
 		err = errors.Join(err, f.Close())
@@ -320,7 +349,7 @@ func (c *Claim) Close() error {
 func (s *Store) Claim(records []Record, explicit bool) (_ *Claim, retErr error) {
 	ordered := append([]Record(nil), records...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
-	c := &Claim{}
+	c := &Claim{files: map[string]*os.File{}}
 	defer func() {
 		if retErr != nil {
 			c.Close()
@@ -340,17 +369,17 @@ func (s *Store) Claim(records []Record, explicit bool) (_ *Claim, retErr error) 
 		if err != nil {
 			return nil, err
 		}
-		c.files = append(c.files, f)
+		c.files[r.ID] = f
 	}
 	retErr = s.gate(func() error {
 		next := make([]Record, 0, len(ordered))
 		for _, r := range ordered {
 			old, err := s.Read(r.ID)
 			if err == nil {
-				if !sameOrigin(old.Origin, r.Origin) {
+				if !activatedOrigin(r.Origin, old.Origin) {
 					return ErrConflict
 				}
-				if old.Deleting && (!old.Deleted || !explicit) {
+				if old.Deleting && (!old.Deleted || !explicit || r.Origin.Kind != "live") {
 					return ErrDeleted
 				}
 				if old.Complete && !old.Deleted {

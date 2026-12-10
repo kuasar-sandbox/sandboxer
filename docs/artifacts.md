@@ -587,7 +587,20 @@ UDS/TCP sources may later start another fixed Holder for missing objects.
 SDK launchers accept the complete inventory in `artifact.LiveOptions.Refs` or
 `sandbox.LaunchSpec.LiveRefs`; an already known batch is not split into one
 process per Open. Readiness-output loss checks exact records and process identity
-before any new attempt. Creation never overwrites a deletion tombstone.
+before any new attempt. Automatic creation never overwrites a deletion tombstone.
+Launchers pass the internal `--automatic` flag, reuse completed objects and live
+providers, and recompute the missing fixed batch after a writer competition.
+A direct Live Holder invocation can explicitly recreate a fully deleted object
+under its writer lock; memfd identities cannot be reused. Independent FD source
+aliases have independent binding IDs. Known roots/disks and duplicate kernel
+sockets are checked before any FD is handed to a child.
+
+A temporary metadata-publication failure retains an already prepared source;
+equivalent metadata is checked under the owner/deletion gate without rewriting.
+A successful save is not repeated when its subsequent local open fails. Each
+completed object drains its own I/O and releases its own writer/file ownership,
+even while another object in the batch is still receiving. Completed legacy
+Live objects remain readable and collectible alongside new Holder records.
 
 Consumers use `holder.Open`, `Source.ReadAt` and `Close`, with one abstract UDS
 connection per object: `@kuasar.holder.<128-bit-instance-ID>`. The service

@@ -29,6 +29,7 @@ type LiveOptions struct {
 	Inputs                             []live.Input
 	Files                              map[int]*os.File
 	Refs                               []string
+	RequiredRefs                       []string // Already-known roots/disks that must be in the FD inventory.
 }
 type liveBinding struct {
 	ID    string `json:"id"`
@@ -48,6 +49,7 @@ type liveEntryRecord struct {
 	CompletedAt int64         `json:"completed_at,omitempty"`
 	Bytes       uint64        `json:"bytes,omitempty"`
 	Attempts    int           `json:"attempts,omitempty"`
+	Legacy      bool          `json:"-"`
 	Released    bool          `json:"released,omitempty"`
 }
 
@@ -100,13 +102,18 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 	}
 	// Validate the complete FD inventory before copying handles or consuming
 	// authentication, OPEN or any other upstream bytes.
+	if err := validateRequiredLiveRefs(opts.Inputs, opts.Refs, opts.RequiredRefs); err != nil {
+		return nil, err
+	}
 	names := map[string]bool{}
+	var fdFiles []*os.File
 	for _, input := range opts.Inputs {
 		if names[input.Source] {
 			return nil, holder.ErrConflict
 		}
 		names[input.Source] = true
 		if input.Endpoint.Network == "fd" {
+			fdFiles = append(fdFiles, opts.Files[input.Endpoint.FD])
 			count := 0
 			for _, raw := range opts.Refs {
 				ref, err := manifest.ParseRef(raw)
@@ -121,6 +128,9 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 				return nil, errors.New("Live fd input requires the complete publication liveRefs before launch; prestart sandbox-ctl holder")
 			}
 		}
+	}
+	if err := live.ValidateFDs(fdFiles); err != nil {
+		return nil, err
 	}
 	for _, raw := range opts.Refs {
 		ref, err := manifest.ParseRef(raw)
@@ -217,8 +227,99 @@ func (o *LiveOwner) refresh() error {
 	o.record = record
 	return nil
 }
+
+// launch reuses each valid object before acquiring a new fixed batch. A
+// competing writer may win after this snapshot; that loser consumed no source
+// bytes and must re-read the whole requested inventory before another attempt.
 func (o *LiveOwner) launch(ctx context.Context, input live.Input, refs []string, files map[int]*os.File) error {
-	args := []string{"--checkpoint-dir", filepath.Dir(o.directory), "--checkpoint-mode", o.mode, "--json"}
+	for {
+		missing, err := o.missingRefs(ctx, input, refs)
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			return o.refresh()
+		}
+		err = o.launchBatch(ctx, input, missing, files)
+		if !errors.Is(err, holder.ErrInUse) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+func (o *LiveOwner) missingRefs(ctx context.Context, input live.Input, refs []string) ([]string, error) {
+	store, err := holder.NewStore(filepath.Dir(o.directory))
+	if err != nil {
+		return nil, err
+	}
+	endpoint := input.Endpoint.String()
+	if input.Endpoint.Network == "fd" {
+		endpoint = "fd"
+	}
+	binding, err := store.Binding(input.Source, endpoint, liveKeyID(o.key), false)
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, raw := range refs {
+		ref, err := manifest.ParseRef(raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := store.Read(liveObjectKey(binding.ID, ref))
+		if os.IsNotExist(err) {
+			missing = append(missing, raw)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if r.Deleted {
+			return nil, holder.ErrDeleted
+		}
+		if r.Deleting {
+			return nil, holder.ErrDeleting
+		}
+		if binding.Scope == "" && r.Origin.Scope != "" {
+			binding, err = store.Binding(input.Source, endpoint, liveKeyID(o.key), false)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if r.Origin.Kind != "live" || r.Origin.Binding != binding.ID ||
+			r.Origin.Ref != ref.Service().String() ||
+			r.Origin.Scope != "" && r.Origin.Scope != binding.Scope {
+			return nil, holder.ErrConflict
+		}
+		if r.Complete {
+			local, err := o.storage.HolderLocal(store.Directory)(ctx, r)
+			if err != nil {
+				return nil, err
+			}
+			if err = local.Close(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if r.Provider != nil && r.Provider.Peer != nil {
+			alive, err := r.Provider.Peer.Alive()
+			if err != nil {
+				return nil, err
+			}
+			if alive {
+				continue
+			}
+		}
+		missing = append(missing, raw)
+	}
+	return missing, nil
+}
+func (o *LiveOwner) launchBatch(ctx context.Context, input live.Input, refs []string, files map[int]*os.File) error {
+	args := []string{"--checkpoint-dir", filepath.Dir(o.directory), "--checkpoint-mode", o.mode, "--json", "--automatic"}
 	var inherited []*os.File
 	endpoint := input.Endpoint.String()
 	if input.Endpoint.Network == "fd" {
@@ -255,7 +356,7 @@ func (o *LiveOwner) launch(ctx context.Context, input live.Input, refs []string,
 			exitErr := process.WaitExit(wait)
 			cancel()
 			if exit, ok := exitErr.(interface{ ExitCode() int }); ok && exit.ExitCode() == 3 {
-				return o.recoverLaunch(ctx, input.Source, refs, 0)
+				return holder.ErrInUse
 			}
 		}
 		return err
@@ -337,7 +438,8 @@ func (o *LiveOwner) Open(ctx context.Context, ref manifest.Ref, inherited string
 		return nil, "", os.ErrClosed
 	}
 	o.users++
-	legacy := o.record.Version == 1
+	entry := o.record.Entries[liveObjectKey(o.record.Aliases[name], ref)]
+	legacy := o.record.Version == 1 || entry != nil && entry.Legacy
 	o.mu.Unlock()
 	success := false
 	defer func() {
@@ -384,6 +486,17 @@ func (o *LiveOwner) Declare(ref manifest.Ref, inherited string) error {
 	name := inherited
 	if ref.Source != "" {
 		name = ref.Source
+	}
+	o.mu.Lock()
+	entry := o.record.Entries[liveObjectKey(o.record.Aliases[name], ref)]
+	legacy := o.record.Version == 1 || entry != nil && entry.Legacy
+	o.mu.Unlock()
+	if legacy {
+		stream, _, err := o.openLegacy(context.Background(), ref, name)
+		if err != nil {
+			return err
+		}
+		return stream.Close()
 	}
 	_, err := o.ensure(context.Background(), ref, name)
 	return err
@@ -506,6 +619,9 @@ func (o *LiveOwner) openLegacy(ctx context.Context, ref manifest.Ref, name strin
 		return nil, "", err
 	}
 	id := record.Aliases[name]
+	if id == "" && len(name) > 1 && name[0] == 'b' && record.Bindings[name[1:]] != nil {
+		id = name[1:]
+	}
 	entry := record.Entries[liveObjectKey(id, ref)]
 	if id == "" || entry == nil || entry.Released {
 		return nil, "", holder.ErrUnavailable
@@ -520,7 +636,7 @@ func (o *LiveOwner) openLegacy(ctx context.Context, ref manifest.Ref, name strin
 	if err != nil {
 		return nil, "", err
 	}
-	path, err := manifest.RefLocations(nil).ResolveFile(local, o.directory)
+	path, err := manifest.RefLocations(nil).ResolveFile(local, filepath.Join(filepath.Dir(o.directory), ".live"))
 	if err != nil {
 		return nil, "", err
 	}

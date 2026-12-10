@@ -44,11 +44,38 @@ func readLiveOwnerRecord(directory string) (liveOwnerRecord, error) {
 		return liveOwnerRecord{}, err
 	}
 	result := liveOwnerRecord{Owner: sid, Version: 2, Generation: generation, Aliases: map[string]string{}, Bindings: map[string]*liveBinding{}, Entries: map[string]*liveEntryRecord{}}
+	// Completed legacy objects remain individually addressable when this
+	// directory also contains new Holder records. New aliases cannot overwrite
+	// the canonical b<ID> identity of a retained legacy layer.
+	legacy, legacyErr := readLegacyLiveOwnerRecord(directory)
+	if legacyErr == nil {
+		if sid != "" && sid != legacy.Owner {
+			return result, holder.ErrConflict
+		}
+		result.Owner, result.Generation = legacy.Owner, legacy.Generation
+		result.KeyID = legacy.KeyID
+		for name, id := range legacy.Aliases {
+			result.Aliases[name] = id
+		}
+		for id, binding := range legacy.Bindings {
+			result.Bindings[id] = binding
+			result.Aliases["b"+id] = id
+		}
+		for id, entry := range legacy.Entries {
+			entry.Legacy = true
+			result.Entries[id] = entry
+		}
+	} else if !os.IsNotExist(legacyErr) {
+		return result, legacyErr
+	}
 	for name, b := range bindings {
 		if result.KeyID != "" && result.KeyID != b.KeyID {
 			return result, holder.ErrConflict
 		}
 		result.KeyID = b.KeyID
+		if old := result.Aliases[name]; old != "" && old != b.ID && name == "b"+old {
+			return result, holder.ErrConflict
+		}
 		result.Aliases[name] = b.ID
 		result.Aliases["b"+b.ID] = b.ID
 		result.Bindings[b.ID] = &liveBinding{ID: b.ID, Scope: b.Scope}

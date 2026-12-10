@@ -65,16 +65,33 @@ func (s *ProcessStorage) HolderLiveTasks(ctx context.Context, directory, owner, 
 		} else if err != nil {
 			return nil, nil, err
 		} else {
+			if binding.Scope == "" && r.Origin.Scope != "" {
+				binding, err = store.Binding(input.Source, endpointIdentity, liveKeyID(key), false)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 			if r.Origin.Kind != "live" || r.Origin.Binding != binding.ID || r.Origin.Ref != ref.String() || r.Origin.Scope != binding.Scope && (r.Origin.Scope != "" || r.Metadata != nil) {
 				return nil, nil, holder.ErrConflict
 			}
-			if r.Deleting {
-				return nil, nil, holder.ErrDeleted
+			if r.Deleting && !r.Deleted {
+				return nil, nil, holder.ErrDeleting
 			}
-			r.Owner = owner
+			if r.Deleted {
+				// Only Runtime.Claim may authorize explicit recreation, under
+				// all writer locks and the metadata gate.
+				r = holder.Record{Version: holder.Version, ID: id, Owner: owner, Origin: origin}
+			} else {
+				r.Owner = owner
+				if !r.Complete {
+					r.Provider = nil
+				}
+			}
 		}
 		pending = pending || !r.Complete
-		tasks = append(tasks, holder.Task{Record: r, Local: s.HolderLocal(directory), Cleanup: store.CleanupOwned, Permanent: holderLivePermanent})
+		tasks = append(tasks, holder.Task{Record: r, Local: s.HolderLocal(directory), Cleanup: store.CleanupOwned, Permanent: func(err error) bool {
+			return holderLivePermanent(err) || input.Endpoint.Network == "fd" && errors.Is(err, live.ErrNewConnection)
+		}})
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Record.ID < tasks[j].Record.ID })
 	var sources *live.SourceSet
@@ -140,6 +157,11 @@ func (s *ProcessStorage) HolderLiveTasks(ctx context.Context, directory, owner, 
 			return group.Demand(ctx, record.Origin.Ref)
 		}
 		tasks[i].Save = func(ctx context.Context, source sparse.Source, r holder.Record) (holder.Completion, fetch.Stream, error) {
+			if input.Endpoint.Network == "fd" {
+				if _, err := group.Session(ctx); err != nil {
+					return holder.Completion{}, nil, err
+				}
+			}
 			workspace, err := store.Workspace(r.ID, owner)
 			if err != nil {
 				return holder.Completion{}, nil, err

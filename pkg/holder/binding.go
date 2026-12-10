@@ -125,7 +125,7 @@ func (s *Store) Binding(alias, endpoint, keyID string, create bool) (Binding, er
 		// Aliases in this trusted directory may share one upstream binding.
 		// A separately created directory still receives a fresh identity.
 		for _, b := range index.Aliases {
-			if b.Endpoint == endpoint && b.KeyID == keyID {
+			if endpoint != "fd" && b.Endpoint == endpoint && b.KeyID == keyID {
 				result = b
 				index.Aliases[alias] = b
 				return s.writeBindings(index)
@@ -160,7 +160,7 @@ func (s *Store) BindSourceScope(id, scope string) error {
 		if err != nil {
 			return err
 		}
-		found := false
+		found, changed := false, false
 		for alias, b := range index.Aliases {
 			if b.ID != id {
 				continue
@@ -169,11 +169,15 @@ func (s *Store) BindSourceScope(id, scope string) error {
 			if b.Scope != "" && b.Scope != scope {
 				return ErrConflict
 			}
+			changed = changed || b.Scope != scope
 			b.Scope = scope
 			index.Aliases[alias] = b
 		}
 		if !found {
 			return ErrUnavailable
+		}
+		if !changed {
+			return nil
 		}
 		return s.writeBindings(index)
 	})

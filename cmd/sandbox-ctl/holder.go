@@ -40,6 +40,7 @@ func holderCmd(args []string) int {
 	ctl := fs.String("resource-ctl", "", "resource coordinator socket (managed memfd only)")
 	cid := fs.String("resource-id", "", "preallocated holder CID")
 	from := fs.String("resource-from", "", "source runtime CID; does not authorize Split")
+	automatic := fs.Bool("automatic", false, "launcher invocation: never recreate deleted objects")
 	fs.Bool("json", false, "write one ready JSON line on stdout (also the default)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -138,7 +139,7 @@ func holderCmd(args []string) int {
 			defer sources.Close()
 		}
 	}
-	runtime, err := holder.NewRuntime(store, owner, tasks, true)
+	runtime, err := holder.NewRuntime(store, owner, tasks, !*automatic)
 	if err != nil {
 		if errors.Is(err, holder.ErrInUse) {
 			return fail(3, err)
@@ -195,7 +196,9 @@ func holderCmd(args []string) int {
 	}
 	for {
 		err = runtime.PublishProvider()
-		if err == nil {
+		if err == nil || errors.Is(err, holder.ErrDeleting) || errors.Is(err, holder.ErrDeleted) {
+			// Run executes an already committed deletion without publishing a
+			// provider; managed cleanup still settles through account.Release.
 			break
 		}
 		if account == nil {

@@ -75,7 +75,7 @@ func NewRuntime(store *Store, owner string, tasks []Task, explicit bool) (_ *Run
 			return nil, ErrConflict
 		}
 		previous, err := store.Read(task.Record.ID)
-		if err == nil && !sameOrigin(previous.Origin, task.Record.Origin) {
+		if err == nil && !activatedOrigin(task.Record.Origin, previous.Origin) {
 			return nil, ErrConflict
 		}
 		if err == nil && previous.Complete && !previous.Deleting {
@@ -113,7 +113,36 @@ func NewRuntime(store *Store, owner string, tasks []Task, explicit bool) (_ *Run
 			claim.Close()
 		}
 	}()
-	r.Pending = len(records)
+	// Completion can win between the optimistic read and the nonblocking
+	// claim. Reclassify under our writer ownership before activating sources.
+	for id, object := range r.objects {
+		latest, err := store.Read(id)
+		if err != nil {
+			return nil, err
+		}
+		if !latest.Complete {
+			continue
+		}
+		local, err := object.task.Local(context.Background(), latest)
+		if err != nil {
+			return nil, err
+		}
+		valid := local.Size() == latest.Metadata.Size
+		err = local.Close()
+		if !valid {
+			return nil, ErrConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		object.cancel()
+		delete(r.objects, id)
+		if err = claim.Release(id); err != nil {
+			return nil, err
+		}
+		r.Local++
+	}
+	r.Pending = len(r.objects)
 	return r, nil
 }
 
@@ -193,13 +222,20 @@ func (o *object) initialize(done chan struct{}) {
 		stable, err = live.NewSwitchingStream(metadata.Size, metadata.PayloadSize, source)
 	}
 	if err == nil {
-		err = o.runtime.Store.Update(o.task.Record.ID, o.runtime.Owner, func(r *Record) error {
-			if r.Metadata != nil && *r.Metadata != metadata {
-				return ErrConflict
+		// Prepare has transferred ownership of the only frozen source. Retry
+		// publication in place; never close it and call Prepare on a dead FD.
+		for {
+			err = o.runtime.Store.Update(o.task.Record.ID, o.runtime.Owner, func(r *Record) error {
+				if r.Metadata != nil && *r.Metadata != metadata {
+					return ErrConflict
+				}
+				r.Metadata = &metadata
+				return nil
+			})
+			if err == nil || o.ctx.Err() != nil || !o.retry(err) {
+				break
 			}
-			r.Metadata = &metadata
-			return nil
-		})
+		}
 	}
 	o.mu.Lock()
 	if o.ctx.Err() != nil && err == nil {
@@ -273,7 +309,7 @@ func (o *object) retry(err error) bool {
 		log.Printf("holder object %s: %v", o.task.Record.ID, err)
 	}
 	_ = o.runtime.Store.Update(o.task.Record.ID, o.runtime.Owner, func(r *Record) error { r.Error = err.Error(); return nil })
-	if errors.Is(err, ErrProtocol) || errors.Is(err, ErrConflict) || o.task.Permanent != nil && o.task.Permanent(err) {
+	if errors.Is(err, ErrProtocol) || errors.Is(err, ErrConflict) || errors.Is(err, ErrStale) || errors.Is(err, ErrDeleting) || errors.Is(err, ErrDeleted) || o.task.Permanent != nil && o.task.Permanent(err) {
 		return false
 	}
 	timer := time.NewTimer(time.Second)
@@ -288,16 +324,17 @@ func (o *object) retry(err error) bool {
 func (o *object) work() {
 	defer close(o.finished)
 	defer func() {
-		if o.err != nil {
-			o.cancel()
-			o.mu.Lock()
-			o.closed = true
-			o.mu.Unlock()
-			o.changeOnce.Do(func() { close(o.changed) })
-			if o.runtime.service != nil {
-				o.runtime.service.EndObject(o.task.Record.ID)
-			}
-			o.finishSource()
+		o.cancel()
+		o.mu.Lock()
+		o.closed = true
+		o.mu.Unlock()
+		o.changeOnce.Do(func() { close(o.changed) })
+		if o.runtime.service != nil {
+			o.runtime.service.EndObject(o.task.Record.ID)
+		}
+		o.finishSource()
+		if o.runtime.claim != nil {
+			o.err = errors.Join(o.err, o.runtime.claim.Release(o.task.Record.ID))
 		}
 	}()
 	var complete *Completion
