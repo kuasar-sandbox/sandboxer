@@ -129,6 +129,7 @@ func TestCaptureStateNoWaitAndIdentity(t *testing.T) {
 
 func TestSnapshotDisconnectCancelsOnlyAdmission(t *testing.T) {
 	entered, exited := make(chan struct{}), make(chan struct{})
+	var rejected atomic.Bool
 	var captures atomic.Int64
 	s := &Server{Path: filepath.Join(t.TempDir(), "ctl.sock"),
 		SnapshotAdmissionHandler: func(ctx context.Context, _ Request) error {
@@ -137,6 +138,7 @@ func TestSnapshotDisconnectCancelsOnlyAdmission(t *testing.T) {
 			close(exited)
 			return ctx.Err()
 		},
+		SnapshotRejected: func(req Request) { rejected.Store(req.CheckpointID == "next") },
 		SnapshotHandler: func(Request) (Response, error) {
 			captures.Add(1)
 			return Response{}, nil
@@ -177,7 +179,59 @@ func TestSnapshotDisconnectCancelsOnlyAdmission(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("server retained disconnected admission")
 	}
+	if !rejected.Load() {
+		t.Error("disconnected client lost admission result")
+	}
 	if captures.Load() != 0 {
 		t.Fatal("cancelled admission started capture")
+	}
+}
+
+func TestCaptureStateCheckpointIdentity(t *testing.T) {
+	s := &Server{Path: filepath.Join(t.TempDir(), "ctl.sock"), CaptureStateHandler: func(_ context.Context, q CaptureStateQuery) (CaptureState, error) {
+		state := CaptureState{SandboxID: "sid", InstanceID: "instance", RunID: "run", CheckpointID: q.CheckpointID, RuntimeOutcome: RuntimeRecovered}
+		switch q.CheckpointID {
+		case "old-server":
+			state.CheckpointID, state.RuntimeOutcome = "", ""
+		case "another-checkpoint":
+			state.CheckpointID = "other"
+		case "another-run":
+			state.RunID = "other"
+		case "missing":
+			state.RuntimeOutcome = ""
+		case "invalid":
+			state.RuntimeOutcome = "ready"
+		case "unknown":
+			state.RuntimeOutcome = RuntimeUnknown
+		}
+		return state, nil
+	}}
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer s.Stop()
+	go s.Serve(ctx)
+	for _, id := range []string{"recovered", "unknown", "old-server", "another-checkpoint", "another-run", "missing", "invalid", "incomplete"} {
+		q := CaptureStateQuery{SandboxID: "sid", InstanceID: "instance", RunID: "run", CheckpointID: id}
+		if id == "incomplete" {
+			q.RunID = ""
+		}
+		state, err := ReadCaptureState(ctx, s.Path, q)
+		switch id {
+		case "recovered", "unknown":
+			if err != nil || state.CheckpointID != id || state.RuntimeOutcome != id {
+				t.Fatalf("%s: state=%+v err=%v", id, state, err)
+			}
+		case "old-server":
+			if !errors.Is(err, ErrCaptureStateUnsupported) {
+				t.Fatalf("old server: %v", err)
+			}
+		default:
+			if err == nil || errors.Is(err, ErrCaptureStateUnsupported) {
+				t.Fatalf("%s: malformed reply accepted or downgraded: %+v %v", id, state, err)
+			}
+		}
 	}
 }
