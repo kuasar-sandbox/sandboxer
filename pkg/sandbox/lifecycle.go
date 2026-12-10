@@ -203,7 +203,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		if storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
 		}
-		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, Executable: opts.HolderExecutable})
+		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(opts.Cfg), Executable: opts.HolderExecutable})
 		if err != nil {
 			return -1, err
 		}
