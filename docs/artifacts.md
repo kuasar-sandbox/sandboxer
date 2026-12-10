@@ -595,6 +595,15 @@ under its writer lock; memfd identities cannot be reused. Independent FD source
 aliases have independent binding IDs. Known roots/disks and duplicate kernel
 sockets are checked before any FD is handed to a child.
 
+SDK launchers carry the effective local encryption policy from
+`NewProcessStorageWithLocalAccess` into the Holder, even when it overrides
+`crypto.local` or no manifest configuration exists. The standard
+`crypto.TarStreamCodec` must use the same customer key as the storage.
+Custom in-process codecs, nil codec implementations and mismatched keys are
+rejected before frozen-memory capture or connected-FD transfer; they are never
+silently replaced with plaintext. Keys still travel only in the sealed inherited
+configuration FD.
+
 A temporary metadata-publication failure retains an already prepared source;
 equivalent metadata is checked under the owner/deletion gate without rewriting.
 A successful save is not repeated when its subsequent local open fails. Each

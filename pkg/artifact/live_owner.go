@@ -100,6 +100,9 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 	if opts.Mode != "local" && opts.Mode != "bundle" {
 		return nil, holder.ErrProtocol
 	}
+	if err := s.ValidateHolderStorage(); err != nil {
+		return nil, err
+	}
 	// Validate the complete FD inventory before copying handles or consuming
 	// authentication, OPEN or any other upstream bytes.
 	if err := validateRequiredLiveRefs(opts.Inputs, opts.Refs, opts.RequiredRefs); err != nil {

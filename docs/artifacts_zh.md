@@ -506,6 +506,12 @@ Holder。SDK 启动器通过 `artifact.LiveOptions.Refs` 或 `sandbox.LaunchSpec
 独立 FD 来源别名使用独立绑定 ID。向子进程交出 FD 前，校验已知根/磁盘引用是否齐全，
 并按内核 socket 身份拒绝重复连接。
 
+SDK 启动器会把 `NewProcessStorageWithLocalAccess` 实际生效的本地加密策略传给
+Holder，即使它覆盖了 `crypto.local`，或没有 Manifest 配置。
+标准 `crypto.TarStreamCodec` 须与存储使用同一把 customer key。
+自定义进程内 codec、nil codec 实现及密钥不匹配，会在冻结内存捕获或已连接 FD
+交接前被拒绝，不会静默退回明文。密钥仍只通过密封的继承配置 FD 传递。
+
 元数据发布遇到临时错误时，保留已准备好的来源；在 owner/删除闸门内确认元数据相同
 后跳过重写。成功保存后，本地打开失败不重复转储。每个已完成对象分别等待自身 I/O
 排空并释放写锁和文件占用，不等待同批其他对象接收完成。旧版已完成 Live 对象与新

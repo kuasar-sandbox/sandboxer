@@ -96,6 +96,19 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err != nil {
 		return nil, fmt.Errorf("snapshot holder executable: %w", err)
 	}
+	// Reject an SDK codec the child cannot reproduce before retaining the only
+	// frozen source or publishing its capture record.
+	storage := opts.checkpointStorage
+	if storage == nil {
+		storage, err = artifact.NewProcessStorageWithLocalAccess(opts.ManifestCfg, opts.CustomerKeyFn, opts.LocalCodec, opts.LocalRequired)
+		if err != nil {
+			return nil, err
+		}
+		defer storage.Close()
+	}
+	if err = storage.ValidateHolderStorage(); err != nil {
+		return nil, err
+	}
 	// Validate the original writer and key policy before freezing or launching.
 	newSink, err := checkpointMemorySink(ctx, opts)
 	if err != nil {

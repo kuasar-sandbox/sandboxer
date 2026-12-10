@@ -15,6 +15,7 @@ import (
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
@@ -28,8 +29,19 @@ import (
 // require a final payload before the initial checkpoint is readable.
 func TestCheckpointMemorySaveFormats(t *testing.T) {
 	binary := testHolderBinary
-	for _, mode := range []string{ctl.SnapshotModeLocal, ctl.SnapshotModeBundle} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode                    string
+		encrypted, required, noConfig bool
+	}{
+		{name: "local", mode: ctl.SnapshotModeLocal},
+		{name: "bundle", mode: ctl.SnapshotModeBundle},
+		{name: "local-sdk-required-manifest-off", mode: ctl.SnapshotModeLocal, encrypted: true, required: true},
+		{name: "local-sdk-required-no-manifest", mode: ctl.SnapshotModeLocal, encrypted: true, required: true, noConfig: true},
+		{name: "local-sdk-auto-manifest-off", mode: ctl.SnapshotModeLocal, encrypted: true},
+		{name: "bundle-sdk-required-manifest-off", mode: ctl.SnapshotModeBundle, encrypted: true, required: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			directory := t.TempDir()
@@ -44,6 +56,9 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			defer m.Close()
 			copy(m.Bytes(), bytes.Repeat([]byte{0x63}, 3*4096))
 			cfg := &manifest.Config{Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}}, Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
+			if tc.noConfig {
+				cfg = nil
+			}
 			key := [32]byte{0x31, 0x72}
 			resolverClosed := false
 			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{spec: RuntimeSpec{HolderExecutable: binary}}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
@@ -53,6 +68,13 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 					}
 					return key, nil
 				},
+			}
+			if tc.encrypted {
+				opts.LocalCodec, err = manifestcrypto.NewTarStreamCodec(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.LocalRequired = tc.required
 			}
 			save, err := prepareCheckpointMemorySave(ctx, ctl.Request{CheckpointID: "first"}, opts, m, runDir)
 			if err != nil || save == nil {
@@ -86,7 +108,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				return artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), ref, cfg, func() ([32]byte, error) { return key, nil }, nil, nil, false)
+				return artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), ref, cfg, func() ([32]byte, error) { return key, nil }, nil, opts.LocalCodec, opts.LocalRequired)
 			}
 			// Absorb already returns a fully readable local carrier, including
 			// for Bundle. The holder record therefore never stores a bare key.
@@ -158,6 +180,18 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			if (mode == ctl.SnapshotModeBundle) != (ref.DigestScheme == "manifest" && filepath.Ext(ref.Path) == ".bundle") {
 				t.Fatalf("encoding ignored: %s", r.LocalRef)
 			}
+			if tc.encrypted && mode == ctl.SnapshotModeLocal {
+				// Inspect encryption even without a digest hint in the ref.
+				plainRef := ref
+				plainRef.DigestScheme, plainRef.Digest = "", ""
+				plain, err := artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), plainRef, cfg, func() ([32]byte, error) { return key, nil }, nil, nil, false)
+				if plain != nil {
+					plain.Close()
+				}
+				if !errors.Is(err, tarstream.ErrCodecRequired) {
+					t.Fatalf("plaintext holder payload: %v", err)
+				}
+			}
 			fresh, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
 			if err != nil {
 				t.Fatal(err)
@@ -191,6 +225,37 @@ func TestCheckpointMemoryRejectsUnsupportedRetentionBeforeCapture(t *testing.T) 
 			tc.adjust(h, &req)
 			if _, err := h.handleContext(context.Background(), req, "", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err=%v want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// A custom in-process codec and a different customer key cannot cross the
+// executable boundary. Reject both before touching a memfd or publishing state.
+type unsupportedHolderCodec struct{ tarstream.Codec }
+
+func TestCheckpointMemoryRejectsUnlaunchableCodecBeforeCapture(t *testing.T) {
+	key := [32]byte{1}
+	standard, _ := manifestcrypto.NewTarStreamCodec(key)
+	wrong, _ := manifestcrypto.NewTarStreamCodec([32]byte{2})
+	for _, tc := range []struct {
+		name  string
+		codec tarstream.Codec
+		want  string
+	}{
+		{"custom", unsupportedHolderCodec{standard}, "cannot be reconstructed"},
+		{"wrong-key", wrong, "does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeLocal, runtime: &Runtime{spec: RuntimeSpec{HolderExecutable: testHolderBinary}}, SandboxID: "sid", checkpointDir: directory, LocalCodec: tc.codec, LocalRequired: true, CustomerKeyFn: func() ([32]byte, error) { return key, nil }}
+			save, err := prepareCheckpointMemorySave(context.Background(), ctl.Request{CheckpointID: "rejected"}, opts, nil, "")
+			if save != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("invalid holder codec reached capture: %v %v", save, err)
+			}
+			entries, err := os.ReadDir(directory)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("rejected capture published state: %v %v", entries, err)
 			}
 		})
 	}
