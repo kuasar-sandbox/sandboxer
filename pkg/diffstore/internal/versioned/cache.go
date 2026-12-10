@@ -13,7 +13,24 @@ type pageCache struct {
 	entries  map[uint64]*list.Element
 }
 
-func newCache(n int) *pageCache { return &pageCache{n, list.New(), make(map[uint64]*list.Element, n)} }
+const (
+	cachePages          = 512
+	maxActiveCachePages = (256 << 20) / PageSize
+)
+
+func newCache(n int) *pageCache {
+	return &pageCache{n, list.New(), make(map[uint64]*list.Element, min(n, cachePages))}
+}
+
+func activeCachePages(logicalSize int64) int {
+	// A dense DIFF needs one descriptor page per slot group and one leaf
+	// per roughly half-full node. Allow for both, including internal nodes
+	// and presence pages. Sparse disks populate the cache on demand.
+	blocks := int(logicalSize / PageSize)
+	pages := (blocks + slotsPerGroup - 1) / slotsPerGroup
+	pages += (blocks + maxEntries/2 - 1) / (maxEntries / 2)
+	return min(cachePages+pages, maxActiveCachePages)
+}
 func (c *pageCache) get(page uint64) ([]byte, bool) {
 	e, ok := c.entries[page]
 	if !ok {

@@ -37,7 +37,6 @@ const (
 	slotAreaPage   = 2048
 	slotsPerGroup  = 128
 	descriptorSize = 24
-	cachePages     = 512
 )
 
 type header struct {
@@ -338,7 +337,7 @@ func create(path string, o Options, asynchronous bool, beforeIO func(string) err
 	info, _, _ := parseHeader(h, nil, true)
 	s := &Store{presence: make([]byte, presence.Bytes(info.LogicalSize)), file: f, lock: lock,
 		lockPath: lockPath, info: info, cipher: xc, ctrl: control{Next: 1, Epoch: 1},
-		cache: newCache(cachePages), initDone: make(chan struct{}), beforeIO: beforeIO}
+		cache: newCache(activeCachePages(info.LogicalSize)), initDone: make(chan struct{}), beforeIO: beforeIO}
 	initialize := func() {
 		err := s.initialize(h)
 		clear(h)
@@ -466,7 +465,11 @@ func openStore(path string, o Options, metadata bool) (*Store, error) {
 	if ctrl.Next == 0 || ctrl.Epoch == 0 {
 		return fail(fmt.Errorf("diffstore: invalid control generation"))
 	}
-	s := &Store{file: f, lock: lock, lockPath: lockPath, info: info, cipher: xc, ctrl: ctrl, cache: newCache(cachePages), metadataOnly: metadata}
+	pages := cachePages
+	if !metadata {
+		pages = activeCachePages(info.LogicalSize)
+	}
+	s := &Store{file: f, lock: lock, lockPath: lockPath, info: info, cipher: xc, ctrl: ctrl, cache: newCache(pages), metadataOnly: metadata}
 	s.presence, err = loadPresence(s.readPage, info.LogicalSize)
 	if err != nil {
 		return fail(err)

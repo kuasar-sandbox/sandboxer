@@ -121,6 +121,45 @@ func TestCheckpointCOWDenseColdAndHotRead(t *testing.T) {
 	}
 }
 
+func TestCheckpointCOWColdReadAcrossDirtyDataAndZero(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprint(encrypted), func(t *testing.T) {
+			const pages = 8
+			gate := newWorkerGate()
+			defer gate.open()
+			cache := testCache(t, 4, 3, cacheHooks{beforeWrite: func([]*cachePage) error { gate.wait(); return nil }})
+			cow := checkpointCOW(t, filepath.Join(t.TempDir(), "active.diff"), nil, pages*cowBlockSize, encrypted, WithCache(cache))
+			want := patternedBytes(pages * cowBlockSize)
+			seedUpper(t, cow, 0, want)
+			backend := cow.diff.(*checkpointDiff)
+
+			// Leave one clean hit, one frozen Data and one queued Zero between
+			// cold runs. The backing store still holds the old bytes for both.
+			checkRead(t, cow, 2, want[2*cowBlockSize:3*cowBlockSize])
+			writePage(t, cow, 1, 0xb7)
+			awaitSignal(t, gate.entered)
+			if err := cow.Discard(5*cowBlockSize, cowBlockSize); err != nil {
+				t.Fatal(err)
+			}
+			copy(want[cowBlockSize:2*cowBlockSize], bytes.Repeat([]byte{0xb7}, cowBlockSize))
+			clear(want[5*cowBlockSize : 6*cowBlockSize])
+
+			before := backend.store.Stats().DataRead
+			got := make([]byte, len(want))
+			if n, err := cow.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, want) {
+				t.Fatal("mixed read lost cached or persisted bytes", n, err)
+			}
+			if read := backend.store.Stats().DataRead - before; read != (pages-3)*cowBlockSize {
+				t.Fatalf("mixed read fetched %d bytes, want %d", read, (pages-3)*cowBlockSize)
+			}
+			gate.open()
+			if err := cow.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // Race coverage: active writes and retained-view readers share COW versions.
 func TestRaceCheckpointCOWDenseConcurrentReadWriteRetainsVersion(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {

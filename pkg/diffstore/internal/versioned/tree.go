@@ -563,6 +563,43 @@ func (s *Store) ReadAt(p []byte, off int64) (int, error) {
 	if err := s.healthy(context.Background()); err != nil {
 		return 0, err
 	}
+	return s.readAtLocked(p, off)
+}
+
+// ReadUncachedPages fills aligned misses from one active root under one lock.
+// The caller has already copied the skipped pages from its foreground cache.
+func (s *Store) ReadUncachedPages(ctx context.Context, p []byte, off int64, skip []bool) (int, error) {
+	if off < 0 || off%PageSize != 0 || len(skip) > MaxPresencePages ||
+		len(p) != len(skip)*PageSize || off > s.Size()-int64(len(p)) {
+		return 0, fmt.Errorf("diffstore: invalid uncached read range")
+	}
+	if err := WaitInitialized(s, ctx); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.healthy(ctx); err != nil {
+		return 0, err
+	}
+	for i := 0; i < len(skip); {
+		if skip[i] {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(skip) && !skip[j] {
+			j++
+		}
+		start, end := i*PageSize, j*PageSize
+		if _, err := s.readAtLocked(p[start:end], off+int64(start)); err != nil {
+			return start, err
+		}
+		i = j
+	}
+	return len(p), nil
+}
+
+func (s *Store) readAtLocked(p []byte, off int64) (int, error) {
 	if s.metadataOnly {
 		return 0, fmt.Errorf("diffstore: metadata-only handle cannot read payload")
 	}

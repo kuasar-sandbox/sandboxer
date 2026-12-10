@@ -48,6 +48,31 @@ func denseReadFixture(t *testing.T, pages int, key *[32]byte) (*Store, []byte) {
 	return s, want
 }
 
+func TestReadUncachedPagesReturnsCompletedPrefix(t *testing.T) {
+	s, want := denseReadFixture(t, 4, nil)
+	injected := errors.New("injected payload read failure")
+	calls := 0
+	s.mu.Lock()
+	s.preadData = func(fd int, b []byte, off int64) (int, error) {
+		calls++
+		if calls == 2 {
+			return 0, injected
+		}
+		return unix.Pread(fd, b, off)
+	}
+	s.mu.Unlock()
+	got := make([]byte, len(want))
+	cached := bytes.Repeat([]byte{0x77}, PageSize)
+	copy(got[PageSize:], cached)
+	n, err := s.ReadUncachedPages(ctx, got, 0, []bool{false, true, false, false})
+	if n != 2*PageSize || !errors.Is(err, injected) || !errors.Is(s.Err(), injected) {
+		t.Fatalf("masked read: %d bytes, error %v, store error %v", n, err, s.Err())
+	}
+	if !bytes.Equal(got[:PageSize], want[:PageSize]) || !bytes.Equal(got[PageSize:n], cached) {
+		t.Fatal("masked read damaged its completed prefix")
+	}
+}
+
 func TestActiveReadBatchesPhysicalRuns(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("encrypted=%v", encrypted), func(t *testing.T) {
