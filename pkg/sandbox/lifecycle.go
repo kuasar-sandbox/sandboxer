@@ -1328,6 +1328,24 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 		cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
 }
 
+// quiesceForCapture applies the same transport barrier to disk and memory
+// captures. Before dispatch the original MUX and admitted sessions still
+// belong to the live VM. After dispatch even a lost response requires recovery.
+func quiesceForCapture(ctx context.Context, client *guestlink.HostClient, skipDropCaches bool, forwarder *Forwarder) (result proto.DropCachesResult, recoveryRequired bool, err error) {
+	result, err = guestlink.SendQuiesceContext(ctx, client, skipDropCaches)
+	if guestlink.QuiesceNotSent(err) {
+		return result, false, err
+	}
+	if forwarder != nil {
+		if err != nil {
+			forwarder.AbortAndDrain()
+		} else {
+			forwarder.Drain()
+		}
+	}
+	return result, true, err
+}
+
 func handleExportRequest(
 	ctx context.Context,
 	req ctl.Request,
@@ -1605,14 +1623,9 @@ func handleExportRequest(
 		}
 	}
 	recoveryTerminated := false
-	forwarderNeedsAbort := false
 	if forwarder != nil {
 		forwarder.Pause()
-		forwarderNeedsAbort = true
 		defer func() {
-			if forwarderNeedsAbort {
-				forwarder.AbortAndDrain()
-			}
 			if !recoveryTerminated && !isTerminalCaptureError(err) && (err != nil || req.ResumeAfter) {
 				forwarder.Resume()
 			}
@@ -1661,18 +1674,10 @@ func handleExportRequest(
 		guestRecoveryRequired = false
 		return nil
 	}
-	guestRecoveryRequired = true
-	if _, quiesceErr := guestlink.SendQuiesceContext(ctx, client, true); quiesceErr != nil {
-		if forwarderNeedsAbort {
-			forwarder.AbortAndDrain()
-			forwarderNeedsAbort = false
-		}
+	_, guestRecoveryRequired, quiesceErr := quiesceForCapture(ctx, client, true, forwarder)
+	if quiesceErr != nil {
 		recoveryErr := failRecovery(reattach("failed quiesce"))
 		return ctl.Response{}, errors.Join(fmt.Errorf("export quiesce: %w", quiesceErr), recoveryErr)
-	}
-	if forwarder != nil {
-		forwarder.Drain()
-		forwarderNeedsAbort = false
 	}
 	sinkOpen = false // snapshot.Export owns and closes the sink on every path.
 	out, err := snapshot.Export(ctx, snapshot.ExportSources{
@@ -2086,9 +2091,8 @@ func handleSnapshotRequest(
 	// graceful MUX_CLOSE handshake on the stdio MUX (the host's mux.Session
 	// auto-replies MUX_CLOSE_ACK), then replies `quiesced`. quiesced ⇒
 	// the MUX is closed + the app is blocked + the guest is in a clean
-	// state — safe to /vm.pause via snapshot.Take. Quiesce failure aborts
-	// this snapshot rather than capturing a half-open MUX; sandbox keeps
-	// running.
+	// state — safe to /vm.pause via snapshot.Take. Failure after dispatch
+	// requires reattachment before we can serve the original VM again.
 	//
 	// On the --resume path, snapshot.Take resumes CH but the MUX stays
 	// closed; reattachMUX (below, after Take) `attach`es a fresh one so the
@@ -2100,14 +2104,9 @@ func handleSnapshotRequest(
 	// reverse-channel close; after `quiesced`, Drain joins the host handlers so
 	// no teardown can race /vm.pause. Resume mirrors the pinger: stay paused only
 	// on the success + destroy path.
-	forwarderNeedsAbort := false
 	if forwarder != nil {
 		forwarder.Pause()
-		forwarderNeedsAbort = true
 		defer func() {
-			if forwarderNeedsAbort {
-				forwarder.AbortAndDrain()
-			}
 			if recoveryTerminated {
 				return
 			}
@@ -2142,20 +2141,11 @@ func handleSnapshotRequest(
 	if pinger != nil && pinger.Client != nil {
 		client = pinger.Client
 	}
-	guestRecoveryRequired = true
-	result, qerr := guestlink.SendQuiesceContext(ctx, client, !dropCaches)
+	result, guestRecoveryRequired, qerr := quiesceForCapture(ctx, client, !dropCaches, forwarder)
 	if qerr != nil {
-		if forwarderNeedsAbort {
-			forwarder.AbortAndDrain()
-			forwarderNeedsAbort = false
-		}
 		operationErr := fmt.Errorf("quiesce: %w", qerr)
 		logf("quiesce: %v (aborting snapshot)", operationErr)
 		return ctl.Response{}, errors.Join(operationErr, failRecovery(reattachRunningGuest("failed quiesce")))
-	}
-	if forwarder != nil {
-		forwarder.Drain()
-		forwarderNeedsAbort = false
 	}
 	dropCachesResult = result
 	guestQuiesced = true
