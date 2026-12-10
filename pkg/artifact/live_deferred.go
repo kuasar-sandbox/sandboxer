@@ -3,131 +3,15 @@ package artifact
 import (
 	"context"
 	"errors"
-	"io"
-	"math"
-	"sync"
-	"time"
-
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"io"
+	"math"
+	"sync"
 )
-
-// Declare retains a known cold layer without waiting for its REGISTER/layout.
-// A foreground Open promotes the same entry immediately, independently of the
-// bounded metadata and receive queues. Descriptor discovery retains its scope.
-func (o *LiveOwner) Declare(ref manifest.Ref, inherited string) error {
-	name := ref.Source
-	if name == "" {
-		name = inherited
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.closed || o.closing {
-		return io.ErrClosedPipe
-	}
-	o.jobs.Add(1)
-	defer o.jobs.Done()
-	id := o.record.Aliases[name]
-	if ref.Scheme != manifest.RefSchemeLive || id == "" {
-		return errors.New("Live cold layer has no exact source binding: " + name)
-	}
-	key := liveObjectKey(id, ref)
-	saved := o.record.Entries[key]
-	if saved != nil {
-		if saved.Released {
-			return errors.New("Live cold layer dependency was released")
-		}
-		if saved.Received != nil {
-			if err := VerifyLiveReuse(*saved.Received, ref, o.key); err != nil {
-				return err
-			}
-		} else if saved.Input != ref.Service().String() {
-			return errors.New("Live cold layer constraint differs from retained binding")
-		}
-	} else {
-		if o.sealed || o.sealDone != nil || o.readOnly {
-			return errors.New("Live cold layer is outside the retained closure")
-		}
-		saved = &liveEntryRecord{Binding: id, Input: ref.Service().String(), Source: name, QueuedAt: time.Now().UnixNano()}
-		o.record.Entries[key] = saved
-		if err := o.saveLocked(); err != nil {
-			delete(o.record.Entries, key)
-			return err
-		}
-	}
-	if o.closed || o.closing {
-		return io.ErrClosedPipe
-	}
-	if o.entries[key] != nil || o.readOnly {
-		return nil
-	}
-	entry := &liveEntry{ready: make(chan struct{}), done: make(chan struct{}), demand: make(chan struct{})}
-	o.entries[key] = entry
-	o.jobs.Add(1)
-	go func() {
-		defer o.jobs.Done()
-		select {
-		case o.metadataWorkers <- struct{}{}:
-			defer func() { <-o.metadataWorkers }()
-		case <-o.jobCtx.Done():
-			o.mu.Lock()
-			if !entry.started {
-				entry.started, entry.err = true, o.jobCtx.Err()
-				close(entry.ready)
-				close(entry.done)
-			}
-			o.mu.Unlock()
-			return
-		}
-		o.mu.Lock()
-		if entry.started {
-			o.mu.Unlock()
-			return
-		}
-		entry.started = true
-		o.jobs.Add(1)
-		o.mu.Unlock()
-		go o.openEntry(key, id, name, ref.Service(), entry)
-		<-entry.ready
-	}()
-	return nil
-}
-
-// A demand joins the same coalesced registration, so it promotes queued layout
-// without waiting for a metadata worker or creating another receiving writer.
-func openLiveEntry(ctx context.Context, group *live.Group, ref string, demand <-chan struct{}) (*live.RemoteSource, error) {
-	if demand == nil {
-		return group.Open(ctx, ref, false)
-	}
-	select {
-	case <-demand:
-		return group.Open(ctx, ref, false)
-	default:
-	}
-	background, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type result struct {
-		source *live.RemoteSource
-		err    error
-	}
-	done := make(chan result, 1)
-	go func() { source, err := group.Open(background, ref, true); done <- result{source, err} }()
-	select {
-	case opened := <-done:
-		return opened.source, opened.err
-	case <-demand:
-		source, err := group.Open(ctx, ref, false)
-		cancel()
-		opened := <-done
-		if opened.source != nil {
-			opened.source.Close()
-		}
-		return source, err
-	}
-}
 
 type deferredLiveDiskKey struct{}
 

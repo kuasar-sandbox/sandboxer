@@ -15,11 +15,13 @@ import (
 )
 
 type reservationServer struct {
-	sock     string
-	listener net.Listener
-	requests chan resource.Message
-	handler  func(resource.Message) (*resource.Message, bool)
-	done     chan struct{}
+	sock      string
+	listener  net.Listener
+	requests  chan resource.Message
+	handler   func(resource.Message) (*resource.Message, bool)
+	done      chan struct{}
+	accountMu sync.Mutex
+	accounts  map[string]resource.ClientAccount
 }
 
 func startReservationServer(t *testing.T, handler func(resource.Message) (*resource.Message, bool)) *reservationServer {
@@ -31,7 +33,7 @@ func startReservationServer(t *testing.T, handler func(resource.Message) (*resou
 	}
 	s := &reservationServer{
 		sock: sock, listener: listener, requests: make(chan resource.Message, 64),
-		handler: handler, done: make(chan struct{}),
+		handler: handler, done: make(chan struct{}), accounts: map[string]resource.ClientAccount{},
 	}
 	go func() {
 		defer close(s.done)
@@ -55,7 +57,7 @@ func startReservationServer(t *testing.T, handler func(resource.Message) (*resou
 					case s.requests <- *req:
 					default:
 					}
-					resp, closeWithoutReply := s.handler(*req)
+					resp, closeWithoutReply := s.respond(*req)
 					if closeWithoutReply {
 						return
 					}
@@ -428,4 +430,48 @@ func TestControllerHooksReleaseCancelsReconnect(t *testing.T) {
 	if !errors.Is(ctx.Err(), context.Canceled) {
 		t.Fatalf("context = %v, want canceled", ctx.Err())
 	}
+}
+
+// The reservation fixture implements the exact CID cleanup handshake while
+// each test keeps control of admission, sync, cache and failure responses.
+func (s *reservationServer) respond(req resource.Message) (*resource.Message, bool) {
+	if resource.ValidClientID(req.ClientID) && req.Type == resource.TypeRegister {
+		s.accountMu.Lock()
+		a, ok := s.accounts[req.ClientID]
+		s.accountMu.Unlock()
+		if !ok {
+			return &resource.Message{Type: resource.TypeError, Msg: "unknown CID"}, false
+		}
+		return &resource.Message{Type: resource.TypeAck, Token: req.ClientID + "-reconnected", Account: &a, ClientFeatures: []string{resource.FeatureClientInstances}}, false
+	}
+	response, drop := s.handler(req)
+	if !resource.ValidClientID(req.ClientID) || response == nil {
+		return response, drop
+	}
+	s.accountMu.Lock()
+	defer s.accountMu.Unlock()
+	a, ok := s.accounts[req.ClientID]
+	if req.Type == resource.TypeAdmit && response.Status == resource.StatusAdmitted {
+		lease, err := resource.ReadLease(resource.InstanceLeasePath(s.sock, req.ClientID))
+		if err != nil {
+			return &resource.Message{Type: resource.TypeError, Msg: err.Error()}, false
+		}
+		a = resource.ClientAccount{ClientID: req.ClientID, SandboxID: req.SandboxID, Role: resource.RoleRuntime, Phase: resource.PhaseActive, Pool: "default", Memory: response.GrantedInitialAlloc, Revision: 1, Process: lease.Process, LeasePath: lease.Path(), CgroupPath: lease.CgroupPath}
+		ok = true
+	}
+	if ok {
+		if response.NewAllocatable != 0 && response.NewAllocatable != a.Memory {
+			a.Memory = response.NewAllocatable
+			a.Revision++
+		}
+		if req.Type == resource.TypeRelease && response.Type == resource.TypeAck {
+			a.Memory = 0
+			a.Phase = resource.PhaseReleased
+			a.Revision++
+		}
+		s.accounts[req.ClientID] = a
+		response.Account = &a
+		response.ClientFeatures = append(response.ClientFeatures, resource.FeatureClientInstances)
+	}
+	return response, drop
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -247,7 +248,20 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	access := baseAccess
 	if len(inputs) != 0 {
 		directory := filepath.Join(r.checkpointOwner.Directory, ".live", "binds", req.AttemptID)
-		owner, err := baseAccess.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: directory, Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: true, Inputs: inputs, Files: borrowed})
+		var refs []string
+		for _, raw := range append([]string{req.Disk.Base}, req.Disk.BaseFromRefs...) {
+			ref, parseErr := manifest.ParseRef(raw)
+			if parseErr != nil || ref.Scheme != manifest.RefSchemeLive {
+				continue
+			}
+			for _, input := range inputs {
+				if ref.Source == input.Source {
+					refs = append(refs, raw)
+					break
+				}
+			}
+		}
+		owner, err := baseAccess.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: directory, Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: true, Inputs: inputs, Files: borrowed, Refs: refs, Executable: r.spec.HolderExecutable})
 		if err != nil {
 			return err
 		}

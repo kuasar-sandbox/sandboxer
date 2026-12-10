@@ -25,17 +25,12 @@ import (
 // session. CgroupPath is used only for host memory.current diagnostics; all
 // cgroup and balloon control remains sandbox-local outside ControllerHooks.
 type ControllerHookOptions struct {
+	ClientID   string
 	SocketPath string
 	CgroupPath string
 	SandboxID  string
 	Context    context.Context
 	Logf       func(string, ...any)
-	// Retained is a local inventory hint. The controller resolves the entire
-	// SID account independently of this runtime's selected restore graph.
-	Retained *resource.CaptureRetention
-	// CheckpointAccount queries the node inventory even if the local capture
-	// set is empty, since an account header can outlive its last R.
-	CheckpointAccount bool
 }
 
 // ControllerHooks is a reservation adapter. It deliberately knows nothing
@@ -56,7 +51,11 @@ type ControllerHooks struct {
 	controllerCgroupPath     string
 	controllerSocketIdentity string
 
+	instanceSupported    bool
+	budgetFrozen         bool
+	instancePhase        string
 	admitted             bool
+	admitStarted         bool
 	settled              bool
 	connected            bool
 	reservationBytes     uint64
@@ -73,14 +72,7 @@ type ControllerHooks struct {
 	released             bool
 	releaseDone          chan struct{}
 	ordinaryReleased     bool
-	abortRetries         map[resource.CaptureRetention]bool
-	retainedSupported    bool
 	deferredVMMSupported bool
-	retention            *resource.CaptureRetention
-	retentionPrepared    bool
-	retentionHolder      bool
-	leaseCandidate       string
-	handoffID            string
 
 	lifetimeCtx    context.Context
 	cancelLifetime context.CancelFunc
@@ -164,7 +156,7 @@ func NewControllerHooks(opts ControllerHookOptions, cfg *config.SandboxConfig) (
 		return nil, err
 	}
 	h.cacheMaximum = cacheMax
-	cacheFeatures := []string{resource.FeatureStateSyncV1, resource.FeatureRetainedMemoryV2, resource.FeatureDeferredVMMExit}
+	cacheFeatures := []string{resource.FeatureStateSyncV1, resource.FeatureClientInstances, resource.FeatureDeferredVMMExit}
 	if !diffstore.ElasticCacheSupported() {
 		// Keep the fixed cache if payload pages cannot be charged and returned individually.
 		h.cacheMaximum = 0
@@ -178,42 +170,41 @@ func NewControllerHooks(opts ControllerHookOptions, cfg *config.SandboxConfig) (
 		cacheFeatures = append(cacheFeatures, resource.FeatureCacheBudgetV1, resource.CacheMaximumFeature(cacheMax),
 			resource.FeatureCacheReclaimV1, resource.CacheReclaimRunFeature(h.cacheReclaim.RunID))
 	}
+	if opts.ClientID == "" {
+		opts.ClientID, err = resource.NewClientID()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+	}
+	process, err := resource.IdentifyProcess(os.Getpid())
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	h.opts.ClientID = opts.ClientID
+	h.instancePhase = resource.PhaseActive
+	// Ordinary runtimes may use external resource scopes. A frozen capture
+	// additionally requires the dedicated scope verified by FreezeBudget.
+	cleanupScope, _ := resource.RuntimeCleanupScope(h.controllerCgroupPath)
 	leaseSpec := resource.Lease{
-		Version: resource.LeaseVersion, SandboxID: opts.SandboxID, PID: os.Getpid(),
+		ClientID: opts.ClientID, Role: resource.RoleRuntime, Process: process,
+		Version: resource.InstanceLeaseVersion, SandboxID: opts.SandboxID, PID: os.Getpid(),
 		ControllerSocket: controllerSocketIdentity, CgroupPath: h.controllerCgroupPath,
+		CleanupScope:   cleanupScope,
 		CapacityMemory: capacity, CapacityCPUMilli: uint64(cfg.Resources.Capacity.CPU) * 1000,
 		FloorMemory: headroom, FloorCPUMilli: cpuMilliCeil(cfg.Resources.Allocatable.CPU),
 		// The immutable lease mirrors configured startup headroom. Only the
 		// existing Admit field carries its aligned InitialBudget representation.
 		StartupMemory: startupHeadroom, ClientFeatures: cacheFeatures,
 	}
-	var lease *resource.LeaseHandle
-	if opts.Retained != nil || opts.CheckpointAccount {
-		if opts.Retained != nil {
-			if err := opts.Retained.Validate(); err != nil {
-				cancel()
-				return nil, err
-			}
-		}
-		var operation [16]byte
-		if _, err := cryptorand.Read(operation[:]); err != nil {
-			cancel()
-			return nil, err
-		}
-		h.handoffID = hex.EncodeToString(operation[:])
-		lease, err = resource.CreateLeaseCandidate(leaseSpec)
-		if err == nil {
-			h.leaseCandidate = lease.Path()
-		}
-	} else {
-		lease, err = resource.CreateLease(leaseSpec)
-	}
+	lease, err := resource.CreateLease(leaseSpec)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("controller lease: %w", err)
 	}
 	h.lease = lease
-	h.client = &resource.Client{SocketPath: controllerSocketPath}
+	h.client = &resource.Client{SocketPath: controllerSocketPath, ClientID: opts.ClientID, SandboxID: opts.SandboxID}
 	h.reconnectWG.Add(1)
 	go h.reconnectLoop()
 	return h, nil
@@ -325,8 +316,6 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 	h.sessionMu.Lock()
 	defer h.sessionMu.Unlock()
 	backoff := 100 * time.Millisecond
-	var account *resource.RetainedAccount
-	accountKnown := false
 	for {
 		select {
 		case <-h.opts.Context.Done():
@@ -344,7 +333,7 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 				continue
 			}
 		}
-		cacheFeatures := []string{resource.FeatureStateSyncV1, resource.FeatureRetainedMemoryV2, resource.FeatureDeferredVMMExit}
+		cacheFeatures := []string{resource.FeatureStateSyncV1, resource.FeatureClientInstances, resource.FeatureDeferredVMMExit}
 		if h.cacheMaximum > 0 {
 			cacheFeatures = append(cacheFeatures, resource.FeatureCacheBudgetV1, resource.CacheMaximumFeature(h.cacheMaximum))
 			if h.cacheReclaim.RunID != "" {
@@ -364,33 +353,10 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 			CgroupPath: h.controllerCgroupPath, ClientFeatures: cacheFeatures, CacheMaximum: h.cacheMaximum, CacheInitial: min(h.cacheMaximum, cacheBudgetUnit),
 			CacheReclaim: reclaim,
 		}
-		var res *resource.AdmitResult
-		if h.leaseCandidate != "" {
-			// Before any owner-side lookup following an ACK loss, register the
-			// already-held inode if the controller published it.
-			if _, err := h.lease.ConfirmPublished(); err != nil {
-				return 0, err
-			}
-			// A transport failure may follow acceptance. Keep the exact
-			// reference until the node definitively rejects it as stale.
-			var lookupErr error
-			if !accountKnown {
-				account, lookupErr = h.client.RetainedAccountContext(h.lifetimeCtx, sid)
-				accountKnown = lookupErr == nil
-			}
-			if lookupErr != nil {
-				err = lookupErr
-			} else if account == nil && h.opts.Retained == nil {
-				err = h.publishOrdinaryLease()
-				if err == nil {
-					res, err = h.client.AdmitContext(h.lifetimeCtx, params)
-				}
-			} else {
-				res, err = h.client.AdoptRetainedAccountContext(h.lifetimeCtx, params, account, h.opts.Retained, h.leaseCandidate, h.handoffID)
-			}
-		} else {
-			res, err = h.client.AdmitContext(h.lifetimeCtx, params)
-		}
+		h.mu.Lock()
+		h.admitStarted = true
+		h.mu.Unlock()
+		res, err := h.client.AdmitContext(h.lifetimeCtx, params)
 		if resource.IsTransportError(err) {
 			h.setConnected(false)
 			if err := h.waitRetry(backoff); err != nil {
@@ -403,21 +369,6 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 			return 0, fmt.Errorf("admit: %w", err)
 		}
 		if res.Status == resource.StatusRejected {
-			if h.leaseCandidate != "" && res.Reason == resource.ReasonRetentionAccountChanged && resource.HasFeature(res.ClientFeatures, resource.FeatureRetainedMemoryV2) {
-				accountKnown = false
-				continue
-			}
-			if h.opts.Retained != nil && res.Reason == resource.ReasonRetentionSettledMissing &&
-				resource.HasFeature(res.ClientFeatures, resource.FeatureRetainedMemoryV2) {
-				// The node positively verified RAMReleased for this exact
-				// capture and has no prior ledger (e.g. static -> dynamic).
-				// Close the unpublished candidate before ordinary publication.
-				if err := h.publishOrdinaryLease(); err != nil {
-					return 0, err
-				}
-
-				continue
-			}
 			if res.Reason != "" {
 				return 0, fmt.Errorf("admit rejected (%s): %s", res.Reason, res.Msg)
 			}
@@ -426,11 +377,8 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 		if res.Status != resource.StatusAdmitted {
 			return 0, fmt.Errorf("admit returned unexpected status %q", res.Status)
 		}
-		if h.leaseCandidate != "" {
-			published, err := h.lease.ConfirmPublished()
-			if err != nil || !published {
-				return 0, fmt.Errorf("admitted handoff lease was not published: %v", err)
-			}
+		if !resource.HasFeature(res.ClientFeatures, resource.FeatureClientInstances) {
+			return 0, fmt.Errorf("controller does not support client_instances_v1")
 		}
 		if res.GrantedInitialAlloc != initialBudget {
 			return 0, fmt.Errorf("admit granted partial/incorrect initial reservation %d, require exactly %d", res.GrantedInitialAlloc, initialBudget)
@@ -446,7 +394,7 @@ func (h *ControllerHooks) Admit(sid string, budgetAtSnapshot uint64) (uint64, er
 		}
 		h.mu.Lock()
 		h.admitted, h.connected = true, true
-		h.retainedSupported = resource.HasFeature(res.ClientFeatures, resource.FeatureRetainedMemoryV2)
+		h.instanceSupported = true
 		h.deferredVMMSupported = resource.HasFeature(res.ClientFeatures, resource.FeatureDeferredVMMExit)
 		h.reservationBytes = initialBudget
 		h.cacheSupported = res.CacheSupported
@@ -489,6 +437,12 @@ func (h *ControllerHooks) Settled() error {
 	h.sessionMu.Lock()
 	defer h.sessionMu.Unlock()
 	state := h.localState()
+	h.mu.Lock()
+	frozen := h.budgetFrozen
+	h.mu.Unlock()
+	if frozen {
+		return nil
+	}
 	if !state.connected {
 		h.notifyReconnect()
 		return nil
@@ -519,6 +473,12 @@ func (h *ControllerHooks) RequestBudget(currentAlloc, requestedDelta uint64, urg
 	h.sessionMu.Lock()
 	defer h.sessionMu.Unlock()
 	state := h.localState()
+	h.mu.Lock()
+	frozen := h.budgetFrozen
+	h.mu.Unlock()
+	if frozen {
+		return 0, state.reservation, 0, errors.New("runtime budget is frozen")
+	}
 	if !state.connected {
 		h.notifyReconnect()
 		return 0, state.reservation, 0, &resource.TransportError{Err: errors.New("controller session disconnected")}
@@ -597,6 +557,16 @@ func (h *ControllerHooks) heartbeatOnce() {
 	}
 	if !state.connected {
 		h.notifyReconnect()
+		return
+	}
+	h.mu.Lock()
+	passive := h.budgetFrozen
+	h.mu.Unlock()
+	if passive {
+		_, err := h.client.InstanceAccount(h.lifetimeCtx)
+		if err != nil {
+			h.markDisconnectedLocked(err)
+		}
 		return
 	}
 	hostCharge := readHostMemoryChargeBestEffort(h.opts.CgroupPath)
@@ -719,6 +689,21 @@ func (h *ControllerHooks) restoreSessionLocked(ctx context.Context) error {
 	if err := h.client.ConnectContext(ctx); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	passive := h.budgetFrozen
+	h.mu.Unlock()
+	if passive {
+		a, err := h.client.RegisterInstance(ctx, "")
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.connected = true
+		h.instancePhase = a.Phase
+		h.previousToken = h.client.Token()
+		h.mu.Unlock()
+		return nil
+	}
 	hostCharge := readHostMemoryChargeBestEffort(h.opts.CgroupPath)
 	h.syncStartMu.Lock()
 	// Order the StateSync write with lifetime cancellation, including a parent
@@ -761,7 +746,6 @@ func (h *ControllerHooks) restoreSessionLocked(ctx context.Context) error {
 	}
 	h.mu.Lock()
 	h.connected, h.previousToken = true, result.Token
-	h.retainedSupported = resource.HasFeature(result.ClientFeatures, resource.FeatureRetainedMemoryV2)
 	h.deferredVMMSupported = resource.HasFeature(result.ClientFeatures, resource.FeatureDeferredVMMExit)
 	if !state.cacheCoordinated {
 		h.cacheReclaimTarget = result.CacheReclaimTarget
@@ -806,8 +790,13 @@ func (h *ControllerHooks) Release(reason string) {
 	h.syncStartMu.Lock()
 	h.mu.Lock()
 	if h.released {
+		done := h.releaseDone
 		h.mu.Unlock()
 		h.syncStartMu.Unlock()
+		<-done
+		h.sessionMu.Lock()
+		defer h.sessionMu.Unlock()
+		h.releaseOrdinaryLocked(reason)
 		return
 	}
 	h.released = true
@@ -826,36 +815,43 @@ func (h *ControllerHooks) Release(reason string) {
 	defer h.sessionMu.Unlock()
 	defer close(releaseDone)
 	h.mu.Lock()
-	preserveRetained := h.retentionPrepared || h.retentionHolder
+	neverStarted := !h.admitStarted && !h.admitted
 	h.mu.Unlock()
-	if !preserveRetained {
-		h.releaseOrdinaryLocked(reason)
+	if neverStarted {
+		if h.client != nil {
+			h.client.Close()
+		}
+		if h.lease != nil {
+			h.lease.Close()
+		}
 		return
 	}
-	if h.Enabled() {
-		_ = h.client.Close()
-	}
+	h.releaseOrdinaryLocked(reason)
 }
 
-// releaseOrdinaryLocked runs after normal controller work has stopped and the
-// prepared retention has either committed or explicitly aborted. sessionMu
-// serializes it with retention replay and protects the original client/token.
+// releaseOrdinaryLocked runs after normal control work and physical runtime
+// cleanup have stopped. The exact CID remains owned until settlement succeeds.
 func (h *ControllerHooks) releaseOrdinaryLocked(reason string) {
 	h.mu.Lock()
 	if h.ordinaryReleased {
 		h.mu.Unlock()
 		return
 	}
-	h.ordinaryReleased = true
 	h.mu.Unlock()
 	if h.Enabled() {
 		// Release reconnects on its bounded cleanup connection even after the
 		// active lifetime and its control transport have already ended.
-		if err := h.client.Release(reason); err != nil {
-			h.opts.Logf("controller.Release: %v; retaining node recovery", err)
+		err := h.client.ReleaseInstance(context.Background(), reason)
+		if err != nil {
+			h.opts.Logf("controller.Release: %v; retaining lease for retry", err)
+			_ = h.client.Close()
+			return
 		}
 		_ = h.client.Close()
 	}
+	h.mu.Lock()
+	h.ordinaryReleased = true
+	h.mu.Unlock()
 	if h.lease != nil {
 		if err := h.lease.Close(); err != nil {
 			h.opts.Logf("controller lease cleanup: %v", err)
@@ -876,22 +872,4 @@ func readHostMemoryChargeBestEffort(cgroupPath string) uint64 {
 		return 0
 	}
 	return charge
-}
-
-// Used only after the v2 controller positively reports no account (and, for
-// local capture hints, verifies the full inventory is physically released).
-func (h *ControllerHooks) publishOrdinaryLease() error {
-	spec, err := resource.ReadLease(h.lease.Path())
-	if err != nil {
-		return err
-	}
-	if err := h.lease.Close(); err != nil {
-		return err
-	}
-	h.lease, err = resource.CreateLease(spec)
-	if err != nil {
-		return err
-	}
-	h.opts.Retained, h.leaseCandidate, h.handoffID = nil, "", ""
-	return nil
 }

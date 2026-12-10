@@ -30,7 +30,7 @@ func TestLiveCollectionUsesRecordedCarriersAndHonorsReaders(t *testing.T) {
 	var carrier string
 	for _, entry := range record.Entries {
 		r, _ := manifest.ParseRef(entry.Received.LocalRef)
-		carrier = filepath.Join(owner.directory, r.Path)
+		carrier = filepath.Join(directory, r.Path)
 	}
 	orphan := filepath.Join(owner.directory, "unrecorded.overlay")
 	if err := os.WriteFile(orphan, []byte("unowned"), 0600); err != nil {
@@ -40,6 +40,11 @@ func TestLiveCollectionUsesRecordedCarriersAndHonorsReaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	held, _, err := reader.Open(t.Context(), ref, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 	gc := Checkpoint{SandboxID: "B", Directory: directory, Retain: []CheckpointSource{}}
 	if err := storage.CleanupCheckpoint(t.Context(), gc); !errors.Is(err, ErrCheckpointMemoryReadersBusy) {
 		t.Fatalf("reader fence: %v", err)
@@ -47,6 +52,7 @@ func TestLiveCollectionUsesRecordedCarriersAndHonorsReaders(t *testing.T) {
 	if _, err := os.Stat(carrier); err != nil {
 		t.Fatal("reader's carrier removed", err)
 	}
+	held.Close()
 	reader.Close()
 	if err := storage.CleanupCheckpoint(t.Context(), gc); err != nil {
 		t.Fatal(err)

@@ -64,6 +64,9 @@ func (s *ProcessStorage) cleanupLiveCheckpoint(ctx context.Context, directory, o
 		if err != nil {
 			return err
 		}
+		if record.Version == 2 {
+			continue
+		} // unified objects were collected by the per-object plan
 		if record.Owner != owner || (directories[dir] != "" && record.Generation != directories[dir]) {
 			return errors.New("Live collection owner or generation mismatch")
 		}

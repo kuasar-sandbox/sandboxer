@@ -2,19 +2,16 @@ package artifact
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"os"
-	"path/filepath"
-
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"io"
+	"os"
+	"path/filepath"
 )
 
 type liveHolderSource struct {
@@ -28,137 +25,65 @@ func (s *liveHolderSource) PayloadCommitment() (uint64, [32]byte, bool) {
 }
 func (*liveHolderSource) TarStreamDigest(string) ([32]byte, bool) { return [32]byte{}, false }
 
-// Seal fixes the enumerated graph before a checkpoint can retain it. Declared
-// cold layers need not have registered yet; their holder opens the same entry.
-// New registration requests after sealing must belong to this exact closure.
-func (o *LiveOwner) Seal(ctx context.Context, runRoot string) (retErr error) {
-	o.mu.Lock()
-	if done := o.sealDone; done != nil {
-		o.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-done:
-		}
-		o.mu.Lock()
-		err := o.sealErr
-		o.mu.Unlock()
-		return err
-	}
-	if o.sealed {
-		o.mu.Unlock()
-		return nil
-	}
-	if o.closed || o.closing {
-		o.mu.Unlock()
-		return os.ErrClosed
-	}
-	o.sealDone = make(chan struct{})
-	defer func() {
-		o.sealErr = retErr
-		close(o.sealDone)
-		o.mu.Unlock()
-		go o.maybeCloseUpstream()
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	objects := map[string]live.OpenArtifact{}
-	pending := false
-	for key := range o.entries {
-		record := o.record.Entries[key]
-		if record == nil {
-			return errors.New("Live receiving object has no binding")
-		}
-		pending = pending || record.Received == nil
-		original, err := manifest.ParseRef(record.Input)
-		if err != nil {
-			return err
-		}
-		hash := sha256.Sum256([]byte(original.Path))
-		ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: o.record.Owner, ArtifactID: "holder/" + o.record.Generation + "/" + record.Binding + "/" + hex.EncodeToString(hash[:])})
-		if err != nil {
-			return err
-		}
-		ref.DigestScheme, ref.Digest = original.DigestScheme, original.Digest
-		record.HolderRef = ref.String()
-		original.Source = "b" + record.Binding
-		objects[ref.String()] = func(ctx context.Context) (*live.Artifact, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			stream, _, err := o.Open(ctx, original, "")
-			if err != nil {
-				return nil, err
-			}
-			metadata := stream.(interface{ Metadata() live.Metadata }).Metadata()
-			metadata.Ref = ref.String()
-			return &live.Artifact{Metadata: metadata, Source: stream, Close: stream.Close}, nil
-		}
-	}
-	if !pending {
-		o.sealed = true
-		return nil
-	}
-	server, err := live.NewServer(o.key, objects, 0)
-	if err != nil {
-		return err
-	}
-	scope := server.Scope()
-	o.server = server
-	generation := o.record.Generation
-	o.mu.Unlock()
-	holder, err := memorycheckpoint.PrepareLiveHolder(runRoot, generation, hex.EncodeToString(scope[:]), o.ServeHolder)
-	o.mu.Lock()
-	if err != nil {
-		o.server = nil
-		return err
-	}
-	if o.closed || o.closing {
-		o.mu.Unlock()
-		err := holder.Close()
-		o.mu.Lock()
-		return errors.Join(os.ErrClosed, err)
-	}
-	id := holder.Identity()
-	o.record.Holder = &id
-	if err := o.saveLocked(); err != nil {
-		o.record.Holder = nil
-		o.mu.Unlock()
-		holder.Close()
-		o.mu.Lock()
-		return err
-	}
-	o.holder, o.server, o.sealed = holder, server, true
-	return nil
-}
-
-func (o *LiveOwner) ServeHolder(ctx context.Context, conn net.Conn) error {
-	o.mu.Lock()
-	server := o.server
-	if server == nil || o.closed || o.closing {
-		o.mu.Unlock()
-		return errors.New("Live holder has no sealed pending graph")
-	}
-	// A connection owns the fixed closure even during a zero-stream metadata
-	// discovery interval. This also allows REGISTER to yield/reopen at limit one.
-	if o.holderUsers == 0 {
-		o.holderIdle = make(chan struct{})
-	}
-	o.holderUsers++
-	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		o.holderUsers--
-		if o.holderUsers == 0 {
-			close(o.holderIdle)
-		}
-		o.mu.Unlock()
-	}()
-	return server.ServeConn(ctx, conn)
-}
-
+// This is a read projection, never a second writable content record. The
+// legacy structure stays only at the completed-artifact normalization boundary.
 func readLiveOwnerRecord(directory string) (liveOwnerRecord, error) {
+	store, err := holder.NewStore(directory)
+	if err != nil {
+		return liveOwnerRecord{}, err
+	}
+	generation, bindings, err := store.Bindings()
+	if err != nil {
+		return liveOwnerRecord{}, err
+	}
+	if generation == "" {
+		return readLegacyLiveOwnerRecord(directory)
+	}
+	sid, err := store.Sandbox("")
+	if err != nil {
+		return liveOwnerRecord{}, err
+	}
+	result := liveOwnerRecord{Owner: sid, Version: 2, Generation: generation, Aliases: map[string]string{}, Bindings: map[string]*liveBinding{}, Entries: map[string]*liveEntryRecord{}}
+	for name, b := range bindings {
+		if result.KeyID != "" && result.KeyID != b.KeyID {
+			return result, holder.ErrConflict
+		}
+		result.KeyID = b.KeyID
+		result.Aliases[name] = b.ID
+		result.Aliases["b"+b.ID] = b.ID
+		result.Bindings[b.ID] = &liveBinding{ID: b.ID, Scope: b.Scope}
+	}
+	records, err := store.Records()
+	if err != nil {
+		return result, err
+	}
+	for _, r := range records {
+		if r.Origin.Kind != "live" {
+			continue
+		}
+		if result.Bindings[r.Origin.Binding] == nil {
+			return result, holder.ErrConflict
+		}
+		e := &liveEntryRecord{Binding: r.Origin.Binding, Input: r.Origin.Ref, Source: "b" + r.Origin.Binding, Error: r.Error, Released: r.Deleting || r.Deleted}
+		if r.Metadata != nil {
+			m := r.Metadata
+			e.Metadata = live.Metadata{Ref: r.Origin.Ref, Role: m.Role, Entry: m.Entry, Size: m.Size, PayloadSize: m.PayloadSize}
+		}
+		if r.Complete {
+			var received LiveReceived
+			if err = json.Unmarshal(r.Evidence, &received); err != nil {
+				return result, err
+			}
+			if received.LocalRef != r.LocalRef {
+				return result, holder.ErrConflict
+			}
+			e.Received = &received
+		}
+		result.Entries[r.ID] = e
+	}
+	return result, nil
+}
+func readLegacyLiveOwnerRecord(directory string) (liveOwnerRecord, error) {
 	var record liveOwnerRecord
 	file, err := os.Open(filepath.Join(directory, ".live", "bindings.json"))
 	if err != nil {
@@ -196,9 +121,6 @@ func readLiveOwnerRecord(directory string) (liveOwnerRecord, error) {
 	return record, nil
 }
 
-// OpenLiveCheckpoint borrows exact completion records or the verified local
-// holder. It never creates another receiving owner and never probes externals.
-// The checkpoint directory itself is supplied by trusted source provenance.
 func (s *ProcessStorage) OpenLiveCheckpoint(ctx context.Context, directory string) (*LiveOwner, error) {
 	if s == nil || s.CustomerKeyFunc() == nil {
 		return nil, errors.New("Live checkpoint requires customer key")
@@ -207,60 +129,36 @@ func (s *ProcessStorage) OpenLiveCheckpoint(ctx context.Context, directory strin
 	if err != nil {
 		return nil, err
 	}
-	pin, err := memorycheckpoint.PinExistingDirectory(directory)
-	if err != nil {
-		return nil, err
-	}
 	record, err := readLiveOwnerRecord(directory)
 	if err != nil {
-		pin.Close()
 		return nil, err
 	}
 	key, err := s.CustomerKeyFunc()()
 	if err != nil {
-		pin.Close()
 		return nil, err
 	}
 	defer clear(key[:])
 	if record.KeyID != liveKeyID(key) {
-		pin.Close()
-		return nil, errors.New("Live checkpoint key identity mismatch")
+		return nil, holder.ErrConflict
 	}
-	life, cancel := context.WithCancel(ctx)
-	o := &LiveOwner{ctx: life, cancel: cancel, directory: filepath.Join(directory, ".live"), key: key, record: record, readOnly: true, sealed: true, entries: map[string]*liveEntry{}, groups: map[string]*live.Group{}, gcPin: pin}
-	o.jobCtx, o.jobCancel = context.WithCancel(life)
+	private := ".holder"
+	if record.Version == 1 {
+		private = ".live"
+	}
+	o := &LiveOwner{directory: filepath.Join(directory, private), key: key, record: record, readOnly: true, sealed: true, inputs: map[string]live.Input{}}
 	o.storage, err = NewProcessStorageWithLocalAccess(s.ManifestConfig(), func() ([32]byte, error) { return o.key, nil }, s.LocalCodec(), s.LocalRequired())
 	if err != nil {
-		o.Close()
 		return nil, err
-	}
-	if record.Holder != nil {
-		id := *record.Holder
-		decoded, err := hex.DecodeString(id.Scope)
-		if err != nil || len(decoded) != 32 {
-			o.Close()
-			return nil, errors.New("Live holder has invalid scope")
-		}
-		var scope [32]byte
-		copy(scope[:], decoded)
-		group := live.NewVerifiedDialGroup(life, key, scope, func(ctx context.Context) (net.Conn, error) { return memorycheckpoint.DialLiveHolder(ctx, id) })
-		for binding := range record.Bindings {
-			o.groups[binding] = group
-		}
 	}
 	return o, nil
 }
-
-// OpenCheckpointLiveAccess attaches only the record at this exact source
-// directory. Absence means ordinary storage. The returned closer belongs to the
-// source root, so dependencies can borrow it for that root's complete lifetime.
 func (s *ProcessStorage) OpenCheckpointLiveAccess(ctx context.Context, directory string) (*ProcessStorage, io.Closer, error) {
 	if directory == "" {
 		return s, nil, nil
 	}
 	view := s
 	var closers liveAccessClosers
-	_, err := os.Stat(filepath.Join(directory, ".live", "bindings.json"))
+	_, err := readLiveOwnerRecord(directory)
 	if err == nil && (s.liveOwner == nil || !sameCheckpointDirectory(filepath.Dir(s.liveOwner.directory), directory)) {
 		owner, err := s.OpenLiveCheckpoint(ctx, directory)
 		if err != nil {

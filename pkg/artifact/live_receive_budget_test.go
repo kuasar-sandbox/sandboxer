@@ -10,9 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,48 +65,47 @@ func budgetLiveFixture(t *testing.T, budget uint64) (*ProcessStorage, *LiveOwner
 		}
 	}()
 	endpoint, _ := live.ParseEndpoint("tcp:" + listener.Addr().String())
-	owner, err := storage.NewLiveOwner(ctx, LiveOptions{Directory: t.TempDir(), Owner: "B", EnableCheckpoint: true, Inputs: []live.Input{{Endpoint: endpoint}}, ReceiveConcurrency: 1, DiskBytes: budget})
+	owner, err := storage.NewLiveOwner(ctx, LiveOptions{Directory: t.TempDir(), Owner: "B", EnableCheckpoint: true, Inputs: []live.Input{{Endpoint: endpoint}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { owner.Close() })
+	t.Cleanup(func() { cleanupLiveHolder(t, owner); owner.Close() })
 	return storage, owner, ref, payload
 }
 
-func TestLiveDiskBudgetFailurePreservesForegroundAndBoundsRetries(t *testing.T) {
-	_, owner, ref, payload := budgetLiveFixture(t, 1)
+func TestLiveSaveFailurePreservesForegroundAndRetriesUntilRecovered(t *testing.T) {
+	_, owner, ref, payload := budgetLiveFixture(t, 0)
+	unblock := blockLiveHolderWrites(t, owner, ref.String())
 	stream, _, err := owner.Open(t.Context(), ref, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	if err := owner.Seal(t.Context(), t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.Wait(t.Context()); err == nil || !strings.Contains(err.Error(), "no space left") {
-		t.Fatalf("space failure: %v", err)
-	}
-	status := owner.Status()
-	if len(status) != 1 || status[0].Attempts != 3 || status[0].Phase != "failed" || status[0].Bytes != 0 {
-		t.Fatalf("bounded failure status: %+v", status)
+	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+	defer cancel()
+	if err = owner.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("save failure ended the holder", err)
 	}
 	if payload.reads.Load() != 0 {
-		t.Fatal("disk admission read payload")
+		t.Fatal("failed output preparation read payload")
 	}
 	var b [32]byte
-	if _, err := stream.ReadAt(t.Context(), b[:], 700001); err != nil || b[0] != 0x67 {
-		t.Fatalf("foreground after disk failure: %x %v", b, err)
+	if _, err = stream.ReadAt(t.Context(), b[:], 700001); err != nil || b[0] != 0x67 {
+		t.Fatalf("foreground after failure: %x %v", b, err)
 	}
-	liveReceiving.Lock()
-	reserved := owner.diskReserved
-	liveReceiving.Unlock()
-	if reserved != 0 {
-		t.Fatal("failed task leaked disk budget")
+	unblock()
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel2()
+	if err = owner.Wait(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	if status := owner.Status(); len(status) != 1 || status[0].Phase != "complete" {
+		t.Fatal(status)
 	}
 }
 
 func TestLiveDiskBudgetCountsWritesOnceAndSharesOwnerQuota(t *testing.T) {
-	owner := &LiveOwner{diskBudget: 100}
+	owner := &liveDiskBudget{diskBudget: 100}
 	first := &liveDiskReservation{owner: owner, device: ^uint64(0)}
 	second := &liveDiskReservation{owner: owner, device: first.device}
 	reserve := func(r *liveDiskReservation, n, free uint64) (func(int), error) {
@@ -154,7 +152,7 @@ func TestLiveDiskBudgetUsesActualCarrierBytes(t *testing.T) {
 			for _, budget := range []uint64{1 << 20, 1} {
 				t.Run(fmt.Sprint(budget), func(t *testing.T) {
 					dir := t.TempDir()
-					owner := &LiveOwner{directory: dir, diskBudget: budget}
+					owner := &liveDiskBudget{directory: dir, diskBudget: budget}
 					reservation, err := owner.beginReceiveDisk()
 					if err != nil {
 						t.Fatal(err)
@@ -206,12 +204,15 @@ func TestLiveForegroundDoesNotWaitForBindingFileIO(t *testing.T) {
 	if err := owner.Wait(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	owner.metadataMu.Lock()
-	unlock := sync.OnceFunc(owner.metadataMu.Unlock)
-	defer unlock()
-	entered, done := make(chan struct{}), make(chan error, 1)
-	go func() { owner.mu.Lock(); close(entered); err := owner.saveLocked(); owner.mu.Unlock(); done <- err }()
-	<-entered
+	lock, err := os.OpenFile(filepath.Join(owner.directory, "metadata.lock"), os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
 	readDone := make(chan error, 1)
 	go func() {
 		borrow, _, err := owner.Open(t.Context(), ref, "")
@@ -230,10 +231,6 @@ func TestLiveForegroundDoesNotWaitForBindingFileIO(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("foreground waited for binding file I/O")
 	}
-	unlock()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestLivePrepareQueriesExactRoutesWithoutStartingReception(t *testing.T) {
@@ -243,7 +240,7 @@ func TestLivePrepareQueriesExactRoutesWithoutStartingReception(t *testing.T) {
 	if err != nil || !slices.Equal(names, []string{"", "T"}) {
 		t.Fatalf("prepare sources: %v %v", names, err)
 	}
-	if len(owner.entries) != 0 || payload.reads.Load() != 0 {
+	if len(owner.record.Entries) != 0 || payload.reads.Load() != 0 {
 		t.Fatal("prepare started reception or read payload")
 	}
 	stream, _, err := view.OpenLive(t.Context(), ref)

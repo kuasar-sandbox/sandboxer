@@ -21,7 +21,6 @@ import (
 // observable capture action; none of these cases needs a running VMM.
 func TestCheckpointMemorySocketAdmission(t *testing.T) {
 	directory := t.TempDir()
-	memorySaveRecord(t, directory)
 	current := &artifact.CurrentRun{SandboxID: "sid", InstanceID: "instance", RunID: "run"}
 	permit := &ctl.HostRetirementPermit{Version: ctl.HostRetirementVersion, SandboxID: "sid", InstanceID: "instance", RunID: "run", CheckpointID: "next", OperationID: "operation"}
 	wrongPermit := *permit
@@ -43,7 +42,7 @@ func TestCheckpointMemorySocketAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { hooks.Release("test") })
-	if !hooks.Enabled() || hooks.SupportsRetainedMemory() {
+	if !hooks.Enabled() || hooks.SupportsClientInstances() {
 		t.Fatal("fixture must require a controller without retained-memory capability")
 	}
 

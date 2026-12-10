@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
+)
+
+type holderStrings []string
+
+func (v *holderStrings) String() string     { return fmt.Sprint([]string(*v)) }
+func (v *holderStrings) Set(s string) error { *v = append(*v, s); return nil }
+
+func holderCmd(args []string) int {
+	fs := flag.NewFlagSet("holder", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dir := fs.String("checkpoint-dir", "", "required checkpoint directory")
+	mode := fs.String("checkpoint-mode", "local", "new output format: local or bundle")
+	manifestPath := fs.String("manifest-config", "", "storage and customer-key configuration")
+	var upstream, refs, memFD, memRef holderStrings
+	fs.Var(&upstream, "live-from", "one [NAME=]uds:/path, tcp:host:port or fd:N upstream")
+	fs.Var(&refs, "live-ref", "complete fixed same-source reference list; repeat for each artifact")
+	fs.Var(&memFD, "mem-from", "one inherited read-only frozen memfd, FD >= 3")
+	fs.Var(&memRef, "mem-ref", "exact committed immutable MEM_ID")
+	ctl := fs.String("resource-ctl", "", "resource coordinator socket (managed memfd only)")
+	cid := fs.String("resource-id", "", "preallocated holder CID")
+	from := fs.String("resource-from", "", "source runtime CID; does not authorize Split")
+	fs.Bool("json", false, "write one ready JSON line on stdout (also the default)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	fail := func(code int, err error) int { fmt.Fprintln(os.Stderr, "holder:", err); return code }
+	managed := *ctl != "" || *cid != "" || *from != ""
+	memory := len(memFD) != 0 || len(memRef) != 0
+	if fs.NArg() != 0 || *dir == "" || (*mode != "local" && *mode != "bundle") ||
+		memory && (len(memFD) != 1 || len(memRef) != 1 || len(upstream) != 0 || len(refs) != 0) ||
+		!memory && (len(upstream) != 1 || len(refs) == 0) ||
+		managed && (!memory || *ctl == "" || !resource.ValidClientID(*cid) || !resource.ValidClientID(*from) || *cid == *from) {
+		return fail(2, errors.New("choose one memfd with MEM_ID, or one Live upstream with its complete refs; resource parameters are all-or-none and memfd-only"))
+	}
+	directory, err := filepath.Abs(*dir)
+	if err != nil {
+		return fail(2, err)
+	}
+	var file *os.File
+	var input live.Input
+	var object memorycheckpoint.FrozenObject
+	if memory {
+		n, err := strconv.Atoi(memFD[0])
+		if err != nil || n < 3 {
+			return fail(2, errors.New("--mem-from must be an inherited FD >= 3"))
+		}
+		file = os.NewFile(uintptr(n), "holder-frozen-source")
+		defer file.Close()
+		object, _, err = memorycheckpoint.ReadObject(directory, memRef[0])
+		if err != nil {
+			return fail(1, err)
+		}
+		if (object.SourceClientID != "") != managed {
+			return fail(2, errors.New("managed frozen source requires its complete resource identity"))
+		}
+		if managed {
+			socket, err := resource.CanonicalSocketPath(*ctl)
+			if err != nil {
+				return fail(2, err)
+			}
+			if socket != object.ControllerSocket || *from != object.SourceClientID {
+				return fail(2, holder.ErrConflict)
+			}
+		}
+	} else {
+		input, err = live.ParseInput(upstream[0])
+		if err != nil {
+			return fail(2, err)
+		}
+		if input.Endpoint.Network == "fd" {
+			file = os.NewFile(uintptr(input.Endpoint.FD), "holder-live-source")
+			defer file.Close()
+		}
+	}
+	owner := *cid
+	if owner == "" {
+		owner, err = resource.NewClientID()
+		if err != nil {
+			return fail(1, err)
+		}
+	}
+	cfg, err := config.LoadManifestConfig(*manifestPath)
+	if err != nil {
+		return fail(2, err)
+	}
+	storage, err := newCLIStorage(cfg)
+	if err != nil {
+		return fail(1, err)
+	}
+	defer storage.Close()
+	store, err := holder.NewStore(directory)
+	if err != nil {
+		return fail(1, err)
+	}
+	ctx := context.Background()
+	var tasks []holder.Task
+	if memory {
+		task, err := storage.HolderMemoryTask(directory, owner, memRef[0], *mode, file)
+		if err != nil {
+			return fail(1, err)
+		}
+		tasks = []holder.Task{task}
+	} else {
+		files := map[int]*os.File{}
+		if file != nil {
+			files[input.Endpoint.FD] = file
+		}
+		var sources *live.SourceSet
+		tasks, sources, err = storage.HolderLiveTasks(ctx, directory, owner, *mode, input, refs, files)
+		if err != nil {
+			return fail(1, err)
+		}
+		if sources != nil {
+			defer sources.Close()
+		}
+	}
+	runtime, err := holder.NewRuntime(store, owner, tasks, true)
+	if err != nil {
+		if errors.Is(err, holder.ErrInUse) {
+			return fail(3, err)
+		}
+		return fail(1, err)
+	}
+	if err = runtime.PrepareListener(); err != nil {
+		runtime.AbortStartup()
+		return fail(1, err)
+	}
+	// Signals request graceful completion. They never synthesize DELETE or
+	// cancel a retained source while its localization is still outstanding.
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	var account *resource.HolderClient
+	if runtime.Pending != 0 && managed {
+		account, err = resource.NewHolderClient(ctx, *ctl, owner, *from, object.Producer)
+		if err != nil {
+			runtime.AbortStartup()
+			return fail(1, err)
+		}
+		a, err := account.WaitSplit(ctx)
+		if err != nil {
+			runtime.AbortStartup()
+			account.Client.Close()
+			account.Lease.Leave()
+			return fail(1, err)
+		}
+		// The resource transaction is already durable. Separation failures
+		// preserve its one charge and source; retry without rolling back Q.
+		for {
+			attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
+			err = resource.DetachHolder(attempt, a)
+			cancel()
+			if err == nil {
+				break
+			}
+			log.Printf("holder separation pending: %v", err)
+			time.Sleep(time.Second)
+		}
+	}
+	if runtime.Pending != 0 && !managed {
+		attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err = resource.DetachUnmanagedHolder(attempt, owner)
+		cancel()
+		if err != nil {
+			runtime.AbortStartup()
+			return fail(1, err)
+		}
+	}
+	if runtime.Pending == 0 && file != nil {
+		file.Close()
+	}
+	for {
+		err = runtime.PublishProvider()
+		if err == nil {
+			break
+		}
+		if account == nil {
+			runtime.AbortStartup()
+			return fail(1, err)
+		}
+		log.Printf("holder provider publication pending: %v", err)
+		time.Sleep(time.Second)
+	}
+	ready := holder.Ready{Event: "ready", Directory: directory, Complete: runtime.Pending == 0, Local: runtime.Local, Pending: runtime.Pending, Provider: runtime.Provider()}
+	if err = json.NewEncoder(os.Stdout).Encode(ready); err != nil {
+		log.Printf("holder ready output: %v; committed work continues", err)
+	}
+	err = runtime.Run()
+	if file != nil {
+		file.Close()
+	}
+	if account != nil {
+		err = errors.Join(err, account.Release(ctx))
+	}
+	if err != nil {
+		return fail(1, err)
+	}
+	select {
+	case sig := <-signals:
+		if sig == os.Interrupt {
+			return 130
+		}
+		return 143
+	default:
+		return 0
+	}
+}

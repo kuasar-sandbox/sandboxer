@@ -26,6 +26,7 @@ type Session struct {
 	closed          bool
 	calls           map[readKey]*readCall
 	demandReaders   int
+	demandRefs      map[string]bool
 	demandWire      int
 	backgroundBytes uint64
 }
@@ -86,11 +87,34 @@ func (s *Session) Open(ctx context.Context, ref string, background bool) (*Sourc
 	return s.openKnown(ctx, ref, background, nil)
 }
 
+// Demand promotes metadata without acquiring or releasing a source borrower.
+// Remembering demand also covers a foreground OPEN before background Prepare.
+func (s *Session) Demand(ref string) error {
+	if err := serviceRef(ref); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrNewConnection
+	}
+	if s.demandRefs == nil {
+		s.demandRefs = map[string]bool{}
+	}
+	s.demandRefs[ref] = true
+	if source := s.sources[ref]; source != nil && source.reg != nil && !source.reg.closing {
+		source.reg.promote()
+	}
+	s.signal()
+	return nil
+}
+
 func (s *Session) openKnown(ctx context.Context, ref string, background bool, known *Source) (*Source, error) {
 	if err := serviceRef(ref); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
+	background = background && !s.demandRefs[ref]
 	source := s.sources[ref]
 	if source == nil {
 		source = &Source{session: s, ref: ref}

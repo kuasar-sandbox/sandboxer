@@ -13,7 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 )
 
 // WithLiveOwner borrows the same receiver for runtime, restore, metadata and
@@ -145,10 +145,8 @@ func (s *ProcessStorage) liveOwnerFor(ctx context.Context, name string) (*LiveOw
 // the caller. Empty string names the default route. It shares OpenLive's exact
 // resolver, never dials an external endpoint and starts no receiving task.
 // A root available only online can reveal further names after its actual open.
+
 func (s *ProcessStorage) RequiredLiveSources(ctx context.Context, refs []string) ([]string, error) {
-	if s == nil {
-		return nil, errors.New("Live prepare requires storage")
-	}
 	needed := map[string]bool{}
 	for _, raw := range refs {
 		if err := ctx.Err(); err != nil {
@@ -170,69 +168,53 @@ func (s *ProcessStorage) RequiredLiveSources(ctx context.Context, refs []string)
 			needed[name] = true
 			continue
 		}
+		if err = owner.refresh(); err != nil {
+			return nil, err
+		}
 		owner.mu.Lock()
 		id := owner.record.Aliases[name]
-		entry := owner.record.Entries[liveObjectKey(id, ref)]
-		var saved *liveEntryRecord
-		if entry != nil {
-			copy := *entry
-			saved = &copy
-			if entry.Received != nil {
-				received := *entry.Received
-				saved.Received = &received
-			}
-		}
-		holder := owner.record.Holder
-		group := owner.groups[id]
-		closed := owner.closed || owner.closing
-		var key [32]byte
-		if !closed {
-			key = owner.key
-		}
+		version := owner.record.Version
 		owner.mu.Unlock()
-		if closed {
-			clear(key[:])
-			return nil, os.ErrClosed
-		}
-		if saved != nil && saved.Released {
-			clear(key[:])
-			return nil, errors.New("Live prepare dependency was released")
-		}
-		if saved != nil && saved.Received == nil && saved.Input != ref.Service().String() {
-			clear(key[:])
-			return nil, errors.New("Live prepare pending constraint mismatch")
-		}
-		if saved != nil && saved.Received != nil {
-			err = VerifyLiveReuse(*saved.Received, ref, key)
-			clear(key[:])
+		if version == 1 {
+			stream, _, err := owner.openLegacy(ctx, ref, name)
 			if err != nil {
 				return nil, err
 			}
-			local, err := manifest.ParseRef(saved.Received.LocalRef)
+			stream.Close()
+			continue
+		}
+		store, err := holder.NewStore(filepath.Dir(owner.directory))
+		if err != nil {
+			return nil, err
+		}
+		record, err := store.Read(liveObjectKey(id, ref))
+		if os.IsNotExist(err) {
+			needed[name] = true
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if record.Deleted || record.Deleting {
+			return nil, holder.ErrDeleted
+		}
+		if record.Origin.Ref != ref.Service().String() {
+			return nil, holder.ErrConflict
+		}
+		if record.Complete {
+			stream, err := owner.storage.HolderLocal(filepath.Dir(owner.directory))(ctx, record)
 			if err != nil {
 				return nil, err
 			}
-			path := local.Path
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(owner.directory, path)
-			}
-			info, err := os.Stat(path)
+			stream.Close()
+			continue
+		}
+		if record.Provider != nil && record.Provider.Peer != nil {
+			alive, err := record.Provider.Peer.Alive()
 			if err != nil {
-				return nil, fmt.Errorf("Live completed carrier: %w", err)
+				return nil, err
 			}
-			if !info.Mode().IsRegular() {
-				return nil, errors.New("Live completed carrier is not regular")
-			}
-			continue
-		}
-		clear(key[:])
-		if group != nil && group.Connected() {
-			continue
-		}
-		if saved != nil && holder != nil {
-			connection, err := memorycheckpoint.DialLiveHolder(ctx, *holder)
-			if err == nil {
-				connection.Close()
+			if alive {
 				continue
 			}
 		}

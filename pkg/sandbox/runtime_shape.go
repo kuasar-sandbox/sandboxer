@@ -19,7 +19,8 @@ import (
 // Launch contributes access and provenance only; cfg remains authoritative for
 // the effective runtime configuration and root/data-disk layout.
 type DeriveRuntimeOptions struct {
-	Launch LaunchSpec
+	HolderExecutable string
+	Launch           LaunchSpec
 	// EnableCheckpoint selects the same versioned writer policy as RuntimeSpec.
 	// Candidate source writers are inspected without taking directory ownership;
 	// Launch rechecks them after acquiring the owner. No writer is opened here.
@@ -341,6 +342,7 @@ func deriveBoundRuntimeSpec(ctx context.Context, cfg *config.SandboxConfig, opts
 	}
 	spec := runtimeSpecFromConfig(cfg, shapes)
 	spec.EnableCheckpoint = opts.EnableCheckpoint
+	spec.HolderExecutable = opts.HolderExecutable
 	spec.CheckpointMode = opts.CheckpointMode
 	spec.BaseRoot, spec.SandboxID, spec.PathID = opts.BaseRoot, opts.SandboxID, opts.PathID
 	return spec, nil

@@ -60,6 +60,8 @@ import (
 type Options struct {
 	LiveFrom            []live.Input
 	LiveFiles           map[int]*os.File
+	LiveRefs            []string // Complete inventory from the same Live publication.
+	HolderExecutable    string
 	RunID               string // identity of this new execution, independent of retained disks
 	storage             *artifact.ProcessStorage
 	Storage             *artifact.ProcessStorage // borrowed shared artifact and Live receiving access
@@ -238,7 +240,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		if opts.storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
 		}
-		owner, err := opts.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles})
+		owner, err := opts.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, Executable: opts.HolderExecutable})
 		if err != nil {
 			return -1, err
 		}
@@ -557,12 +559,6 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		SandboxID:  opts.SandboxID,
 		Context:    sandbox.ControllerWorkContext(ctx),
 		Logf:       logf,
-	}
-	if opts.EnableCheckpoint {
-		hookOptions.Retained, err = sandbox.PreviousCaptureRetention(filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), opts.SandboxID)
-		if err != nil {
-			return -1, err
-		}
 	}
 	hooks, err := resctl.NewControllerHooks(hookOptions, &snapCfg)
 	if err != nil {

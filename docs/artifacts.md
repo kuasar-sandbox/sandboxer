@@ -108,8 +108,8 @@ identity in E and produces an unannotated S reference. This metadata limitation
 does not block memory capture or weaken runtime-format and digest checks.
 Malformed incoming snapshot declarations are still errors.
 
-When representable, the declaration is attached before the holder commits its
-existing CaptureRecord, so a lost reply or later background save cannot replace
+When representable, the declaration is attached before the parent commits the
+capture projection in the content record, so a lost reply or later background save cannot replace
 it with the host's current default. Re-exporting an existing unannotated source
 does not invent a declaration. There is no new runtime column,
 data-reading path, or declaration-versus-payload validator. Deliver the updated
@@ -498,7 +498,7 @@ sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
 sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
   --live-from uds:/run/sandbox/live.sock
 sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
-  --live-from fd:3 --live-from U=tcp:node-c:19090
+  --live-from uds:/run/sandbox/live.sock --live-from U=tcp:node-c:19090
 ```
 
 `SOURCE` is an existing E/S reference or path, a frozen `*.json` DiskV1 file,
@@ -533,11 +533,88 @@ The instance's `--checkpoint-mode=local|bundle` (default `local`) applies to new
 memfd saves, Live reception and later BindDisk. Explicit mode requires
 `--enable-checkpoint`; `checkpoint create --mode` is rejected. Existing carriers
 keep their format. Holders are created on demand without another enable switch.
-The run process can outlive its VM while retained Live layers finish or borrowed
-readers remain. Each completed layer switches independently; new reads do not wait
+Independent Holder processes outlive the run process while retained Live layers finish. Each completed layer switches independently; new reads do not wait
 for older reads to drain. Only after the whole selected Live closure is complete
 may the original publisher disappear. Store/location/runtime dependencies keep
 their ordinary availability requirements.
+
+<a id="unified-holder"></a>
+
+### Independent Holder and content SDK
+
+A foreground `sandbox-ctl holder` localizes content independently of run, restore
+or BindDisk. It accepts exactly one source mode: one Live endpoint with a fixed,
+complete list of same-source `--live-ref` values, or one inherited frozen memfd.
+It never adds objects to that process after startup.
+
+```bash
+# Supply every liveRefs entry from the publication report.
+mapfile -t refs < <(python3 -c 'import json; print("\n".join(json.load(open("publication.json"))["liveRefs"]))')
+args=()
+for ref in "${refs[@]}"; do args+=(--live-ref "$ref"); done
+sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
+  --live-from uds:/run/sandbox/live.sock "${args[@]}" \
+  --manifest-config manifest.yaml --checkpoint-mode local --json
+
+# The launcher has explicitly inherited one frozen read-only source as FD 3.
+sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
+  --mem-from 3 --mem-ref "$MEM_ID" --manifest-config manifest.yaml --json
+```
+
+Run the consumer after reading the first complete ready JSON line; the Holder
+continues in the foreground. A run/restore with the same BaseDir and Live root
+can reuse its recorded source without an upstream argument. Reuse the actual
+source directory and customer key. A ready line identifies the committed fixed
+object set and connectable provider, not completion of all payloads or old VMM
+cleanup. When all objects are already local, it reports `complete=true`,
+`pending=0` and `provider=null` without starting a listener.
+
+| Option | Contract |
+| --- | --- |
+| `--checkpoint-dir` | Required canonical protected directory; existing path and GC validation applies |
+| `--live-from [NAME=]ENDPOINT` | Exactly one UDS, TCP or connected `fd:N` upstream in Live mode |
+| `--live-ref REF` | Fixed same-source inventory; identical refs deduplicate, conflicting constraints fail |
+| `--mem-from N`, `--mem-ref MEM_ID` | Exactly one inherited FD, N ≥ 3, and one exact committed frozen descriptor |
+| `--checkpoint-mode local\|bundle` | Default local; applies to newly generated carriers, preserving valid existing output |
+| `--manifest-config FILE` | Existing storage, customer-key and Secret Plugin configuration |
+| `--resource-ctl`, `--resource-id H`, `--resource-from R` | All-or-none managed memfd group; forbidden for Live |
+| `--json` | One ready line on stdout; diagnostics on stderr |
+
+FD input requires the complete list before protocol bytes are consumed. Root-only
+`run --live-from fd:N` is rejected: prestart the Holder with the publication
+report instead. A connected stream is inherited by one Holder. Reconnectable
+UDS/TCP sources may later start another fixed Holder for missing objects.
+SDK launchers accept the complete inventory in `artifact.LiveOptions.Refs` or
+`sandbox.LaunchSpec.LiveRefs`; an already known batch is not split into one
+process per Open. Readiness-output loss checks exact records and process identity
+before any new attempt. Creation never overwrites a deletion tombstone.
+
+Consumers use `holder.Open`, `Source.ReadAt` and `Close`, with one abstract UDS
+connection per object: `@kuasar.holder.<128-bit-instance-ID>`. The service
+checks peer UID; the SDK checks protected provider PID, boot ID and start time.
+Both require the same host network namespace and process-identity view.
+There is no source FD transfer, reader token, RAM pin, or budget operation in
+the content protocol. Local artifact and ordinary graph guards still protect
+opened content.
+
+Wire version 1 uses a bounded 64 KiB JSON header preceded by a little-endian
+u32 length. SOURCE and LAYOUT bind metadata once. Layout pages contain a u64
+logical start, u16 count (at most 1024), then u8 kind/u64 length runs.
+READ carries only id/offset/length, at most 256 KiB; DATA identifies that request
+in its JSON header and carries the raw binary body. At most 16 reads are in flight per connection.
+Source I/O runs outside the frame write lock; frames never interleave.
+Cancellation stops writing the caller's buffer while the SDK drains its owned
+response buffer. IDs are not reused, and Close joins pending activity.
+
+One authoritative completion commit precedes SOURCE notification. The SDK
+switches to the ordinary local reader and drains old reads. EOF or lost notification
+permits one reread of completion state; it does not poll, reconnect upstream,
+restart a Holder, or redownload a missing committed file.
+Transient save failures retry while their source is valid; output commit retries
+do not encode again. One permanently failed Live object does not cancel another
+valid slow object. Internal DELETE follows the [complete keep graph](#checkpoint-history),
+rejects live readers, commits deleting before cancellation, and joins object I/O
+without holding the global publication fence.
 
 ### Service lifetime
 
@@ -938,32 +1015,34 @@ Snapshot ZIP and configuration are also strict, bounded, and canonical. `config.
 
 ### Node-local checkpoint memory descriptor
 
-Named local fast capture uses a separate strict profile: a zero-length memory
-prefix followed by `config.json`, `state.json`, `snapshot.cfg`, and
-`memory.checkpoint.json`. The fixed descriptor contains version, memory ID,
-checkpoint ID, logical RAM size, a content-identified map reference, ordered
-internal parent refs, and the current working-set selection. The external
-`from_refs` suffix stays in `snapshot.cfg`.
+Named local fast capture uses a strict profile: a zero-length memory prefix,
+followed by `config.json`, `state.json`, `snapshot.cfg` and
+`memory.checkpoint.json`. Descriptor version 2 contains only its version and
+MEM_ID. The exact `.holder/<MEM_ID>.json` content record owns the immutable
+logical size, content-identified M/D/R map, role, ordered internal parents,
+working-set selection, capture identity and committed S/E pair. The external
+`from_refs` suffix remains in `snapshot.cfg`. IDs are never reused; readers
+do not scan for a latest or unique-looking match.
 
-The map is an independent existing image carrier containing fixed M/D/R
-bitmaps; it is not placed inside the bounded ZIP. A mutable record under
-`memory/<sha256(checkpointID)>/<memoryID>.json` identifies one exact attempt
-and its published payload. An aborted retry uses a new memoryID and increasing
-epoch; it never replaces an older receipt's JSON or RAM pin. The stable preparation
-writer lock remains `memory/<sha256(checkpointID)>.json.lock` across attempts. `current-memory.json` locates the SID's latest obligation. Neither
-socket identity nor write progress changes the fixed S identity. Missing or
-inconsistent required records are errors, never an empty memory layer.
+The independent existing image carrier holds the M/D/R bitmaps outside the
+bounded ZIP. Ordinary dirty Data is M∩D; working-set Data is M. Zero is R\M;
+everything else is Hole, with M taking precedence. D\M is not Zero.
+Provider changes do not change content identity or duplicate mutable metadata
+in S. Missing or inconsistent required records are errors, not empty layers.
 
-The record also binds the independent holder directory and the stable RAM-proof
-inode by device/inode and a random nonce. `<record path>.ram.lock` is distinct from the checkpoint
-GC lock. Capture JSON records (including aborted preparations) and their stable writer
-and RAM-proof locks remain until terminal BaseDir deletion. A newer current
-locator or an unreferenced source does not prove that a resource receipt has
-consumed the old release/abort fact. These small metadata files therefore grow
-with the number of captures; payloads, maps and carriers still follow graph GC. FileReady records can be read without a live holder. A committed, retired
-record with RAMReleased but no FileReady is a lost source: the common reader
-reports an explicit error while the SID's physical RAM obligation is complete.
-It never adopts an unpublished payload based on file existence alone.
+One RecordStore publishes provider, completion evidence, errors, owned staging
+paths and monotonic deletion under short metadata locks. It validates the
+current owner before updates; payload I/O and waiting run outside those locks.
+A complete record opens its exact ordinary local artifact without contacting an
+upstream, redumping, or rescanning payload bytes to infer completion. Missing or
+corrupt committed output is an error. An unavailable pending provider is not
+proof of content completion.
+
+Content records contain no resource balance, release acknowledgment or
+RAMReleased field. The coordinator keeps CID accounts outside checkpoint
+directories. Legacy descriptor version 1 and completed capture records remain
+readable at the ordinary file boundary only; active legacy responsibilities must
+be drained before the matched upgrade.
 
 Both local tarstream and Bundle capture can carry this profile. The local Bundle
 adapter commits each small descriptor/map and later payload as an ordinary
@@ -1145,8 +1224,10 @@ If a `from_refs` memory lower is a recorded node-local memory object, its exact
 carrier digest and inode identify the map, payload, capture record and internal
 parent graph to retain, including through a named location. Ordinary lowers stay
 opaque. A lower's historical execution, disk and external memory configuration
-does not add recursive dependencies. `current-memory.json` is a latest-location
-hint, not a durable root. Recovery, accounting and GC enumerate every capture.
+does not add recursive dependencies. New captures are enumerated from `.holder`
+content records; recovery and GC validate the complete content graph. Legacy
+`current-memory.json` is only a location hint for completed legacy captures.
+Resource accounting independently enumerates CID accounts.
 
 Bundle candidate locations are resolved only when the existing selector visits
 that source: current Bundle first, then ordered refs, then remote. A current hit
@@ -1179,9 +1260,10 @@ A committed Pause remains successful if cleanup fails. If a memory reader pin
 prevents the exclusive collection lock, `CleanupCheckpoint` returns
 `artifact.ErrCheckpointMemoryReadersBusy` after logical backend revocation;
 pinned physical files remain unchanged. The managed owner may defer this collection and finish ordinary paused
-runtime cleanup without waiting for the memory save. The holder-retirement worker
-retries collection after memory release and runner fencing while the sandbox is
-paused, including when its RunDir ownership has already been cleared.
+runtime cleanup without waiting for the memory save. The run-end worker retries
+paused collection after R0 cleanup and runner fencing; content completion permits
+later collection independently. This also applies when RunDir ownership has
+already been cleared.
 
 For other cleanup failures, the last durable RunDir ownership marker remains until
 checkpoint cleanup and ordinary paused cleanup succeed. The existing worker
@@ -1211,23 +1293,31 @@ Restoring an older disk version can materialize a new E while RAM still comes
 from the selected S; these are not a new S/E pair. Trusted `MemoryRefs` retain
 only the memory graph and never promote historical execution/disk configurations.
 
-CaptureRecord normally writes version 2 and reads legacy version 1, which can be
-upgraded when revoked. A capture using negotiated
-[deferred VMM retirement](#physical-retirement) writes version 3 with the exact
-VMM identity used for exit verification; current readers accept versions 1, 2
-and 3. Version 3 requires that identity, while versions 1 and 2 cannot carry it.
-The fixed Descriptor remains
-version 1. Monotonic `Deleted` rejects new Open; existing typed views
-continue and may switch to completed files. Business lists omit uncommitted,
-Aborted and Deleted records; full inventory still serves settlement. Deleted is
-not RAMReleased; saved Deleted + FileReady + RAMReleased need not become Discarded.
-The live holder serializes Delete, Open/dual-FD sends, FileReady and cancellation.
-After RuntimeRetired it keeps the directory pin and memfd, drops only its RAM pin
-and attempts independent EX proof of the original inode/nonce. External references
-restore protection and saving; otherwise it cancels and joins the entire writer,
-closes RAM, then atomically publishes RAMReleased + Discarded. Late FileReady is
-forbidden. Cancellation needs no directory EX, so other holders cannot block it;
-ordinary GC later reclaims physical files.
+Unified content records use version 1; the compatibility CaptureState projection
+uses lifecycle version 4 and never becomes a second writable content authority.
+New S descriptors use version 2 and an exact MEM_ID. Old completed file records
+are readable, but old active FD/RAM-pin responsibilities block upgrade.
+
+Public checkpoint deletion first withdraws the name and quota slot. Open typed
+views and descendants remain valid. Internal content DELETE is a separate final
+step after the caller supplies a complete keep graph: current and retained roots,
+memory parents, Live imports, bound disks, Bundle membership and opening-reader
+guards all participate. The background owner is not itself a graph root.
+
+Deletion takes the publication fence, validates that graph, acquires an object
+deletion guard and durably marks deleting. New opens, retains and completion
+commits are then rejected. The fence is released before RPC, cancellation or
+waiting for writer/source I/O. Raw DELETE without the committed intent is
+rejected. Another object's reader does not prevent deleting this unreferenced
+object. Existing readers of this object return IN_USE rather than being killed.
+
+Cancellation joins the exact writer and source reads, removes only registered
+task-owned staging/candidate outputs, and commits deleted. Shared blobs remain
+subject to ordinary graph GC. Completion, progress or error updates by a stale
+owner cannot overwrite deleting/deleted. Restart/GC resumes an intent committed
+before RPC or a candidate written before completion commit. Once deletion starts,
+cleanup retries do not reopen the upstream or restart saving. Resource release
+remains an independent CID transaction outside the content directory.
 
 <a id="secret-plugins"></a>
 
@@ -1440,32 +1530,29 @@ S/E suffix geometry, deterministic ZIP encoding and sparse prefix/append views a
 
 ## Deferred physical retirement of a frozen runtime
 
-For managed checkpoint pauses, completion of runtime retirement and release of
-its physical RAM are separate events. The retained holder owns pending save and
-release work; keep its files and process under the node owner until that work
-finishes. Publish the selected capture before relying on it on another node.
-The [checkpoint workflow](block-storage.md#checkpoints) defines the local and
-portable completion boundaries.
+Logical runtime retirement and physical cleanup remain separate. After the
+irreversible checkpoint commit, the Runtime fences old execution, joins backends,
+releases ordinary disk and RunDir ownership, and seals usage. Reset TAP closes
+the paused CH's TAP/TAPFD references without guest hot-unplug or device resume,
+then sandbox-ctl sends SIGKILL. Only successful fencing, exact VMM identity and
+the negotiated host/controller capability permit RuntimeRetired before full CH
+exit. Existing TAPFD OPEN retries explicit TUNSETIFF EBUSY within its original
+overall timeout.
 
-For negotiated managed captures, an irreversible checkpoint commit fences the
-old execution, joins its backends, releases ordinary disk and RunDir ownership,
-seals usage and transfers the existing retained charge. Reset TAP closes the
-paused CH's TAP/TAPFD references without guest hot-unplug or device resume,
-then sandbox-ctl sends SIGKILL. Only successful fencing, exact VMM identity,
-and host/controller capability allow RuntimeRetired before full CH exit.
-Otherwise the existing synchronous retirement remains. Existing TAPFD OPEN
-retries only explicit TUNSETIFF EBUSY within its original overall timeout.
+The independent Holder already owns the committed frozen content and, when
+managed, its transferred memory quota. The original Runtime's cleanup worker
+joins the sole CH reaper and releases private mappings independently of Holder
+localization. Delayed CH exit delays R0's resource end and H0's final quota release,
+not logical retirement or a newly admitted R1. The content record's
+ExecutionRetired flag is the logical boundary, never physical release proof.
 
-The same holder joins the sole CH reaper and releases retired private mappings
-as part of its existing background save. RuntimeRetired is not RAMReleased:
-local CaptureRecord v3 carries exact VMM PID/start time, boot ID and cgroup
-dev/inode; physical release requires actual thread-group exit and the existing
-RAM pin proof. The successor's B plus all unsettled R accounting is unchanged.
+Resource inventory checks exact boot ID, PID/start time and owned cgroup identity.
+H0 can end content work first, but its fixed charge is released only after both
+H0 and source R0 have ended. H0 death before R0 cleanup preserves that charge.
 Retired CH cleanup never rewrites the shared usage path; the unobserved native
-CPU tail is unknown. S/E, Bundle and tarstream formats are unchanged. An older
-host without the capability uses the original record version and synchronous
-CH exit. Older readers fail closed on local v3 records; handle these local
-captures before downgrading a node to a reader that does not support v3.
+CPU tail is unknown. Portable S/E, Bundle and tarstream formats are unchanged.
+Deploy matching components after draining old active responsibilities; old
+completed artifacts are adapted only at the ordinary read boundary.
 
 <a id="related"></a>
 

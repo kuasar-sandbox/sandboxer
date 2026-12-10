@@ -8,6 +8,7 @@ umask 077
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
 source "$E2E_LIB/sandboxer/tarstream.sh"
 source "$E2E_LIB/sandboxer/case_timing.sh"
+export PYTHONPATH="$E2E_LIB/sandboxer${PYTHONPATH:+:$PYTHONPATH}"
 : "${WORK:?WORK is required}"
 : "${OUT:?OUT is required}"
 : "${E2E_IMAGE:?E2E_IMAGE is required}"
@@ -75,13 +76,15 @@ cleanup() {
     # A failed assertion must not leave an intentionally ENOSPC-blocked holder.
     # Fence only records in this case's private directory and exact generation.
     python3 - "$BASE_ROOT" "$SID" <<'PY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import json, os, pathlib, signal, sys
-for path in pathlib.Path(sys.argv[1]).glob('*/checkpoint/memory/*/*.json'):
+for path in pathlib.Path(sys.argv[1]).glob('*/checkpoint/.holder/*.json'):
     try:
-        r = json.loads(path.read_text())
+        r = read_capture(path)
         if r['producer']['sandbox_id'] != sys.argv[2]:
             continue
         h = r['holder']
+        if h is None: continue
         stat = pathlib.Path(f"/proc/{h['pid']}/stat").read_text().rsplit(')', 1)[1].split()
         if int(stat[19]) == h['start_time']:
             os.kill(h['pid'], signal.SIGKILL)
@@ -162,39 +165,27 @@ PY_OWNER_ENOSPC
 }
 check_pending_memory() {
     python3 - "$CP_DIR" "$OUT/first.json" "$OUT/first-record.json" "$RUN_ROOT/$PATH_ID" "$SID" "$1" <<'PY_PENDING_MEMORY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import hashlib,json,os,pathlib,stat,sys
 root=pathlib.Path(sys.argv[1])
 if sys.argv[6]=='initial':
-    loc=json.loads((root/'current-memory.json').read_text())
+    r=capture(root,checkpoint_id='first')
 else:
-    loc=json.load(open(sys.argv[3]))
-record=root/'memory'/hashlib.sha256(loc['checkpoint_id'].encode()).hexdigest()/(loc['memory_id']+'.json')
-r=json.loads(record.read_text())
-assert (r['checkpoint_id'],r['memory_id'],r['epoch'])==(loc['checkpoint_id'],loc['memory_id'],loc['epoch']), (r,loc)
-assert r['snapshot_ref']==json.load(open(sys.argv[2]))['snapshotRef'] and r['producer']['sandbox_id']==sys.argv[5], r
-assert r['committed'] and r['runtime_retired'] and not r['file_ready'] and not r['ram_released'], r
-assert not r.get('aborted') and not r.get('discarded'), r
+    original=json.load(open(sys.argv[3]))
+    r=capture(root,memory_id=original['memory_id'])
+assert r['snapshot_ref']==json.load(open(sys.argv[2]))['snapshotRef'] and r['producer']['sandbox_id']==sys.argv[5],r
+assert r['committed'] and r['runtime_retired'] and not r['file_ready'] and not r['deleted'] and not r['deleting'],r
 baseline=pathlib.Path(sys.argv[3])
 if sys.argv[6]!='initial':
-    original=json.loads(baseline.read_text())
-    for key in ('version','producer','checkpoint_id','host_operation_id','memory_id','epoch','snapshot_ref','sandbox_ref','holder'):
-        assert r.get(key)==original.get(key), (key,r,original)
+    for key in ('origin','memory_id','holder_cid','holder'):
+        assert r[key]==original[key],(key,r,original)
 run=pathlib.Path(sys.argv[4])
-if sys.argv[6]!='ready':
-    assert not os.path.lexists(run), ('ordinary RunDir survived failed restore or pause',run)
-holder=r['holder']; service=pathlib.Path(holder['directory']['path'])
-assert service.parent.resolve()==run.parent.resolve() and service!=run, (service,run)
-st=service.lstat()
-assert stat.S_ISDIR(st.st_mode) and (st.st_dev,st.st_ino)==(holder['directory']['device'],holder['directory']['inode']), holder
-assert pathlib.Path(holder['socket_path'])==service/'m.sock' and pathlib.Path(holder['socket_path']).is_socket(), holder
-assert json.loads((service/'identity.json').read_text())['holder']==holder, holder
-process=pathlib.Path(f"/proc/{holder['pid']}/stat").read_text().rsplit(')',1)[1].split()
-assert process[0]!='Z' and int(process[19])==holder['start_time'], holder
-pin=pathlib.Path(str(record)+'.ram.lock'); st=pin.lstat(); identity=holder['ram_lock']
-assert stat.S_ISREG(st.st_mode) and (st.st_dev,st.st_ino)==(identity['device'],identity['inode']), holder
-assert len(pin.read_bytes())==32 and pin.read_bytes().hex()==identity['nonce'], holder
-if sys.argv[6]=='initial':
-    baseline.write_text(json.dumps(r))
+if sys.argv[6]!='ready':assert not os.path.lexists(run),('ordinary RunDir survived',run)
+assert alive(r['holder']),r
+assert r['provider']['ref']=='@kuasar.holder.'+r['holder_cid'],r
+assert any(line.rstrip().endswith(r['provider']['ref']) for line in pathlib.Path('/proc/net/unix').read_text().splitlines()),r
+assert not list(root.glob('memory/*/*.ram.lock')),'legacy RAM pin was created'
+if sys.argv[6]=='initial':baseline.write_text(json.dumps(r))
 PY_PENDING_MEMORY
 }
 start() {
@@ -306,12 +297,12 @@ hold_payload_failure() {
 import json,pathlib,resource,sys,time
 root,record,log,proof=map(pathlib.Path,sys.argv[1:])
 r=json.loads(record.read_text());holder=r['holder']
-assert r['committed'] and r['runtime_retired'] and not r['file_ready'] and not r['ram_released'],r
+assert r['committed'] and r['runtime_retired'] and not r['file_ready'],r
 def identity():
     parts=pathlib.Path(f"/proc/{holder['pid']}/stat").read_text().rsplit(')',1)[1].split()
     assert parts[0]!='Z' and int(parts[19])==holder['start_time'],holder
 deadline=time.monotonic()+30
-while not any('checkpoint memory save retained for retry:' in line and 'no space left on device' in line for line in log.read_text().splitlines()):
+while not any('holder object ' in line and 'no space left on device' in line for line in log.read_text().splitlines()):
     identity()
     assert time.monotonic()<deadline,'holder did not encounter the injected ENOSPC'
     time.sleep(.02)
@@ -386,12 +377,12 @@ PY_FORMAT
 capture second --no-wait-for-previous-memory-save
 S_SECOND="$(snapshot_path second)"
 python3 - "$CP_DIR" "$OUT/first-record.json" "$OUT/second-record.json" "$OUT/second.json" "$OUT/keep-second.json" "$FIXTURE_DIRECTORY" <<'PY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import hashlib,json,pathlib,sys
-root=pathlib.Path(sys.argv[1]); loc=json.loads((root/'current-memory.json').read_text())
-r=json.loads((root/'memory'/hashlib.sha256(loc['checkpoint_id'].encode()).hexdigest()/(loc['memory_id']+'.json')).read_text())
+root=pathlib.Path(sys.argv[1]); r=capture(root,checkpoint_id='second')
 first=json.load(open(sys.argv[2]));assert r['checkpoint_id']=='second' and r['memory_id']!=first['memory_id'],r
-for record in (r,json.loads((root/'memory'/hashlib.sha256(first['checkpoint_id'].encode()).hexdigest()/(first['memory_id']+'.json')).read_text())):
-    assert record['committed'] and record['runtime_retired'] and not record['file_ready'] and not record['ram_released'],record
+for record in (r,capture(root,memory_id=first['memory_id'])):
+    assert record['committed'] and record['runtime_retired'] and not record['file_ready'],record
 json.dump(r,open(sys.argv[3],'w'))
 result=json.load(open(sys.argv[4]))
 json.dump({'retain':[{'snapshot_ref':result['snapshotRef'],'sandbox_ref':result['sandboxRef']}], 'ref_locations':{'fixture':sys.argv[6]}},open(sys.argv[5],'w'))
@@ -430,11 +421,15 @@ PY
 wait "$SECOND_RUN"
 check_pending_memory ready
 python3 - "$CP_DIR" "$OUT/second-record.json" "$RUN_ROOT/$PATH_ID" "$SID" "$OUT/branched-run-identity.json" <<'PY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import hashlib,json,os,pathlib,sys
 root=pathlib.Path(sys.argv[1]);old=json.load(open(sys.argv[2]))
-r=json.loads((root/'memory'/hashlib.sha256(old['checkpoint_id'].encode()).hexdigest()/(old['memory_id']+'.json')).read_text())
-assert r['deleted'] and r['ram_released'] and r['discarded'] and not r['file_ready'],r
-assert not os.path.lexists(r['holder']['directory']['path']),r
+r=capture(root,memory_id=old['memory_id'])
+assert r['deleted'] and not r['file_ready'],r
+deadline=__import__('time').monotonic()+10
+while alive(old['holder']):
+    assert __import__('time').monotonic()<deadline,'deleted task did not end holder'
+    __import__('time').sleep(.02)
 run=pathlib.Path(sys.argv[3]);pid=run/(sys.argv[4]+'.pid');expected=json.load(open(sys.argv[5]));a,b=run.lstat(),pid.lstat()
 assert [a.st_dev,a.st_ino]==expected['run'] and [b.st_dev,b.st_ino]==expected['pid_file'] and pid.read_text()==expected['pid'],expected
 assert (run/'ctl.sock').is_socket()
@@ -451,21 +446,26 @@ capture third
 S_THIRD="$(snapshot_path third)"
 wait "$THIRD_RUN"
 python3 - "$CP_DIR" <<'PY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import json,pathlib,sys
-records={r['checkpoint_id']:r for r in (json.loads(p.read_text()) for p in (pathlib.Path(sys.argv[1])/'memory').glob('*/*.json'))}
+rows=captures(sys.argv[1]); wait_complete(sys.argv[1],[r['memory_id'] for r in rows if not r['deleted']])
+records={r['checkpoint_id']:r for r in captures(sys.argv[1])}
 assert set(records)=={'first','second','third'},records
 assert len({r['memory_id'] for r in records.values()})==3,records
-assert records['second']['deleted'] and records['second']['ram_released'],records['second']
+assert records['second']['deleted'],records['second']
 PY
 python3 - "$CP_DIR" "$FIRST_FORMAT" "$SECOND_FORMAT" <<'PY'
+from holder_records import capture, captures, read_capture, alive, wait_complete
 import json,pathlib,sys,tarfile,zipfile
-root=pathlib.Path(sys.argv[1]);records={r['checkpoint_id']:r for r in (json.loads(p.read_text()) for p in (root/'memory').glob('*/*.json'))}
+root=pathlib.Path(sys.argv[1]);records={r['checkpoint_id']:r for r in captures(root)}
 for checkpoint,mode in zip(('first','third'),sys.argv[2:4]):
     r=records[checkpoint]
-    assert r['runtime_retired'] and r['file_ready'] and r['ram_released'] and not r.get('deleted'),r
-    assert not pathlib.Path(r['holder']['socket_path']).exists(),r
+    assert r['runtime_retired'] and r['file_ready'] and not r.get('deleted'),r
+    assert r['holder'] is None and r['provider']['ref']==r['payload_ref'],r
     ref=r['payload_ref'];assert ref.startswith('file://'),ref
-    name=ref[7:].split('@',1)[0];assert pathlib.Path(name).name==name,ref
+    name=ref[7:].split('@',1)[0];path=pathlib.Path(name)
+    assert not path.is_absolute() and '..' not in path.parts and path.parts[0]=='.holder',ref
+    assert (root/path).resolve().is_relative_to(root.resolve()) and (root/path).is_file(),ref
     if mode=='bundle':assert '@manifest:' in ref and zipfile.is_zipfile(root/name),ref
     else:assert '@digest:' in ref and tarfile.is_tarfile(root/name),ref
 PY

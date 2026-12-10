@@ -18,7 +18,10 @@ func (e *TransportError) Unwrap() error { return e.Err }
 
 // ControllerError is an explicit TypeError response, distinct from a broken
 // stream that requires reconnect and StateSync.
-type ControllerError struct{ Message string }
+type ControllerError struct {
+	Message string
+	Reason  string
+}
 
 func (e *ControllerError) Error() string { return "controller: " + e.Message }
 
@@ -33,10 +36,13 @@ func IsTransportError(err error) bool {
 // consistency echo; it is never a balloon or cgroup command.
 type Client struct {
 	SocketPath string
+	ClientID   string
+	SandboxID  string
 
-	mu    sync.Mutex
-	conn  net.Conn
-	token string
+	mu          sync.Mutex
+	conn        net.Conn
+	token       string
+	releasedCID string // set only after an exact durable release acknowledgement
 }
 
 // Connect dials the controller socket. Idempotent: re-dialing closes
@@ -174,6 +180,12 @@ func (c *Client) roundTripContextLocked(ctx context.Context, req *Message, deadl
 			return nil, err
 		}
 	}
+	if req.ClientID == "" {
+		req.ClientID = c.ClientID
+	}
+	if req.SandboxID == "" {
+		req.SandboxID = c.SandboxID
+	}
 	if err := WriteMessage(conn, req); err != nil {
 		_ = conn.Close()
 		c.conn = nil
@@ -197,7 +209,7 @@ func (c *Client) roundTripContextLocked(ctx context.Context, req *Message, deadl
 	stopContextWatch()
 	_ = conn.SetDeadline(time.Time{})
 	if resp.Type == TypeError {
-		return resp, &ControllerError{Message: resp.Msg}
+		return resp, &ControllerError{Message: resp.Msg, Reason: resp.Reason}
 	}
 	return resp, nil
 }
@@ -548,10 +560,10 @@ func (c *Client) AdminList() ([]ReservationView, error) {
 		}
 		previous := after
 		for _, reservation := range resp.Reservations {
-			if reservation.SandboxID <= previous {
-				return nil, errors.New("client: admin_list page is not strictly ordered by sandbox ID")
+			if reservation.Key() <= previous {
+				return nil, errors.New("client: admin_list page is not strictly ordered by client ID")
 			}
-			previous = reservation.SandboxID
+			previous = reservation.Key()
 		}
 		reservations = append(reservations, resp.Reservations...)
 		if resp.ListNext == "" {
@@ -560,7 +572,7 @@ func (c *Client) AdminList() ([]ReservationView, error) {
 		if len(resp.Reservations) == 0 {
 			return nil, errors.New("client: admin_list returned an empty page with a continuation cursor")
 		}
-		last := resp.Reservations[len(resp.Reservations)-1].SandboxID
+		last := resp.Reservations[len(resp.Reservations)-1].Key()
 		if resp.ListNext != last || resp.ListNext <= after {
 			return nil, fmt.Errorf("client: admin_list continuation %q does not advance after %q", resp.ListNext, after)
 		}
@@ -615,61 +627,20 @@ func (c *Client) lockContext(ctx context.Context) error {
 	}
 }
 
-// Release relinquishes only this client's existing reservation token. Cleanup
-// has its own bounded lifetime because normal run cancellation may already have
-// interrupted the control RPC and closed its socket.
+// Release ends this exact CID with a bounded cleanup context. A stale session
+// is restored by Register; an unknown token alone never proves completion.
 func (c *Client) Release(reason string) error {
 	return c.ReleaseContext(context.Background(), reason)
 }
 
-// ReleaseContext makes a bounded, token-only cleanup attempt. A fresh transport
-// does not Admit or StateSync: neither a dead run nor an obsolete token may
-// recreate a reservation or take ownership of a replacement run. Release is
-// idempotent at the controller, so a lost ACK may be retried once with the same
-// token. Both attempts share DeadlineRelease, including reconnect time.
+// ReleaseContext preserves a retryable account until exact completion is confirmed.
 func (c *Client) ReleaseContext(ctx context.Context, reason string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, DeadlineRelease)
 	defer cancel()
-	if err := c.lockContext(ctx); err != nil {
-		return err
-	}
-	defer c.mu.Unlock()
-	tok := c.token
-	if tok == "" {
-		return nil
-	}
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if c.conn == nil {
-			if err := c.connectContextLocked(ctx); err != nil {
-				return fmt.Errorf("client: reconnect for release: %w", err)
-			}
-		}
-		resp, err := c.roundTripContextLocked(ctx, &Message{
-			Type: TypeRelease, Token: tok, Reason: reason,
-		}, DeadlineRelease)
-		if err != nil {
-			lastErr = err
-			if !IsTransportError(err) {
-				return err
-			}
-			continue
-		}
-		if resp.Type != TypeAck {
-			return fmt.Errorf("client: release reply %q", resp.Type)
-		}
-		if c.token == tok {
-			c.token = ""
-		}
-		return nil
-	}
-	return lastErr
+	return c.ReleaseInstance(ctx, reason)
 }
 
 // CacheBudgetResult is the controller's absolute cache grant and optional

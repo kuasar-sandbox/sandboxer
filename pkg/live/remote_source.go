@@ -20,6 +20,14 @@ type RemoteSource struct {
 	closed  bool
 }
 
+func (g *Group) Demand(ctx context.Context, ref string) error {
+	s, err := g.Session(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Demand(ref)
+}
+
 func (g *Group) Open(ctx context.Context, ref string, background bool) (*RemoteSource, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		session, err := g.Session(ctx)

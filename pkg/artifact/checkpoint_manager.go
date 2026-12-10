@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
@@ -217,12 +218,31 @@ func (s *ProcessStorage) DeleteCheckpoints(ctx context.Context, c Checkpoint, re
 	if err := diskDelete(ctx, disks); err != nil {
 		return err
 	}
+	var plans []holderDeletion
 	for _, ref := range refs {
 		if ref.MemoryID != "" {
+			record, err := memorycheckpoint.ReadRecord(dir, ref.ID, ref.MemoryID)
+			if err != nil {
+				return err
+			}
+			if record.Version == memorycheckpoint.ObjectCaptureVersion {
+				store, err := holder.NewStore(dir)
+				if err != nil {
+					return err
+				}
+				if err = store.MarkDeleting(ref.MemoryID, false); err != nil {
+					return err
+				}
+				plans = append(plans, holderDeletion{store, ref.MemoryID})
+				continue
+			}
 			if err := memorycheckpoint.DeleteCheckpoint(ctx, dir, memorycheckpoint.Reference{CheckpointID: ref.ID, MemoryID: ref.MemoryID}); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	if err := guard.Close(); err != nil {
+		return err
+	}
+	return executeHolderDeletion(ctx, plans)
 }

@@ -44,28 +44,37 @@ type HolderDirectoryIdentity struct {
 }
 
 type CaptureRecord struct {
-	Version         int            `json:"version"`
-	Producer        RunIdentity    `json:"producer"`
-	CheckpointID    string         `json:"checkpoint_id"`
-	HostOperationID string         `json:"host_operation_id,omitempty"`
-	MemoryID        string         `json:"memory_id"`
-	Epoch           uint64         `json:"epoch"`
-	SnapshotRef     string         `json:"snapshot_ref,omitempty"`
-	SandboxRef      string         `json:"sandbox_ref,omitempty"`
-	PayloadRef      string         `json:"payload_ref,omitempty"`
-	Committed       bool           `json:"committed"`
-	Aborted         bool           `json:"aborted,omitempty"`
-	Discarded       bool           `json:"discarded,omitempty"`
-	Deleted         bool           `json:"deleted,omitempty"`
-	RuntimeRetired  bool           `json:"runtime_retired"`
-	FileReady       bool           `json:"file_ready"`
-	RAMReleased     bool           `json:"ram_released"`
-	Holder          HolderIdentity `json:"holder"`
-	VMM             *VMMIdentity   `json:"vmm,omitempty"`
-	SaveError       string         `json:"save_error,omitempty"`
+	RuntimeClientID   string         `json:"runtime_client_id,omitempty"`
+	HolderClientID    string         `json:"holder_client_id,omitempty"`
+	SourceUnavailable bool           `json:"source_unavailable,omitempty"`
+	Version           int            `json:"version"`
+	Producer          RunIdentity    `json:"producer"`
+	CheckpointID      string         `json:"checkpoint_id"`
+	HostOperationID   string         `json:"host_operation_id,omitempty"`
+	MemoryID          string         `json:"memory_id"`
+	Epoch             uint64         `json:"epoch"`
+	SnapshotRef       string         `json:"snapshot_ref,omitempty"`
+	SandboxRef        string         `json:"sandbox_ref,omitempty"`
+	PayloadRef        string         `json:"payload_ref,omitempty"`
+	Committed         bool           `json:"committed"`
+	Aborted           bool           `json:"aborted,omitempty"`
+	Discarded         bool           `json:"discarded,omitempty"`
+	Deleted           bool           `json:"deleted,omitempty"`
+	RuntimeRetired    bool           `json:"runtime_retired"`
+	FileReady         bool           `json:"file_ready"`
+	RAMReleased       bool           `json:"ram_released"`
+	Holder            HolderIdentity `json:"holder"`
+	VMM               *VMMIdentity   `json:"vmm,omitempty"`
+	SaveError         string         `json:"save_error,omitempty"`
 }
 
 func (r CaptureRecord) Validate() error {
+	if r.Version == ObjectCaptureVersion {
+		if !validCheckpointID(r.CheckpointID) || !validID(r.MemoryID) || !r.Committed || r.SnapshotRef == "" || r.SandboxRef == "" || r.RAMReleased {
+			return errors.New("invalid unified capture projection")
+		}
+		return nil
+	}
 	if r.Holder.RAMLock.Nonce != "" {
 		b, err := hex.DecodeString(r.Holder.RAMLock.Nonce)
 		if err != nil || len(b) != 32 {
@@ -100,6 +109,9 @@ func (r CaptureRecord) Validate() error {
 // Lost separates source availability from the completed physical RAM obligation.
 // A later runtime based on an intact source may proceed once RAMReleased is true.
 func (r CaptureRecord) Lost() bool {
+	if r.Version == ObjectCaptureVersion {
+		return !r.FileReady && !r.Deleted && r.SourceUnavailable
+	}
 	return r.Committed && r.RuntimeRetired && r.RAMReleased && !r.FileReady && !r.Aborted && !r.Discarded && !r.Deleted
 }
 
@@ -227,7 +239,7 @@ func LockPreparation(directory, checkpointID string) (io.Closer, error) {
 // On error it still returns individually validated records. Inventory callers
 // must treat the error as incomplete inventory; positive identity lookups may
 // use those records without allowing an unrelated corrupt file to hide proof.
-func ListRecords(directory string) ([]CaptureRecord, error) {
+func listLegacyRecords(directory string) ([]CaptureRecord, error) {
 	entries, err := os.ReadDir(filepath.Join(directory, "memory"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -345,7 +357,7 @@ func checkpointRecords(directory, checkpointID string) ([]CaptureRecord, error) 
 	return records, nil
 }
 
-func ReadRecord(directory, checkpointID string, memoryID ...string) (*CaptureRecord, error) {
+func readLegacyRecord(directory, checkpointID string, memoryID ...string) (*CaptureRecord, error) {
 	if _, err := legacyRecordPath(directory, checkpointID); err != nil {
 		return nil, err
 	}

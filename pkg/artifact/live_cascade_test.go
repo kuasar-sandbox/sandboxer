@@ -88,8 +88,9 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	owner.workers <- struct{}{}
-	owner.workers <- struct{}{}
+	unblock := blockLiveHolderWrites(t, owner, planA.References()...)
+	defer unblock()
+	defer cleanupLiveHolder(t, owner)
 	access := storage.WithLiveOwner(owner)
 	ref, err := manifest.ParseRef(planA.Result.Ref)
 	if err != nil {
@@ -307,8 +308,7 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 	if _, err := fromB.ReadAt(ctx, got[:], 100); err != nil || got[0] != 0x5b {
 		t.Fatalf("pending cascade: %x %v", got, err)
 	}
-	<-owner.workers
-	<-owner.workers
+	unblock()
 	if err := owner.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}

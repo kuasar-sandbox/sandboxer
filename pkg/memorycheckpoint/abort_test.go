@@ -1,9 +1,7 @@
 package memorycheckpoint
 
 import (
-	"context"
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"golang.org/x/sys/unix"
 )
 
@@ -99,101 +96,4 @@ func TestAbortRecordRetainsMetadataOwnershipUntilPublication(t *testing.T) {
 		t.Fatalf("finished abort retained directory pin: %v", err)
 	}
 	exclusive.Close()
-}
-
-func TestHolderAbortClosesRAMBeforeMetadataRecovery(t *testing.T) {
-	for _, postRename := range []bool{false, true} {
-		t.Run(map[bool]string{false: "directory-unavailable", true: "rename-published-sync-failed"}[postRename], func(t *testing.T) {
-			directory := t.TempDir()
-			m, err := memory.Create("abort-holder", 4096)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer m.Close()
-			m.Bytes()[0] = 0x35
-			fd, err := ReadOnlyMemfd(m.FD())
-			if err != nil {
-				t.Fatal(err)
-			}
-			holder := testPrepareHolder(t, directory, fd, 4096)
-			record := holder.Record()
-			pin, err := PinDirectory(directory)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lockPath, _ := preparationLockPath(directory, record.Read().CheckpointID)
-			var restore func()
-			if postRename {
-				// The first real atomic write succeeds, then its post-rename
-				// directory-sync failpoint reports uncertainty to Update. Later
-				// publication stays blocked until this test releases recovery.
-				var calls atomic.Int32
-				var recovered atomic.Bool
-				record.mu.Lock()
-				record.writeJSON = func(path string, value any) error {
-					if calls.Add(1) == 1 {
-						if err := writeJSON(path, value); err != nil {
-							return err
-						}
-						return &recordPublishedError{errors.New("injected directory sync failure after rename")}
-					}
-					if !recovered.Load() {
-						return errors.New("metadata recovery not released")
-					}
-					return writeJSON(path, value)
-				}
-				record.mu.Unlock()
-				restore = func() { recovered.Store(true) }
-				t.Cleanup(restore)
-			} else {
-				var hidden string
-				hidden, restore = blockAbortMetadata(t, directory)
-				lockPath = filepath.Join(hidden, filepath.Base(lockPath))
-			}
-			var completions atomic.Int32
-			complete := func() error { completions.Add(1); return pin.Close() }
-			if err := holder.AbortWithCleanup(complete); err == nil {
-				t.Fatal("injected abort publication failure was hidden")
-			}
-			if record.Read().Aborted != postRename {
-				t.Fatalf("published abort fact=%v, want %v", record.Read().Aborted, postRename)
-			}
-			if _, err := fd.Stat(); !errors.Is(err, os.ErrClosed) {
-				t.Fatalf("failed abort retained RAM fd: %v", err)
-			}
-			if _, err := holder.listener.AcceptUnix(); !errors.Is(err, net.ErrClosed) {
-				t.Fatalf("failed abort retained listener: %v", err)
-			}
-			if _, err := os.Stat(record.Read().Holder.SocketPath); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("failed abort retained socket: %v", err)
-			}
-			// The original running VM retains its own mapping and can continue.
-			m.Bytes()[0] = 0x73
-			if m.Bytes()[0] != 0x73 {
-				t.Fatal("abort changed the original VM mapping")
-			}
-			select {
-			case <-holder.Done():
-				t.Fatal("metadata failure completed holder ownership early")
-			default:
-			}
-			assertAbortLocksHeld(t, directory, lockPath)
-			_ = holder.AbortWithCleanup(complete)
-			restore()
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if err := holder.Wait(ctx); err != nil {
-				t.Fatal(err)
-			}
-			holder.finish(nil) // ordinary completion also remains once-only
-			if completions.Load() != 1 || !record.Read().Aborted {
-				t.Fatalf("abort completion=%d record=%+v", completions.Load(), record.Read())
-			}
-			exclusive, err := ExclusiveDirectory(directory)
-			if err != nil {
-				t.Fatalf("completed abort kept directory pin: %v", err)
-			}
-			exclusive.Close()
-		})
-	}
 }

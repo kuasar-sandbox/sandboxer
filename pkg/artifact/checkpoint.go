@@ -550,11 +550,43 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 	if err != nil || physical != dir || !os.SameFile(pinned, current) {
 		return errors.New("checkpoint directory identity changed")
 	}
+
+	plans, busy, err := planHolderDeletion(dir, k)
+	if err != nil {
+		return err
+	}
+	// deleting excludes new readers, publication and completion. Join actual
+	// source I/O only after releasing the source graph's mutation fence.
+	if err = guard.Close(); err != nil {
+		return err
+	}
+	if err = executeHolderDeletion(ctx, plans); err != nil {
+		return err
+	}
+	guard, err = LockCheckpointSources(ctx, dir)
+	if err != nil {
+		return err
+	}
+	// Retention can change while cleanup ran. Recompute before ordinary file GC.
+	previousKeep := k
+	k, err = s.checkpointKeepPlan(ctx, c)
+	if err != nil {
+		return err
+	}
+	// Keep the separately authenticated current-disk files from the first
+	// plan too. A concurrent root removal can defer GC once, never delete a
+	// still-live current dependency during this collection.
+	for name := range previousKeep.files {
+		k.files[name] = true
+	}
+	if busy {
+		return ErrCheckpointMemoryReadersBusy
+	}
 	// First revoke names using the full durable graph. Holder and reader pins
 	// are not durable roots, and cannot prevent logical cancellation.
 	for _, record := range records {
 		ref := memorycheckpoint.Reference{CheckpointID: record.CheckpointID, MemoryID: record.MemoryID}
-		if record.Committed && !record.Aborted && !record.Deleted && !k.memoryVersions[ref] {
+		if record.Version != memorycheckpoint.ObjectCaptureVersion && record.Committed && !record.Aborted && !record.Deleted && !k.memoryVersions[ref] {
 			if err := memorycheckpoint.DeleteCheckpoint(ctx, dir, ref); err != nil {
 				return err
 			}

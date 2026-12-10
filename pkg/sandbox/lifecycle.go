@@ -46,6 +46,7 @@ import (
 
 // RunOptions controls a single sandbox-ctl run invocation.
 type RunOptions struct {
+	HolderExecutable         string // installed sandbox-ctl; resolved before a frozen capture
 	RunID                    string // exact execution identity, independent of retained disks
 	runtime                  *Runtime
 	memoryAsyncDisabled      bool
@@ -56,6 +57,7 @@ type RunOptions struct {
 	CheckpointMode           string // local|bundle for newly saved checkpoint data
 	LiveFrom                 []live.Input
 	LiveFiles                map[int]*os.File
+	LiveRefs                 []string // Complete inventory from the same Live publication.
 	CurrentRun               *artifact.CurrentRun
 	checkpointPlan           *CheckpointDiskPlan
 	checkpointStorage        *artifact.ProcessStorage
@@ -201,7 +203,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		if storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
 		}
-		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles})
+		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, Executable: opts.HolderExecutable})
 		if err != nil {
 			return -1, err
 		}
@@ -346,7 +348,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		return -1, err
 	}
 	shape, err := deriveBoundRuntimeSpec(ctx, shapeCfg, DeriveRuntimeOptions{
-		Launch: launch, EnableCheckpoint: opts.EnableCheckpoint, CheckpointMode: opts.CheckpointMode, BaseRoot: opts.BaseRoot, SandboxID: opts.SandboxID, PathID: opts.PathID,
+		Launch: launch, HolderExecutable: opts.HolderExecutable, EnableCheckpoint: opts.EnableCheckpoint, CheckpointMode: opts.CheckpointMode, BaseRoot: opts.BaseRoot, SandboxID: opts.SandboxID, PathID: opts.PathID,
 	}, nil)
 	if err != nil {
 		return -1, err
@@ -1858,7 +1860,7 @@ func handleSnapshotRequest(
 		return ctl.Response{}, err
 	}
 	defer func() {
-		if save != nil && !save.holder.Record().Read().Committed {
+		if save != nil && !save.committed.Load() {
 			err = errors.Join(err, save.abort())
 		}
 	}()
@@ -2009,7 +2011,7 @@ func handleSnapshotRequest(
 	defer func() {
 		// Successful destroy mode transfers the barrier to
 		// destroyAfterSnapshot, which retains it until CH exits.
-		if (err == nil || save != nil && save.holder.Record().Read().Committed) && !req.ResumeAfter {
+		if (err == nil || save != nil && save.committed.Load()) && !req.ResumeAfter {
 			return
 		}
 		releaseMemoryBarrier()
@@ -2055,7 +2057,7 @@ func handleSnapshotRequest(
 		// Successful destroy mode leaves CH paused and keeps memory.high lifted
 		// until destroyAfterSnapshot completes its ordered VMM shutdown. Every
 		// running/error path restores enforcement before returning.
-		if (err == nil || save != nil && save.holder.Record().Read().Committed) && !req.ResumeAfter {
+		if (err == nil || save != nil && save.committed.Load()) && !req.ResumeAfter {
 			return
 		}
 		restored, restoreErr := restoreVMMMemoryHigh(cgroupPath, previousMemoryHigh)
@@ -2111,7 +2113,7 @@ func handleSnapshotRequest(
 			if recoveryTerminated {
 				return
 			}
-			if (err == nil || save != nil && save.holder.Record().Read().Committed) && !req.ResumeAfter {
+			if (err == nil || save != nil && save.committed.Load()) && !req.ResumeAfter {
 				return
 			}
 			forwarder.Resume()
@@ -2132,7 +2134,7 @@ func handleSnapshotRequest(
 			if recoveryTerminated {
 				return
 			}
-			if (err == nil || save != nil && save.holder.Record().Read().Committed) && !req.ResumeAfter {
+			if (err == nil || save != nil && save.committed.Load()) && !req.ResumeAfter {
 				return
 			}
 			pinger.Resume()

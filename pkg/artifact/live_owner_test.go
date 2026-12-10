@@ -60,9 +60,9 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Saturate the disk workers before opening the first foreground reader.
-			owner.workers <- struct{}{}
-			owner.workers <- struct{}{}
+			unblock := blockLiveHolderWrites(t, owner, ref.String())
+			defer unblock()
+			defer cleanupLiveHolder(t, owner)
 			first, _, err := owner.Open(ctx, ref, "")
 			if err != nil {
 				t.Fatal(err)
@@ -92,8 +92,7 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			if _, err := held.ReadAt(ctx, b[:], 512); err != nil || !bytes.Equal(b[:], payload[:32]) {
 				t.Fatalf("pending holder read: %x %v", b, err)
 			}
-			<-owner.workers
-			<-owner.workers
+			unblock()
 			if err := owner.Wait(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -101,26 +100,14 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 				t.Fatalf("aliases created extra owners: connections=%d opens=%d", connections.Load(), opens.Load())
 			}
 			second.Close()
-			closed := make(chan error, 1)
-			go func() { closed <- owner.Close() }()
-			select {
-			case err := <-closed:
-				t.Fatalf("holder closed with a live dependency: %v", err)
-			default:
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
 			}
 			if _, err := held.ReadAt(ctx, b[:], 2048); err != nil {
 				t.Fatalf("new holder read after local switch: %v", err)
 			}
 			held.Close()
 			holderReader.Close()
-			select {
-			case err := <-closed:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
 			if err := owner.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -163,7 +150,7 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			// A missing committed carrier is an explicit error, never a redownload.
 			for _, e := range reopened.record.Entries {
 				r, _ := manifest.ParseRef(e.Received.LocalRef)
-				if err := os.Remove(filepath.Join(reopened.directory, r.Path)); err != nil {
+				if err := os.Remove(filepath.Join(filepath.Dir(reopened.directory), r.Path)); err != nil {
 					t.Fatal(err)
 				}
 			}

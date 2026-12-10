@@ -19,6 +19,10 @@ import (
 
 const Version = 1
 
+// ObjectVersion stores only the exact MEM_ID in S. Geometry, maps and parents
+// are resolved from the single committed Holder object at the read boundary.
+const ObjectVersion = 2
+
 // RecordVersion changes only the local lifecycle protocol. The immutable
 // descriptor and data encodings keep Version. Old readers reject these records
 // rather than silently ignoring a revoked checkpoint.
@@ -31,9 +35,9 @@ const pageSize = 4096
 type Descriptor struct {
 	Version      int      `json:"version"`
 	MemoryID     string   `json:"memory_id"`
-	CheckpointID string   `json:"checkpoint_id"`
-	Size         uint64   `json:"size"`
-	MapRef       string   `json:"map_ref"`
+	CheckpointID string   `json:"checkpoint_id,omitempty"`
+	Size         uint64   `json:"size,omitempty"`
+	MapRef       string   `json:"map_ref,omitempty"`
 	Parents      []string `json:"parents,omitempty"`
 	WorkingSet   bool     `json:"working_set,omitempty"`
 }
@@ -57,6 +61,12 @@ func validCheckpointID(id string) bool {
 }
 
 func (d Descriptor) Validate() error {
+	if d.Version == ObjectVersion {
+		if !validID(d.MemoryID) || d.CheckpointID != "" || d.Size != 0 || d.MapRef != "" || len(d.Parents) != 0 || d.WorkingSet {
+			return errors.New("memory checkpoint: object reference duplicates authoritative metadata")
+		}
+		return nil
+	}
 	if d.Version != Version || !validID(d.MemoryID) || !validCheckpointID(d.CheckpointID) {
 		return errors.New("memory checkpoint: invalid descriptor identity or version")
 	}

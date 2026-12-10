@@ -2,6 +2,7 @@ package artifact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
@@ -12,6 +13,28 @@ type CaptureRecord = memorycheckpoint.CaptureRecord
 func ReadCheckpointCapture(ctx context.Context, directory string, producer CurrentRun, checkpointID string, memoryID ...string) (*CaptureRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// A logical checkpoint name may be reused by later runs. Resolve new
+	// objects using the complete producer identity rather than choosing latest.
+	var r *CaptureRecord
+	if len(memoryID) == 0 {
+		records, err := memorycheckpoint.ListObjectCaptures(directory)
+		if err != nil {
+			return nil, err
+		}
+		for _, candidate := range records {
+			if candidate.CheckpointID != checkpointID || candidate.Producer.SandboxID != producer.SandboxID || candidate.Producer.InstanceID != producer.InstanceID || candidate.Producer.RunID != producer.RunID {
+				continue
+			}
+			if r != nil {
+				return nil, errors.New("ambiguous capture for exact producer")
+			}
+			copy := candidate
+			r = &copy
+		}
+		if r != nil {
+			return r, nil
+		}
 	}
 	r, err := memorycheckpoint.ReadRecord(directory, checkpointID, memoryID...)
 	if err != nil {

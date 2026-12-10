@@ -120,6 +120,13 @@ func (k *checkpointKeep) retainMemory(ctx context.Context, raw string, scope pub
 			return err
 		}
 		k.sourceDirectories[physical] = true
+		if descriptor.Version == memorycheckpoint.ObjectVersion {
+			full, err := memorycheckpoint.ResolveDescriptor(child.relativeDir, *descriptor)
+			if err != nil {
+				return err
+			}
+			descriptor = &full
+		}
 		record, err := memorycheckpoint.ReadRecord(child.relativeDir, descriptor.CheckpointID, descriptor.MemoryID)
 		if err != nil {
 			return err

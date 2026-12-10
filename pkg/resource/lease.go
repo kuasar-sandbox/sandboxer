@@ -16,27 +16,47 @@ import (
 )
 
 const LeaseVersion = 1
+const InstanceLeaseVersion = 2
 
 // Lease is the immutable, per-sandbox lifecycle inventory record. Dynamic
 // resource state deliberately does not belong here; sandbox-ctl reports that
 // state over StateSync after a controller restart.
 type Lease struct {
-	Version          int      `json:"version"`
-	SandboxID        string   `json:"sandbox_id"`
-	PID              int      `json:"pid"`
-	ControllerSocket string   `json:"controller_socket"`
-	CgroupPath       string   `json:"cgroup_path"`
-	CapacityMemory   uint64   `json:"capacity_memory"`
-	CapacityCPUMilli uint64   `json:"capacity_cpu_milli"`
-	FloorMemory      uint64   `json:"floor_memory"` // existing inventory name for settled headroom
-	FloorCPUMilli    uint64   `json:"floor_cpu_milli"`
-	StartupMemory    uint64   `json:"startup_memory"` // configured cold startup headroom, before target alignment
-	ClientFeatures   []string `json:"client_features,omitempty"`
+	ClientID         string          `json:"client_id,omitempty"`
+	Role             string          `json:"role,omitempty"`
+	Process          ProcessIdentity `json:"process,omitzero"`
+	SourceClientID   string          `json:"source_client_id,omitempty"`
+	Version          int             `json:"version"`
+	SandboxID        string          `json:"sandbox_id"`
+	PID              int             `json:"pid"`
+	ControllerSocket string          `json:"controller_socket"`
+	CgroupPath       string          `json:"cgroup_path"`
+	CleanupScope     string          `json:"cleanup_scope,omitempty"`
+	CapacityMemory   uint64          `json:"capacity_memory"`
+	CapacityCPUMilli uint64          `json:"capacity_cpu_milli"`
+	FloorMemory      uint64          `json:"floor_memory"` // existing inventory name for settled headroom
+	FloorCPUMilli    uint64          `json:"floor_cpu_milli"`
+	StartupMemory    uint64          `json:"startup_memory"` // configured cold startup headroom, before target alignment
+	ClientFeatures   []string        `json:"client_features,omitempty"`
 }
 
 func (l Lease) Validate() error {
-	if l.Version != LeaseVersion {
+	if l.Version != LeaseVersion && l.Version != InstanceLeaseVersion {
 		return fmt.Errorf("lease version %d is unsupported", l.Version)
+	}
+	if l.Version == InstanceLeaseVersion {
+		if !ValidClientID(l.ClientID) || l.Process.PID != l.PID {
+			return fmt.Errorf("invalid instance lease identity")
+		}
+		if err := l.Process.Validate(); err != nil {
+			return err
+		}
+		if l.Role != RoleRuntime && l.Role != RoleHolder {
+			return fmt.Errorf("invalid instance lease role")
+		}
+		if l.Role == RoleHolder && !ValidClientID(l.SourceClientID) {
+			return fmt.Errorf("holder source identity required")
+		}
 	}
 	if l.SandboxID == "" {
 		return fmt.Errorf("lease sandbox_id is required")
@@ -49,6 +69,9 @@ func (l Lease) Validate() error {
 	}
 	if !filepath.IsAbs(l.CgroupPath) || filepath.Clean(l.CgroupPath) != l.CgroupPath {
 		return fmt.Errorf("lease cgroup_path must be a clean absolute path")
+	}
+	if l.Version == InstanceLeaseVersion && l.Role == RoleHolder {
+		return nil
 	}
 	if l.CapacityMemory == 0 || l.FloorMemory == 0 || l.FloorMemory > l.CapacityMemory {
 		return fmt.Errorf("lease memory bounds are invalid")
@@ -87,11 +110,10 @@ func LeasePath(controllerSocket, sandboxID string) string {
 
 // LeaseHandle owns the POSIX record lock for one sandbox lifetime.
 type LeaseHandle struct {
-	path      string
-	file      *os.File
-	canonical string // nonempty only for an unpublished handoff candidate
-	once      sync.Once
-	err       error
+	path string
+	file *os.File
+	once sync.Once
+	err  error
 }
 
 // POSIX process-associated record locks are released when the owning process
@@ -125,12 +147,12 @@ func createLease(l Lease, beforePublish func(string, *os.File)) (*LeaseHandle, e
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("lease mkdir %s: %w", dir, err)
 	}
-	path := LeasePath(l.ControllerSocket, l.SandboxID)
+	path := l.Path()
 	payload, err := json.Marshal(l)
 	if err != nil {
 		return nil, fmt.Errorf("lease encode: %w", err)
 	}
-	f, err := os.CreateTemp(dir, "."+LeaseFilename(l.SandboxID)+".tmp-*")
+	f, err := os.CreateTemp(dir, "."+filepath.Base(l.Path())+".tmp-*")
 	if err != nil {
 		return nil, fmt.Errorf("lease create temporary file: %w", err)
 	}
@@ -215,9 +237,6 @@ func (h *LeaseHandle) Close() error {
 	if h == nil {
 		return nil
 	}
-	// A lost handoff ACK may have published our inode. Use the held FD,
-	// never an open/close of our canonical inode, to detect that case.
-	_, _ = h.ConfirmPublished()
 	localLeaseHandles.Lock()
 	defer localLeaseHandles.Unlock()
 	h.once.Do(func() {
@@ -240,6 +259,24 @@ func (h *LeaseHandle) Close() error {
 		if err := h.file.Close(); h.err == nil && err != nil {
 			h.err = err
 		}
+	})
+	return h.err
+}
+
+// ReadLease reads one immutable record. Lock ownership must be checked
+// Leave closes this process's lease handle without erasing recovery evidence.
+// Use only when a resource operation's committed result is unknown.
+func (h *LeaseHandle) Leave() error {
+	if h == nil {
+		return nil
+	}
+	localLeaseHandles.Lock()
+	defer localLeaseHandles.Unlock()
+	h.once.Do(func() {
+		if localLeaseHandles.byPath[localLeasePath(h.path)] == h {
+			delete(localLeaseHandles.byPath, localLeasePath(h.path))
+		}
+		h.err = h.file.Close()
 	})
 	return h.err
 }

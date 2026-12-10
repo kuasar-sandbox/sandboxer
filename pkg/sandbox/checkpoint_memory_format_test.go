@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +27,7 @@ import (
 // No VMM is needed to verify that encoding does not change the frozen layer or
 // require a final payload before the initial checkpoint is readable.
 func TestCheckpointMemorySaveFormats(t *testing.T) {
+	binary := testHolderBinary
 	for _, mode := range []string{ctl.SnapshotModeLocal, ctl.SnapshotModeBundle} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -46,7 +46,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			cfg := &manifest.Config{Chunker: chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}}, Crypto: manifestcrypto.Config{Chunk: "aes", Manifest: "aes"}}
 			key := [32]byte{0x31, 0x72}
 			resolverClosed := false
-			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
+			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{spec: RuntimeSpec{HolderExecutable: binary}}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
 				CustomerKeyFn: func() ([32]byte, error) {
 					if resolverClosed {
 						return [32]byte{}, errors.New("borrowed resolver closed")
@@ -59,7 +59,6 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				t.Fatalf("prepare: %v %v", save, err)
 			}
 			defer save.abort()
-			resolverClosed = true
 			sink, err := save.newSink()
 			if err != nil {
 				t.Fatal(err)
@@ -111,7 +110,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			if err := sink.CommitSnapshot(ctx, rootRef, rootPath); err != nil {
 				t.Fatal(err)
 			}
-			backing, err := memorycheckpoint.OpenTop(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
+			backing, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,42 +133,32 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				}
 			}
 			check()
-			if err := save.holder.Record().Update(func(r *memorycheckpoint.CaptureRecord) { r.RuntimeRetired = true }); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Remove(runDir); err != nil {
-				t.Fatal(err)
-			}
+
+			resolverClosed = true
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
-			allow := make(chan struct{})
-			if err := save.holder.Start(func(ctx context.Context, reader io.ReaderAt) (string, error) { <-allow; return save.dump(ctx, reader) }, nil); err != nil {
-				t.Fatal(err)
+			select {
+			case <-save.process.Done():
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
 			}
-			if save.holder.Record().Read().FileReady {
-				t.Fatal("blocked writer published FileReady")
-			}
-			check()
-			close(allow)
-			// The live reader switches to the completed file and drops its RAM
-			// pin. Waiting for the holder must not require closing this reader.
-			if err := save.holder.Wait(ctx); err != nil {
+			if err := save.process.ExitError(); err != nil {
 				t.Fatal(err)
 			}
 			check()
-			r := save.holder.Record().Read()
-			if !r.FileReady || !r.RAMReleased {
-				t.Fatalf("unfinished capture: %+v", r)
+			_, r, err := memorycheckpoint.ReadObject(directory, save.memoryID)
+			if err != nil || !r.Complete {
+				t.Fatalf("unfinished object: %+v %v", r, err)
 			}
-			ref, err := manifest.ParseRef(r.PayloadRef)
+			ref, err := manifest.ParseRef(r.LocalRef)
 			if err != nil || ref.Scheme != manifest.RefSchemeFile {
-				t.Fatalf("nonlocal payload: %s %v", r.PayloadRef, err)
+				t.Fatalf("nonlocal payload: %s %v", r.LocalRef, err)
 			}
 			if (mode == ctl.SnapshotModeBundle) != (ref.DigestScheme == "manifest" && filepath.Ext(ref.Path) == ".bundle") {
-				t.Fatalf("encoding ignored: %s", r.PayloadRef)
+				t.Fatalf("encoding ignored: %s", r.LocalRef)
 			}
-			fresh, err := memorycheckpoint.OpenTop(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
+			fresh, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,36 +168,6 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				t.Fatalf("reopen completed file: %v", err)
 			}
 		})
-	}
-}
-
-func TestCheckpointMemoryFormatsAllowMultipleHolders(t *testing.T) {
-	for _, previous := range []string{ctl.SnapshotModeLocal, ctl.SnapshotModeBundle} {
-		for _, next := range []string{ctl.SnapshotModeLocal, ctl.SnapshotModeBundle} {
-			t.Run(previous+"-to-"+next, func(t *testing.T) {
-				directory := t.TempDir()
-				record := memorySaveRecord(t, directory)
-				if err := record.Update(func(r *memorycheckpoint.CaptureRecord) {
-					r.RuntimeRetired = true
-					r.FileReady = true
-					r.PayloadRef = "previous." + previous
-				}); err != nil {
-					t.Fatal(err)
-				}
-				h := &SnapshotHandler{SandboxID: "sid", CheckpointDir: directory, EnableCheckpoint: true, CheckpointMode: next, runtime: &Runtime{}, CHProcess: func() processSignaler { return nil }}
-				for _, noWait := range []bool{false, true} {
-					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-					_, err := h.handleContext(ctx, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", NoWaitForPreviousMemorySave: noWait}, "", nil)
-					cancel()
-					if err == nil || !strings.Contains(err.Error(), "process is not started") {
-						t.Fatalf("format gated new capture: %v", err)
-					}
-					if record.Read().RAMReleased {
-						t.Fatal("old RAM was forgotten")
-					}
-				}
-			})
-		}
 	}
 }
 
@@ -227,47 +186,11 @@ func TestCheckpointMemoryRejectsUnsupportedRetentionBeforeCapture(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			directory := t.TempDir()
-			_ = memorySaveRecord(t, directory)
 			h := &SnapshotHandler{EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeBundle, CheckpointDir: directory, runtime: &Runtime{}, CHProcess: func() processSignaler { t.Error("rejected request reached runtime"); return nil }}
 			req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", NoWaitForPreviousMemorySave: true}
 			tc.adjust(h, &req)
 			if _, err := h.handleContext(context.Background(), req, "", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err=%v want %s", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestCheckpointMemoryCaptureStateCapability(t *testing.T) {
-	for _, tc := range []struct {
-		name                        string
-		enabled, owner, wantPending bool
-	}{
-		{"supported", true, true, true},
-		{"checkpoint-disabled", false, true, false},
-		{"no-runtime-owner", true, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			directory := t.TempDir()
-			_ = memorySaveRecord(t, directory)
-			h := &SnapshotHandler{SandboxID: "sid", EnableCheckpoint: tc.enabled, CheckpointDir: directory}
-			if tc.owner {
-				h.runtime = &Runtime{}
-			}
-			q := ctl.CaptureStateQuery{SandboxID: "sid", NoWaitForPreviousMemorySave: true, ForCapture: true}
-			state, err := h.captureState(context.Background(), q)
-			if err != nil || state.Pending || state.LifecycleVersion != ctl.CheckpointLifecycleVersion || state.RetentionSupported == nil || *state.RetentionSupported != tc.wantPending {
-				t.Fatalf("capture admission: %+v %v", state, err)
-			}
-			q.ForCapture = false
-			state, err = h.captureState(context.Background(), q)
-			if err != nil || !state.Pending || state.RetentionSupported != nil {
-				t.Fatalf("direct save-state query lost obligation: %+v %v", state, err)
-			}
-			q.ForCapture = true
-			q.RunID = "different"
-			if _, err := h.captureState(context.Background(), q); err == nil {
-				t.Fatal("capability shortcut bypassed exact runtime identity")
 			}
 		})
 	}

@@ -52,7 +52,7 @@ func releaseTestClient(t *testing.T, handler func(*Message) (*Message, bool)) *C
 			}()
 		}
 	}()
-	client := &Client{SocketPath: sock, token: "original-token"}
+	client := &Client{SocketPath: sock, ClientID: releaseTestCID, SandboxID: "release-test", token: "original-token"}
 	t.Cleanup(func() {
 		client.Close()
 		listener.Close()
@@ -63,41 +63,73 @@ func releaseTestClient(t *testing.T, handler func(*Message) (*Message, bool)) *C
 	return client
 }
 
-func TestClientReleaseReconnectUsesOnlyOriginalToken(t *testing.T) {
-	var count atomic.Int32
+const releaseTestCID = "11111111111111111111111111111111"
+
+func releaseTestReply(phase, token string) *Message {
+	memory := uint64(128)
+	if phase == PhaseReleased {
+		memory = 0
+	}
+	return &Message{Type: TypeAck, Token: token, ClientFeatures: []string{FeatureClientInstances}, Account: &ClientAccount{
+		ClientID: releaseTestCID, SandboxID: "release-test", Role: RoleRuntime, Phase: phase, Pool: "default", Revision: 2, Memory: memory,
+		Process: ProcessIdentity{BootID: "00000000-0000-0000-0000-000000000000", PID: 1, StartTime: 1}, LeasePath: "/test/lease",
+	}}
+}
+
+func TestClientReleaseReconnectRegistersExactCID(t *testing.T) {
+	var registers, releases atomic.Int32
 	client := releaseTestClient(t, func(req *Message) (*Message, bool) {
-		count.Add(1)
-		if req.Type != TypeRelease || req.Token != "original-token" {
-			t.Errorf("unexpected cleanup request: %+v", req)
+		if req.ClientID != releaseTestCID || req.SandboxID != "release-test" {
+			t.Errorf("wrong cleanup identity: %+v", req)
 		}
-		return &Message{Type: TypeAck}, false
+		switch req.Type {
+		case TypeRegister:
+			registers.Add(1)
+			return releaseTestReply(PhaseActive, "restored-token"), false
+		case TypeRelease:
+			releases.Add(1)
+			if req.Token != "restored-token" {
+				t.Errorf("stale token: %s", req.Token)
+			}
+			return releaseTestReply(PhaseReleased, ""), false
+		default:
+			t.Errorf("cleanup must not Admit/StateSync: %s", req.Type)
+			return &Message{Type: TypeError, Msg: "unexpected operation"}, false
+		}
 	})
 	if err := client.Release("normal"); err != nil {
 		t.Fatal(err)
 	}
+	client.Close()
 	if err := client.Release("normal"); err != nil {
 		t.Fatal(err)
 	}
-	if count.Load() != 1 || client.Token() != "" {
-		t.Fatalf("requests=%d token=%q", count.Load(), client.Token())
+	if registers.Load() != 1 || releases.Load() != 1 || client.Token() != "" {
+		t.Fatalf("register=%d release=%d token=%q", registers.Load(), releases.Load(), client.Token())
 	}
 }
 
-func TestClientReleaseLostAckRetriesIdempotentOriginalToken(t *testing.T) {
-	var requests, removals atomic.Int32
-	var charged atomic.Bool
-	charged.Store(true)
+func TestClientReleaseLostAckRecoversTerminalCID(t *testing.T) {
+	var releases, registers atomic.Int32
+	var ended atomic.Bool
 	client := releaseTestClient(t, func(req *Message) (*Message, bool) {
-		if req.Type != TypeRelease || req.Token != "original-token" {
-			t.Errorf("unexpected cleanup request: %+v", req)
-		}
-		if charged.Swap(false) {
-			removals.Add(1)
-		}
-		if requests.Add(1) == 1 {
+		switch req.Type {
+		case TypeRelease:
+			releases.Add(1)
+			if ended.Swap(true) {
+				t.Error("repeated release after terminal recovery")
+			}
+			return nil, true
+		case TypeRegister:
+			registers.Add(1)
+			if !ended.Load() {
+				t.Error("registration before release")
+			}
+			return releaseTestReply(PhaseReleased, ""), false
+		default:
+			t.Errorf("unexpected cleanup: %s", req.Type)
 			return nil, true
 		}
-		return &Message{Type: TypeAck}, false
 	})
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
@@ -105,23 +137,71 @@ func TestClientReleaseLostAckRetriesIdempotentOriginalToken(t *testing.T) {
 	if err := client.Release("normal"); err != nil {
 		t.Fatal(err)
 	}
-	if requests.Load() != 2 || removals.Load() != 1 || client.Token() != "" {
-		t.Fatalf("requests=%d removals=%d token=%q", requests.Load(), removals.Load(), client.Token())
+	if registers.Load() != 1 || releases.Load() != 1 || client.Token() != "" {
+		t.Fatalf("register=%d release=%d token=%q", registers.Load(), releases.Load(), client.Token())
 	}
 }
 
-func TestClientReleaseDoesNotRetryControllerRejection(t *testing.T) {
-	var requests atomic.Int32
+func TestClientReleaseStaleTokenRestoresSession(t *testing.T) {
+	var registers, releases atomic.Int32
 	client := releaseTestClient(t, func(req *Message) (*Message, bool) {
-		requests.Add(1)
-		return &Message{Type: TypeError, Msg: "checked release rejected"}, false
+		if req.Type == TypeRegister {
+			registers.Add(1)
+			return releaseTestReply(PhaseActive, "new-token"), false
+		}
+		if req.Type != TypeRelease {
+			t.Errorf("unexpected cleanup: %s", req.Type)
+		}
+		releases.Add(1)
+		if req.Token == "original-token" {
+			return &Message{Type: TypeError, Reason: "session_required", Msg: "stale token"}, false
+		}
+		if req.Token != "new-token" {
+			t.Errorf("wrong token: %s", req.Token)
+		}
+		return releaseTestReply(PhaseReleased, ""), false
 	})
-	var rejection *ControllerError
-	if err := client.Release("normal"); !errors.As(err, &rejection) {
-		t.Fatalf("want controller error, got %v", err)
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
 	}
-	if requests.Load() != 1 || client.Token() != "original-token" {
-		t.Fatalf("requests=%d token=%q", requests.Load(), client.Token())
+	if err := client.Release("normal"); err != nil {
+		t.Fatal(err)
+	}
+	if registers.Load() != 1 || releases.Load() != 2 {
+		t.Fatalf("register=%d release=%d", registers.Load(), releases.Load())
+	}
+}
+
+func TestClientReleaseRejectsUnprovenAcknowledgement(t *testing.T) {
+	for _, kind := range []string{"missing", "other-cid", "active", "unknown-cid"} {
+		t.Run(kind, func(t *testing.T) {
+			var calls atomic.Int32
+			client := releaseTestClient(t, func(req *Message) (*Message, bool) {
+				calls.Add(1)
+				if kind == "unknown-cid" {
+					return &Message{Type: TypeError, Msg: "unknown CID"}, false
+				}
+				reply := releaseTestReply(PhaseReleased, "")
+				switch kind {
+				case "missing":
+					reply.Account = nil
+				case "other-cid":
+					reply.Account.ClientID = "22222222222222222222222222222222"
+				case "active":
+					reply = releaseTestReply(PhaseActive, "")
+				}
+				return reply, false
+			})
+			if err := client.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Release("normal"); err == nil {
+				t.Fatal("unproven release acknowledged")
+			}
+			if client.releasedCID != "" || client.Token() != "original-token" || calls.Load() != 1 {
+				t.Fatal("rejected release mutated completion")
+			}
+		})
 	}
 }
 
@@ -131,33 +211,31 @@ func TestClientReleaseDeadlineIncludesReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := client.ReleaseContext(ctx, "normal")
-	if err == nil {
-		t.Fatal("silent controller unexpectedly acknowledged")
+	if err := client.ReleaseContext(ctx, "normal"); err == nil {
+		t.Fatal("silent controller acknowledged")
 	}
-	if time.Since(start) > time.Second {
-		t.Fatal("cleanup exceeded shared context bound")
-	}
-	if requests.Load() != 1 || client.Token() != "original-token" {
-		t.Fatalf("requests=%d token=%q", requests.Load(), client.Token())
+	if time.Since(start) > time.Second || requests.Load() != 1 || client.Token() != "original-token" {
+		t.Fatal("cleanup exceeded context or discarded unresolved identity")
 	}
 }
 
-func TestClientReleaseUnavailableControllerKeepsToken(t *testing.T) {
-	client := &Client{SocketPath: filepath.Join(t.TempDir(), "missing.sock"), token: "original-token"}
+func TestClientReleaseUnavailableControllerKeepsIdentity(t *testing.T) {
+	client := &Client{SocketPath: filepath.Join(t.TempDir(), "missing.sock"), ClientID: releaseTestCID, SandboxID: "release-test", token: "original-token"}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
 	start := time.Now()
-	if err := client.Release("normal"); err == nil {
-		t.Fatal("missing controller unexpectedly acknowledged")
+	if err := client.ReleaseContext(ctx, "normal"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unavailable: %v", err)
 	}
-	if time.Since(start) > time.Second || client.Token() != "original-token" {
-		t.Fatal("cleanup was unbounded or discarded token")
+	if time.Since(start) > time.Second || client.Token() != "original-token" || client.releasedCID != "" {
+		t.Fatal("cleanup lost unresolved account")
 	}
 }
 
-func TestClientReleaseWithoutTokenDoesNotDial(t *testing.T) {
+func TestClientReleaseRequiresCID(t *testing.T) {
 	client := &Client{SocketPath: filepath.Join(t.TempDir(), "missing.sock")}
-	if err := client.Release("normal"); err != nil {
-		t.Fatal(err)
+	if err := client.Release("normal"); err == nil {
+		t.Fatal("unknown identity accepted as complete")
 	}
 }
 

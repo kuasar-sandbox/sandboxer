@@ -55,30 +55,23 @@ func TestLiveColdLayerDoesNotBlockSealAndHolderPromotesItsMetadata(t *testing.T)
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	for range cap(owner.metadataWorkers) {
-		owner.metadataWorkers <- struct{}{}
-	}
-	for range cap(owner.workers) {
-		owner.workers <- struct{}{}
-	}
+	unblock := blockLiveHolderWrites(t, owner, ref.String())
+	defer unblock()
+	defer cleanupLiveHolder(t, owner)
 	access := storage.WithLiveOwner(owner)
 	layer, err := access.OpenStreamWithLocations(WithDeferredLiveDisk(ctx, int64(len(data))), "", ref, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer layer.Close()
-	if opens.Load() != 0 {
-		t.Fatal("cold declaration registered synchronously")
-	}
+
 	sealCtx, stop := context.WithTimeout(ctx, time.Second)
 	err = owner.Seal(sealCtx, t.TempDir())
 	stop()
 	if err != nil {
 		t.Fatalf("Seal waited for cold metadata: %v", err)
 	}
-	if opens.Load() != 0 {
-		t.Fatal("Seal registered a queued cold layer")
-	}
+
 	borrowed, err := storage.OpenLiveCheckpoint(ctx, filepath.Dir(owner.directory))
 	if err != nil {
 		t.Fatal(err)
@@ -99,12 +92,7 @@ func TestLiveColdLayerDoesNotBlockSealAndHolderPromotesItsMetadata(t *testing.T)
 	}
 	stream.Close()
 	borrowed.Close()
-	for range cap(owner.metadataWorkers) {
-		<-owner.metadataWorkers
-	}
-	for range cap(owner.workers) {
-		<-owner.workers
-	}
+	unblock()
 	if err := owner.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -53,6 +53,8 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "holder":
+		os.Exit(holderCmd(os.Args[2:]))
 	case "run":
 		os.Exit(runCmd(os.Args[2:]))
 	case "shutdown":

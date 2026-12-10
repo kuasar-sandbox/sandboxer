@@ -61,7 +61,10 @@ def command(label, args, timeout=90):
     return result.stdout
 def guest(path, *args, timeout=8):
     return subprocess.run([ctl,'exec','--path-id',path,'--run-root',str(runroot),'--',*args],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=timeout)
-def start(label, role, source, mode, livefrom=None, fd=None):
+def start(label, role, source, mode, livefrom=None, fd=None, live_refs=None):
+    if live_refs is not None:
+        prestart_holder(label, mode, livefrom, fd, live_refs)
+        livefrom=None;fd=None
     args=[ctl,'run','--sandbox-id',label,'--path-id',label,'--run-root',str(runroot),'--base-root',str(baseroot),
           '--ch-binary',str(binary/'cloud-hypervisor'),'--manifest-config',str(keyfile),'--ref-location','fixture=file://'+str(work/'fixture'),
           '--enable-checkpoint','--checkpoint-mode='+mode,'--console=off']
@@ -117,20 +120,40 @@ def publication(source, label, transport, expected, disk=None):
     event(label+'.publish-ready',live_layers=len(report['liveRefs']))
     (out/(label+'.json')).write_bytes(data)
     return proc,report,peer,endpoint
+def prestart_holder(label, mode, endpoint, fd, refs):
+    directory=baseroot/label/'checkpoint';directory.mkdir(parents=True,exist_ok=True)
+    args=[ctl,'holder','--checkpoint-dir',str(directory),'--checkpoint-mode',mode,'--manifest-config',str(keyfile),'--live-from',endpoint,'--json']
+    for ref in refs:args+=['--live-ref',ref]
+    with (out/(label+'.holder.log')).open('wb') as log:
+        proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=log,pass_fds=() if fd is None else (fd,))
+    processes.append(proc)
+    select=selectors.DefaultSelector();select.register(proc.stdout,selectors.EVENT_READ)
+    data=b'';deadline=time.monotonic()+30
+    while b'\n' not in data:
+        if time.monotonic()>deadline:raise TimeoutError(label+' holder ready')
+        if not select.select(.1):continue
+        chunk=os.read(proc.stdout.fileno(),65536)
+        if not chunk:raise RuntimeError(label+' holder failed: '+(out/(label+'.holder.log')).read_text()[-6000:])
+        data+=chunk;assert len(data)<=65536
+    select.close()
+    ready=json.loads(data.split(b'\n',1)[0]);assert ready['event']=='ready' and ready['checkpoint_dir']==str(directory)
+    event(label+'.holder-ready',pid=proc.pid,pending=ready['pending'])
+def live_records(directory):
+    return [r for p in (directory/'.holder').glob('*.json') if (r:=json.loads(p.read_text())).get('origin',{}).get('kind')=='live']
 def completed(label, expected, mode, timeout=90):
-    file=baseroot/label/'checkpoint'/'.live'/'bindings.json'
+    directory=baseroot/label/'checkpoint'
     deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
-        if file.exists():
-            record=json.loads(file.read_text());entries=list(record['entries'].values())
-            errors=[e for e in entries if e.get('error')]
-            assert not errors,(label,errors)
-            if entries and {e['input'] for e in entries}==set(expected) and all(e.get('received') for e in entries):
-                for entry in entries:
-                    ref=entry['received']['local_ref'];path=ref[7:].split('@',1)[0]
-                    assert (file.parent/path).is_file(),ref
-                    assert ('@manifest:' in ref)==(mode=='bundle'),(mode,ref)
-                event(label+'.all-local',layers=len(entries));return
+        entries=live_records(directory)
+        errors=[e for e in entries if e.get('error')]
+        assert not errors,(label,errors)
+        if entries and {e['origin']['ref'] for e in entries}==set(expected) and all(e['complete'] for e in entries):
+            for entry in entries:
+                ref=entry['local_ref'];path=ref[7:].split('@',1)[0]
+                assert (directory/path).is_file(),ref
+                assert ('@manifest:' in ref)==(mode=='bundle'),(mode,ref)
+                assert entry['provider']=={'ref':ref},entry
+            event(label+'.all-local',layers=len(entries));return
         time.sleep(.05)
     raise TimeoutError(label+' incomplete Live closure')
 def stop(proc):
@@ -199,7 +222,7 @@ try:
                 publisher,report,peer,endpoint=publication(source,label+'-service',transport,expected)
                 ref=report['sandboxRef' if role=='E' else 'snapshotRef']
                 try:
-                    receiver,status=start(label,role,ref,mode,endpoint if peer is None else 'fd:'+str(peer.fileno()),None if peer is None else peer.fileno())
+                    receiver,status=start(label,role,ref,mode,endpoint if peer is None else 'fd:'+str(peer.fileno()),None if peer is None else peer.fileno(),report['liveRefs'])
                 finally:
                     if peer: peer.close()
                 assert status['disk']==baseline['disk'],(label,status,baseline)
@@ -239,7 +262,7 @@ try:
     ap,ar,_,endpoint=publication(ae,'cascade-A-service','tcp',expected)
     routed,close_proxy=slow_proxy(endpoint,'cascade-A-slow')
     try:
-        b,_=start('cascade-B','E',ar['sandboxRef'],'bundle',routed)
+        b,_=start('cascade-B','E',ar['sandboxRef'],'bundle',routed,live_refs=ar['liveRefs'])
         disk_latency('cascade-B','slow-source-with-background')
         diskreport=json.loads(command('cascade-disk-dry',['publish','--disk','source','--live=dry-run',*flags,ae]))
         diskservices=[]
@@ -257,21 +280,22 @@ try:
             # The same intent must acknowledge its one installed writer even
             # when the control client retries without the original FD.
             if transport!='fd': subprocess.run(args,check=True,timeout=40)
-        pending=json.loads((baseroot/'cascade-B'/'checkpoint'/'.live'/'bindings.json').read_text())
-        assert any(not e.get('received') for e in pending['entries'].values()),'slow fixture completed before retirement'
+        pending=live_records(baseroot/'cascade-B'/'checkpoint')
+        assert any(not e['complete'] for e in pending),'slow fixture completed before retirement'
         be=capture('cascade-B-frozen','cascade-B',False)
-        assert b.poll() is None,'pending holder exited with VM'
+        wait_exit(b,'cascade-B-independent-retirement')
+        assert any(not e['complete'] and e.get('provider',{}).get('peer') for e in live_records(baseroot/'cascade-B'/'checkpoint')),'pending holder disappeared with VM'
         bexpected=json.loads(command('cascade-B-dry',['publish','--live=dry-run',*flags,be]))
         bp,br,_,endpoint=publication(be,'cascade-B-service','uds',bexpected)
-        c,status=start('cascade-C','E',br['sandboxRef'],'local',endpoint)
+        c,status=start('cascade-C','E',br['sandboxRef'],'local',endpoint,live_refs=br['liveRefs'])
         # B's complete receive and C's independent receive both traverse the
         # 2 MiB/s link before B switches locally (roughly 2 x 128 MiB).
         completed('cascade-B',ar['liveRefs'],'bundle',timeout=180)
         deadline=time.monotonic()+90
         while True:
             imports=json.loads((baseroot/'cascade-B'/'checkpoint'/'.live'/'imports.json').read_text())
-            bound=[json.loads((pathlib.Path(item['directory'])/'.live'/'bindings.json').read_text()) for item in imports.values()]
-            if bound and all(e.get('received') for record in bound for e in record['entries'].values()): break
+            bound=[live_records(pathlib.Path(item['directory'])) for item in imports.values()]
+            if bound and all(record and all(e['complete'] for e in record) for record in bound): break
             if time.monotonic()>deadline: raise TimeoutError('bound disk receive closure')
             time.sleep(.05)
         for server in [ap,*diskservices]: stop(server)
