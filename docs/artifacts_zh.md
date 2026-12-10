@@ -10,52 +10,25 @@
 持久化和管理见[块存储](block-storage_zh.md#checkpoints)；内存页捕获与恢复见[内存子系统](memory_zh.md)。
 通用 tarstream、Manifest、Bundle 字节格式由 accelerator 定义，本页定义它们的 E/S 含义。
 
-## Live Publish
+## 按任务阅读
 
-Live Publish 从已经冻结的 E、S、DiskV1 或 checkpoint 交付引用。接收端取得必要元数据后即可按需读取，
-同时在后台接收所选图中全部可达 Live 层。接收复用普通 capture sink 与完成语义，不新增 fsync、持久化屏障、
-payload 预扫描或完成后的整层重读。完整合同见[提案 #521](https://github.com/kuasar-sandbox/sandboxer/issues/521)。
+| 任务 | 入口 | 需要保留的结果 |
+| --- | --- | --- |
+| 理解 E、S 和单盘描述 | [制品模型](#artifact-model)、[载体](#carriers) | E/S 根引用，或完整 DiskV1 描述 |
+| 从镜像构造冷启动制品 | [Image-to-E 组装](#assemble) | `sandboxRef` |
+| 捕获运行中的沙箱 | [Runtime 捕获](runtime_zh.md#capture-barrier)、[托管 checkpoint](block-storage_zh.md#checkpoints) | 捕获 JSON 及其输出/checkpoint 目录 |
+| 从已结束实例的保留磁盘恢复 | [结束态导出](runtime_zh.md#export)、[离线 Reset](#offline-reset) | 导出的 E，或精确的 reset 操作 ID 及返回的 E |
+| 发布 E/S 或单盘供其他主机使用 | [Publish](#publish)、[结果格式](#publication-report) | 最终根引用或 `disk`，以及所需存储/location 绑定 |
+| 边接收边使用冻结状态 | [Live Publish](#live-publish) | ready 报告、服务路由和接收完成状态 |
+| 检查根配置或归并父层 | [Info](#inspect)、[引用改写](#reference-rewriting) | 解析后的配置或新发布的根 |
+| 清理保留状态 | [Checkpoint 清理](#checkpoint-history)、[磁盘回收](block-storage_zh.md#discard-and-reclamation) | 完整保留集合；发布结果本身不授予删除权限 |
 
-```sh
-sandbox-ctl publish --live=dry-run --json SOURCE
-sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
-sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
-sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
-sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
-  --live-from uds:/run/sandbox/live.sock
-sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
-  --live-from fd:3 --live-from U=tcp:node-c:19090
-```
-
-kernel、runtime、manifest key 和宿主配置沿用普通 run/restore，两端使用相同 customer key 认证。
-调用方读取一条完整 ready 行即可继续；等待发布进程退出会等到服务生命周期结束。JSON 明确输出 `live`，
-为 true 时提供精确、排序后的 `liveRefs` 服务清单。无需服务时立即退出。日志和默认受保护 UDS 地址写入 stderr。
-裸 `--live` 不消耗后面的 SOURCE，显式值使用 `--live=...`。Live 不接受目录目标或输出载体 `--mode`，普通发布保持原行为。
-
-`live://` 标识冻结代次，不包含端点。可选的 `@source:T` 选择接收端路由，未限定子引用继承父上下文。
-默认和具名 `--live-from` 支持 UDS、TCP、已连接 FD。重复名称、不同 FD 编号实际指向同一 socket 都会被拒绝。
-resolver 不试探其他来源。精确匹配的完整本地绑定或有效本机 holder 可在原发布者离线后满足打开请求。
-`ProcessStorage.RequiredLiveSources` 查询已知引用所需的来源，不连接外部端点、不创建接收任务；
-仅能在线读取的根在实际打开后可能揭示更多来源。
-
-实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，统一控制新 memfd 转储、Live 接收和后续 BindDisk。
-显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
-没有第二个启用开关。VM 退役后，run 进程仍等待保留的 Live 任务和已借出的读者。各层独立切换到本地，新读不等旧读排空。
-全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
-
-SDK `Runtime.BindDiskWithFiles` 与 `ctl.BindDiskWithFiles` 接受 context、`BindDiskRequest` 和借入的 `[]*os.File`。
-`live_from` 每项可指定 `source`、可信 `binding_id`，并在 `endpoint` 和 `fd_index` 中恰选一项。
-endpoint 只允许 UDS/TCP；索引必须不重复且覆盖 FD 数组。需要重试时保存 `ctl.NewBindAttemptID()` 生成的 `attempt_id`
-及 `expected_run_id`。Done 表示拓扑已提交，不表示后台接收完成。已有绑定可复用，或用替换连接重新认证，
-不会另建接收器或 writer。网络准备不占用 capture gate。
-
-`LiveOwner.Status` 提供每层的来源、绑定、阶段、字节数、时间点、尝试次数和最近错误。写盘失败时，网络仍可用的前台读继续工作，
-ENOSPC 重试有次数上限。失败层保持未完成状态。缺少证明或记录中的载体缺失会明确报错，不扫描文件收养，也不自动重拉修补。
-checkpoint 清理遵循 reader pin，只删除自身接收目录中已记录且不再保留的 Live 载体。
+`DiskV1` 描述一块完整数据盘，包含有序的不可变层图和逻辑容量，不包含 VM 内存或工作负载配置。
+精确字段与绑定流程见[磁盘配置](configuration_zh.md#late-binding)。
 
 <a id="artifact-model"></a>
 
-## 工件模型
+## 制品模型
 
 系统区分 4 个逻辑角色:
 
@@ -329,9 +302,41 @@ Bundle 的临时解析上下文。
 
 ### 发布结果报告
 
-`publish --json` 与 `upload-snapshot --json` 别名在发布、验证和资源关闭全部成功后，
+操作决定结果 schema。把指定字段传给下一步；外层 JSON 对象本身不是 E/S 引用或 DiskV1 描述。
+
+| 操作 | 成功 stdout | 如何消费 |
+| --- | --- | --- |
+| `export --json` | `sandboxRef`、`removedRefs: []` | 将 E 传给 `run --from` 或 `publish` |
+| `snapshot --json` | `snapshotRef`、配对的 `sandboxRef`、`removedRefs: []` | 将 S 传给 `run --restore`；单独使用 E 会从捕获的磁盘/配置冷启动 |
+| 整机 `checkpoint create --json` | 对应捕获字段加 `checkpointId` | 保留 checkpoint 目录，发布或重新打开选定根 |
+| `export --disk NAME` | 裸 DiskV1 JSON，无论是否指定 `--json` | 保存到本地输出载体旁，将文件名传给 `disk bind --disk-spec` 或 `publish` |
+| `checkpoint create --disk NAME --json` | `checkpointId` 和 `source` | 将 `source` 中的托管 `.disk-checkpoint` 路径传给 `publish` |
+| 普通 E/S `publish --json` | 下文定义的发布报告 | 保存 `sandboxRef` 或 `snapshotRef`，单独处理引用集合 |
+| 单盘 `publish` | `{disk, refs, diskRefs, removedRefs}` JSON，无论是否指定 `--json` | 提取 `disk`；不能直接把外层报告交给 `disk bind` |
+| E/S `publish --live --json` | 一条 ready 报告，增加 `live` 和可选 `liveRefs` | 提供对应的接收端路由，保持服务直到接收完成 |
+| 单盘 `publish --live` | 磁盘发布外层报告加 `live` 和可选 `liveRefs`，始终为 JSON | 提取 `disk`、提供接收端路由，分别跟踪绑定完成和接收完成 |
+
+本地捕获使用不带 `refs` 的 `CaptureReport`，固定输出空 `removedRefs`。
+它与省略 `removedRefs` 的发布 `refs:false` 结果属于不同 schema。
+例如本地 E 捕获为 `{"sandboxRef":"file://<digest>.sandbox@digest:<digest>","removedRefs":[]}`；
+尖括号内容用于说明，不能作为真实身份使用。自动化应指定 `--json`；普通 E/S 捕获的人类可读输出
+包含标签与耗时行，并非裸根引用。
+
+消费只有文件名的 E/S 结果时，保留其身份后缀，通过独立参数传入源目录。
+例如已把返回的 `sandboxRef` 保存到变量 `E` 后：
+
+```bash
+sandbox-ctl publish --source-dir /srv/sandbox-captures \
+  --manifest-config /etc/sandbox/manifest.yaml --json "$E"
+```
+
+含 `@location:NAME` 的引用要求每个消费端提供 `--ref-location NAME=file:///absolute/path`；
+`manifest://` 依赖要求对应的 Manifest 存储与 customer key。只复制根引用字符串不会复制依赖。
+托管 checkpoint 根还依赖本地版本/holder 记录，完成可移植发布后才可独立于这些本地记录使用。
+
+普通 E/S 的 `publish --json` 与 `upload-snapshot --json` 别名在发布、验证和资源关闭全部成功后，
 输出且只输出一个成功 JSON 对象。进度保留在 stderr；`--quiet` 仅抑制进度，不改变结果。
-未指定 `--json` 时，stdout 继续只输出最终根引用和换行。输出写入失败仍是命令失败。
+普通 E/S 发布未指定 `--json` 时，stdout 只输出最终根引用和换行。输出写入失败仍是命令失败。
 
 Sandbox E：
 
@@ -409,6 +414,77 @@ result, err := publisher.PublishSource(ctx, artifact.RoleSnapshot, source, cfg.S
 sandbox-ctl publish --json --quiet --to-ref-location release=file:///srv/sandbox-artifacts ./s1.snapshot
 ```
 
+<a id="live-publish"></a>
+
+## Live Publish
+
+Live Publish 从已经冻结的 E、S、DiskV1 或 checkpoint 交付引用。接收端取得必要元数据后即可按需读取，
+同时在后台接收所选图中全部可达 Live 层。接收复用普通 capture sink 与完成语义，不新增 fsync、持久化屏障、
+payload 预扫描或完成后的整层重读。来源必须已经冻结；`publish --live` 本身不捕获运行中的沙箱。
+
+```sh
+sandbox-ctl publish --live=dry-run --json SOURCE
+sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
+sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
+sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
+sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
+  --live-from uds:/run/sandbox/live.sock
+sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
+  --live-from fd:3 --live-from U=tcp:node-c:19090
+```
+
+`SOURCE` 可以是已有 E/S 引用或路径、冻结 DiskV1 的 `*.json` 文件，或托管 `.disk-checkpoint` 路径。
+仅从 E/S 选择具名数据盘时使用 `--disk NAME`；独立磁盘描述已经确定了盘。
+只有文件名的来源引用还须通过 `--source-dir` 指定真实捕获目录。
+`--live=dry-run` 仅输出计划报告并退出，不启动服务；报告中的 Live 引用此时还不能供接收端打开。
+
+run 示例中的 `E` 取自 ready 报告的 `sandboxRef`，`S` 取自 `snapshotRef`。
+按[独立使用流程](runtime_zh.md#standalone-workflow)提供普通 run/restore 所需的 kernel、runtime、
+customer key 和宿主配置；两端使用相同 customer key 认证。
+调用方读取一条完整 ready 行即可继续；等待发布进程退出会等到服务生命周期结束。JSON 明确输出 `live`，
+为 true 时提供精确、排序后的 `liveRefs` 服务清单。无需服务时立即退出。日志和默认受保护 UDS 地址写入 stderr。
+裸 `--live` 不消耗后面的 SOURCE，显式值使用 `--live=...`。Live 不接受目录目标或输出载体 `--mode`，普通发布保持原行为。
+
+`live://` 标识冻结代次，不包含端点。可选的 `@source:T` 选择接收端路由，未限定子引用继承父上下文。
+默认和具名 `--live-from` 支持 UDS、TCP、已连接 FD。重复名称、不同 FD 编号实际指向同一 socket 都会被拒绝。
+resolver 不试探其他来源。精确匹配的完整本地绑定或有效本机 holder 可在原发布者离线后满足打开请求。
+`ProcessStorage.RequiredLiveSources` 查询已知引用所需的来源，不连接外部端点、不创建接收任务；
+仅能在线读取的根在实际打开后可能揭示更多来源。
+
+实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，统一控制新 memfd 转储、Live 接收和后续 BindDisk。
+显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
+没有第二个启用开关。VM 退役后，run 进程仍等待保留的 Live 任务和已借出的读者。各层独立切换到本地，新读不等旧读排空。
+全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
+
+### 服务生命周期
+
+监听器在完整 ready 行输出后开始接收连接。以下超时使用 `30s`、`5m` 等 Go duration 写法，
+默认均为 `0`（禁用）；应为接收端完成预期传输留出时间。
+
+| 选项 | 作用范围与结束条件 |
+| --- | --- |
+| `--max-sessions`（默认 `10`） | 同时经过认证的会话上限，必须为正数 |
+| `--timeout` | ready 后的准入窗口；到期停止接收新会话，已有会话继续到结束 |
+| `--session-timeout` | 每个会话从认证完成时开始计时的期限 |
+| `--init-timeout` | 首次成功认证的期限；到期仍无成功认证时返回错误 |
+| `--idle-timeout` | 至少成功建立过一个会话后，无活动会话持续此时间便退出 |
+
+`fd:N` 服务一个已经连接的流式 socket，只接受这组选项中的 `--session-timeout`。
+Dry-run 不接受这些服务控制选项。采用默认超时时，接收端完成后 UDS/TCP 发布进程仍可能继续运行，
+由 owner 在不再需要服务时结束它。应在进程运行期间读取 ready 行，避免用等待进程退出的命令替换获取结果。
+
+### SDK 绑定与接收进度
+
+SDK `Runtime.BindDiskWithFiles` 与 `ctl.BindDiskWithFiles` 接受 context、`BindDiskRequest` 和借入的 `[]*os.File`。
+`live_from` 每项可指定 `source`、可信 `binding_id`，并在 `endpoint` 和 `fd_index` 中恰选一项。
+endpoint 只允许 UDS/TCP；索引必须不重复且覆盖 FD 数组。需要重试时保存 `ctl.NewBindAttemptID()` 生成的 `attempt_id`
+及 `expected_run_id`。Done 表示拓扑已提交，不表示后台接收完成。已有绑定可复用，或用替换连接重新认证，
+不会另建接收器或 writer。网络准备不占用 capture gate。
+
+`LiveOwner.Status` 提供每层的来源、绑定、阶段、字节数、时间点、尝试次数和最近错误。写盘失败时，网络仍可用的前台读继续工作，
+ENOSPC 重试有次数上限。失败层保持未完成状态。缺少证明或记录中的载体缺失会明确报错，不扫描文件收养，也不自动重拉修补。
+checkpoint 清理遵循 reader pin，只删除自身接收目录中已记录且不再保留的 Live 载体。
+
 <a id="portable-config"></a>
 
 ## PortableSandboxConfig
@@ -426,7 +502,7 @@ const SandboxRuntimeConfigName = "sandbox.runtime.cfg"
 .sandbox trailing ZIP/sandbox.runtime.cfg
 ```
 
-Portable schema V1:
+以下示例使用 portable schema V1：
 
 ```yaml
 version: 1
@@ -462,6 +538,27 @@ init:
   - { exec: /bin/sh, args: ["-c", "prepare-data"] }
 metadata: { workload.kind: api }
 ```
+
+Reader 接受 portable 版本 1 和 2。上述普通字段投影为版本 1；包含磁盘扩展时选择版本 2：
+
+| 版本 2 字段 | 在捕获制品中的含义 |
+|---|---|
+| `boot.disks[].slot` | 预留设备拓扑；省略 `size` 时采用绑定磁盘的容量，显式 `size` 固定容量 |
+| `boot.disks[].binding` | 捕获时介质的 `id`、`size_bytes`、`source_id`；未绑定槽位没有该字段 |
+| `boot.disks[].pure_block` | 数据盘图使用纯块层 |
+| `mounts[].subpath` | 数据盘内的子目录投影 |
+| `boot.disk_capabilities` | 记录 `disk_slot_v1`、`disk_mount_projection_v1` 和可选的 `vhost_capacity_change` 能力 |
+
+非空 `subpath`、槽位、binding、`pure_block: true` 或任意 `disk_capabilities` 对象
+均要求版本 2；将这些内容编码为版本 1 会被拒绝。版本 2 保持同样的 portable/Host
+边界及大小限制。未绑定槽位没有介质图，已绑定槽位记录实际容量和身份。
+声明、容量与挂载规则见[磁盘配置及绑定](configuration_zh.md#late-binding)。
+
+内存 restore 按拓扑检查捕获时记录的能力：槽位要求 `disk_slot_v1`，子目录投影或
+同一磁盘的多个挂载要求 `disk_mount_projection_v1`。缺少必要能力记录会失败。
+`vhost_capacity_change` 记录容量通知能力，不作为 restore 准入要求。
+冷启动自行协商 Guest 能力，因此离线生成的 E 不必包含捕获时的能力证明。
+上述版本规则属于 `sandbox.runtime.cfg`；下文的 checkpoint 元数据有独立版本。
 
 Portable 内容包括:
 
@@ -518,7 +615,7 @@ file://<digest>.overlay@digest:<digest>
 
 Portable config 使用 deterministic YAML marshal 和 strict known-fields parse。Artifact reader 拒绝 unknown field、unknown version、duplicate key、YAML alias/merge key、多 document、非法 ref 和 non-canonical bytes。单独 schema parser 可以接受有效但非 canonical 的 YAML；`sandboxfile.Open` 在重新 marshal 后检查字节相等。
 
-V1 limits:
+Portable 配置限制（版本 1 和 2）：
 
 | Item | Limit |
 |---|---:|
@@ -648,6 +745,29 @@ Top-level Sandbox E direct EROFS layout:
 ]
 ```
 
+本地磁盘 Checkpoint 布局（没有根盘 payload）：
+
+```text
+[ZIP:
+  checkpoint.json
+  sandbox.runtime.cfg
+]
+```
+
+`checkpoint.json` 是 canonical JSON，包含 `version`、`checkpoint_id`、可选的
+`generation`、`root: {diff_id}` 和 `disks: [{name,diff_id}, ...]`。
+Reader 接受元数据版本 1 和 2：portable config 包含槽位时，捕获写版本 2，否则写版本 1。
+数据盘列表按名称与全部 portable 数据盘精确对应，包括未绑定槽位。名称和非空 DiffID
+在图中必须唯一；未绑定槽位的 `diff_id` 为空，根盘及所有已绑定数据盘必须有 DiffID。
+捕获 ID 为 1–128 字节 UTF-8，不能包含控制字符；DiffID 为 1–128 个 ASCII 字母、
+数字、连字符或下划线。
+
+新捕获生成一次稳定的 `generation`，值为 32 个小写十六进制字符。普通 reader 接受
+没有该字段的旧捕获；Live Publish 要求本地 checkpoint payload 具有稳定冻结身份。
+此布局不允许主机路径、第二份磁盘图、容量字段、`config.json` 或数据 payload。
+runtime config 只保留不可变图；reader 根据外层布局选择零 self 解析器。
+DIFF 从真实本地 carrier（包括所选 Bundle 成员）所在目录解析。发布会转换为普通单 self E。
+
 Image-to-Sandbox-E assembly定位原 `EROFS + ZIP(config.json)` 的 archive base,原样保留 EROFS prefix 和经过校验的 `config.json` bytes,然后重建一个 canonical two-entry ZIP. `ZIP(config.json) + ZIP(sandbox.runtime.cfg)` 是非法 double ZIP.
 
 Reader 从 ZIP structure 推导 `[0, archiveBase)` payload,不信任第二个 `payload_size`. Strict ZIP contract:
@@ -677,15 +797,6 @@ type Root struct {
 `Payload` 是保留 sparse `RunAt`/`ReadAt` 的 section view. Shared close owner保证 FullStream/Payload/Root 任一 close 最终只释放 carrier 一次. Vhost 只能看到普通 Payload，不能看到 ZIP tail。Checkpoint root 另外提供已解析的 `Checkpoint` 元数据；通用 payload 读取会拒绝此布局，要求先显式物化版本。
 
 Live Disk SnapshotView 是 upper-only sparse delta,ext4 superblock offset 可以是 Hole,所以不能要求每个 live payload独立通过 ext4 magic. Reader 校验 logical size、graph/self 关系和最终 composition. Direct EROFS payload则严格校验 EROFS logical size/magic.
-
-本地磁盘 Checkpoint E 没有根盘 payload，ZIP 恰好包含 `checkpoint.json` 和
-`sandbox.runtime.cfg`。前者是 canonical JSON，包含 `version: 1`、`checkpoint_id`、
-`root: {diff_id}` 和 `disks: [{name,diff_id}, ...]`；数据盘按名称与 portable config
-精确对应，不允许重复名称或 DiffID。捕获 ID 为非空 UTF-8、最多 128 字节且无控制字符；DiffID 必须是
-安全文件名 token。不允许主机路径、第二份磁盘图、容量字段、`config.json` 或数据
-payload。runtime config 只保留不可变图；reader 根据外层布局选择零 self 解析器。
-DIFF 从真实本地 carrier（包括所选 Bundle 成员）所在目录解析。发布会转换为普通
-单 self E。
 
 <a id="snapshot-format"></a>
 
@@ -811,7 +922,7 @@ CPU/state body 或 memory payload，不能替代完整工件验证。权威源�
 
 ## Output graph 与 commit point
 
-Live export graph:
+运行中 export 的依赖图：
 
 ```text
 data/lower disk artifacts first
@@ -849,7 +960,7 @@ freeze前完整校验，在目标目录尚未拥有依赖时物化，避免产�
 root carrier物化为`.image`;只有需要作为独立dependency保存的root/data writable layer物化为
 `.overlay`. 当前root writable top由Sandbox E payload承载,不生成第二份`.overlay`.
 
-单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；目录输出继承既有私有载体，新生成 payload 才使用 mode；输出 Bundle 只包含需要发布的层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#延迟绑定与子目录挂载)。
+单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；目录输出继承既有私有载体，新生成 payload 才使用 mode；输出 Bundle 只包含需要发布的层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#late-binding)。
 
 <a id="checkpoint-history"></a>
 
@@ -939,7 +1050,10 @@ paused 收尾均成功。既有 worker 在 SID lifecycle lock 下重新读取当
 来自所选 S；二者不能拼成新的 S/E 对。可信运行时的 `MemoryRefs` 只保留内存图，
 不把历史执行/磁盘配置提升为当前依赖。
 
-CaptureRecord 写版本 2，并读取/升级版本 1；固定 Descriptor 仍为版本 1。单调
+CaptureRecord 默认写版本 2，并读取旧版本 1；旧记录在撤销时可升级。协商启用
+[延后 VMM 退役](#physical-retirement)的捕获写版本 3，包含用于验证退出的精确 VMM 身份。
+当前 reader 接受版本 1、2、3：版本 3 必须包含该身份，版本 1、2 不能携带它。
+固定 Descriptor 仍为版本 1。单调
 `Deleted` 拒绝新 Open，已有强类型视图继续读取并可切到完成文件。业务列表过滤
 未提交、Aborted、Deleted，全量库存仍服务于结算。Deleted 不等于 RAMReleased；
 已保存的 Deleted + FileReady + RAMReleased 不必转成 Discarded。

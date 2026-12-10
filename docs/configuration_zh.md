@@ -10,6 +10,15 @@ E/S 的可移植 schema 由[制品](artifacts_zh.md#portable-config)定义；Gue
 [Guest ABI](guest-abi_zh.md)定义。Manifest/store/crypto/cache 配置仍由 accelerator 负责，
 共用 YAML 输入并不意味着这些字段属于 sandbox schema。
 
+| 任务 | 阅读入口 |
+| --- | --- |
+| 编写或渲染 Host YAML | [配置命令](#render-config)、[字段参考](#field-reference) |
+| 从 E 派生冷启动实例 | [按字段存在性覆盖](#from-rules) |
+| 准备仅含 Host 字段的内存恢复配置 | [投影与校验](#render-config)、[恢复归属规则](#loading-and-overrides) |
+| 添加 Workspace 或绑定已声明盘位 | [延迟绑定](#late-binding)、[磁盘命令](#disk-commands) |
+| 设置网络或磁盘限制 | [网络 QoS](#network-qos)、[磁盘/缓存策略](#diff-cow-policy) |
+| 选择应用输出和组件日志去向 | [输出目标](#journal-output-targets) |
+
 ## 准备工作负载配置
 
 新应用选择已发布的 Kernel、Runtime、flatten 后镜像及可写文件系统源。新的 ext4 upper 或数据盘
@@ -135,7 +144,27 @@ sandbox-ctl config --config host.yaml:instance.yaml --check strict
 sandbox-ctl config --config restore.yaml --mode restore --check strict
 ```
 
-Template 同时标明 portable、host-only 和 ephemeral 字段。Restore mode 输出 host-only 文档，删除 cold-only workload、`resources.diff_cow.discard` 与 immutable disk refs，同时保留缓存预算；它不会生成第二套 restore schema。
+模板标明 portable、host-only 和 ephemeral 字段。命令默认向 stdout 输出 YAML，`-o FILE`
+指定输出文件；校验错误写入 stderr，并返回非零退出码。
+
+| 选项 | 默认值与行为 |
+| --- | --- |
+| `--template` | 输出带注释的编写模板；与 `--config` 或非空 `SANDBOX_CONFIG` 互斥。 |
+| `--config a.yaml:b.yaml` | 按顺序加载文件；省略时使用 `SANDBOX_CONFIG`。 |
+| `--mode default` | 输出普通配置及 loader 解析后的默认值。 |
+| `--mode restore` | 投影内存恢复所需的 Host 字段，输出供 `run --restore` 使用。 |
+| `--check skip` / `--check strict` | 默认为 `skip`；`strict` 在输出前按所选模式校验已解码的值。 |
+| `-o FILE` | 将规范化 YAML 写入该文件；渲染不保留源注释。 |
+
+恢复投影删除 `launch`、`mounts`、files、init、metadata、`boot.cmdline`、
+`resources.diff_cow.discard` 及普通磁盘的 `base`/`base_from_refs`，保留 Host 绑定与缓存预算。
+该命令不打开 S 或 E，无法证明制品兼容或 Runtime 已具备运行条件。实际 `run --restore` 还会
+检查显式字段归属、捕获的磁盘/网络拓扑、Runtime 身份及制品可访问性。
+
+冷配置使用 `boot.disks[].disk` 时，须从投影结果中删除内联 `disk` 对象：它声明的不可变来源
+属于捕获的 E，当前投影不会删除该对象。需要指定 Host 绑定时，保留各盘名称及数组位置；
+不覆盖任何数据盘绑定时，可以省略整个 `boot.disks`。启动独立目标实例前，检查显式 `diff`
+路径，使目标具有独立可写状态。输出仍使用同一 Host schema，不定义第二套 portable 格式。
 
 <a id="loading-and-overrides"></a>
 
@@ -146,10 +175,11 @@ Template 同时标明 portable、host-only 和 ephemeral 字段。Restore mode �
 向同一个值依次解码：后面的 scalar 和 list 替换前面的值，map 和 struct 递归合并，省略的 key 保留前值。
 全部文件加载完后只应用一次默认值。渲染会规范化 YAML，不保留注释；`config --template` 则输出带注释的编写模板。
 
-`config --check strict` 按 `--mode default|restore` 校验值。此 flag 不保证历史普通顶层 YAML loader
-拒绝所有未知字段；`usage`、`resources.diff_cow`、`resources.network`、`resources.watermark_high` 等严格子 schema 有各自
-解码检查。`run --from` 和 restore 还保留字段存在性并执行制品归属规则，因此显式零/空值不总等于省略。
-不得用不受约束的普通 merge 替换制品磁盘图。
+`config --check strict` 按 `--mode default|restore` 校验已解码的值。普通 YAML loader 会忽略
+未知顶层字段，规范化输出也会丢弃它们。`usage`、`resources.diff_cow`、`resources.network`、
+`resources.watermark_high` 等采用严格解码的子 schema 按各自契约拒绝未知字段。检查编写错误时，
+应核对渲染结果中的字段名。`run --from` 和 restore 还保留显式字段存在性并执行制品归属规则：
+零、false、空值可能与省略不同。普通 YAML 合并不能替换制品磁盘图。
 
 | 输入模式 | 工作负载与状态 | Host 覆盖 |
 | --- | --- | --- |
@@ -158,7 +188,10 @@ Template 同时标明 portable、host-only 和 ephemeral 字段。Restore mode �
 | `run --restore S` | S 提供执行状态，引用的 E 提供不可变工作负载和磁盘图 | 当前 Host 策略/绑定；不重放 launch、init、files 或 mounts |
 
 Restore 拒绝显式提供 `boot.cmdline`、`resources.diff_cow.discard`、launch（包括 ephemeral
-environment 和 plugin）、mounts、files/ephemeral_files、init、metadata。可以提供当前 Host 网络身份/provider、资源执行、runtime
+environment 和 plugin）、files/ephemeral_files、init、metadata。显式 `mounts` 仅允许复述
+已捕获的数据盘拓扑：每项必须为 `type: disk`，source、标准化后的 target/subpath 及顺序须与 E
+相同。普通恢复应省略该列表。非磁盘项或拓扑变化会被拒绝；Host mount options 不生效，继续
+使用捕获的挂载状态。可以提供当前 Host 网络身份/provider、资源执行、runtime
 本地绑定、active writable binding、prefetch、usage 和 timeout 策略，但仍须满足捕获拓扑和身份检查。
 旧版 `boot.kernel` 字段被接受但忽略，不检查外部 kernel 身份。
 Startup 策略可记录，初始恢复预留仍由捕获的 `BudgetAtSnapshot` 决定。`config --mode restore` 生成
@@ -259,9 +292,40 @@ mounts:
 
 动态盘位（`slot: {}`）的初始容量为零。若 VMM 没有主动通知容量变化，它必须在查询时返回已绑定盘的实际容量，Guest 内核也必须在打开块设备时刷新容量。实际运行的 Guest `vmlinux` 须包含 guest-runtime #134 的 virtio-blk 补丁或具备等效能力。缺少这项能力时，`disk bind` 可以成功，但首次访问目录可能失败。若实际运行的内核缺少这项能力，或无法确认（例如复用了旧版 `vmlinux`），建议使用 `slot: {size: 8GiB}` 等固定容量盘位，并接入等大的盘。[Guest 内核补丁](https://github.com/kuasar-sandbox/guest-runtime/pull/134)
 
+<a id="disk-commands"></a>
+
+### 查看并绑定运行中数据盘
+
+`disk list` 与 `disk bind` 必须提供 `--path-id`，不接受 `--sandbox-id`。`--run-root` 或
+`SANDBOX_RUN_ROOT` 指定包含 `PathID/ctl.sock` 的根目录，默认 `/run/sandbox`。目标盘位必须已在
+该 Runtime 的 `boot.disks[]` 中声明；绑定不能新增设备或替换根盘。
+
+`disk list` 始终输出含 `disks` 数组的 JSON，无需 `--json`。每项包含 `name`、从零开始的
+`ordinal`、`state`（`unbound` 或 `ready`）及可选 `size_bytes`。未绑定的固定盘位报告声明容量，
+动态盘位省略 `size_bytes`。`ready` 表示 Host backend 已绑定；Guest 在首次访问盘位目录时挂载。
+这是设备清单，不是文件系统用量。
+
+`disk bind --disk-spec FILE` 读取单份 UTF-8 JSON DiskV1（最多 1 MiB），不能直接读取发布报告
+外层 envelope；`--disk-spec -` 从 stdin 读取。成功返回退出码 0，不输出 payload，可用 `disk list`
+查看结果。重复绑定相同来源是幂等操作；已绑定盘位改用其他来源会冲突。没有 unbind 命令。
+所需的具名位置通过可重复的 `--ref-location` 传入，必须与 Runtime 已有的同名映射一致。
+
+对上面的 `input` 盘位，新建空 1 GiB 盘无需准备源文件：
+
+```bash
+printf '%s\n' '{"kind":"disk","version":1,"size":1073741824}' | \
+  sandbox-ctl disk bind --path-id receiver --disk input --disk-spec -
+sandbox-ctl disk list --path-id receiver
+```
+
+接收方是 PathID 为 `receiver` 的已运行沙箱；固定盘位要求容量完全一致。需要已有数据时，改用
+下面的发布流程；其中提取 JSON 的 Python 命令需要 Python 3。
+
 从冻结 E、S 或整机 checkpoint 选择数据盘并发布，再将报告中的 DiskV1 交给接收实例：
 
 ```bash
+OUT=/absolute/path/to/disk-output
+PAUSED_E=/absolute/path/to/frozen.sandbox
 sandbox-ctl disk list --path-id receiver
 mkdir -p "$OUT"
 sandbox-ctl publish --disk work --output "$OUT" --json "$PAUSED_E" > "$OUT/report.json"
@@ -269,7 +333,7 @@ python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["disk"],open
 sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.disk.json"
 ```
 
-本地新层引用使用 basename 和 Bundle selector。描述文件必须保存在其来源目录，加载器只在内部解析绝对路径，不修改公开 DiskV1。具名目标使用 `--to-ref-location shared=file:///srv/disks`；省略目录目标时发布到 Manifest Store。
+本地新层引用使用 basename 和 Bundle selector。描述文件必须保存在其来源目录，加载器只在内部解析绝对路径，不修改公开 DiskV1。Stdin 不提供来源目录，包含 basename 引用的描述必须从制品旁的文件读取；通过 stdin 提交时使用绝对或具名引用。具名目标使用 `--to-ref-location shared=file:///srv/disks`；省略目录目标时发布到 Manifest Store。
 
 已发布的纯块层 Manifest 或具名引用会按依赖策略保留，不为报告额外读取其 payload。完整图均可保留时，不连接 Store 或创建目标目录。源私有版本及未发布 Bundle 成员物化为所需的选盘子集；不复制整个源包，也不读取 S 内存或其他盘。选择器仅匹配数据盘实际名称，`root` 不代表根盘；未绑定盘位和 overlay 数据盘拒绝。
 
@@ -296,6 +360,7 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.dis
 | `launch.plugin[].exec`、`.args`、`.env`、`.workdir`、`.user` | String/list/map/string/string | 同 workload root/cgroup 内的伴随进程；进程 ABI 见 [Guest ABI](guest-abi_zh.md#launch-spec) |
 | `launch.plugin[].restart` | `never`、`on-failure`、`always`；`always` | Plugin 退出不 reboot sandbox |
 | `mounts[].target`、`.type`、`.source`、`.options` | String；type 默认 `empty` | Type 为 `empty`、`tmpfs` 或 `disk`；disk source 命名一个 data disk；无声明式 NFS mount type |
+| `mounts[].subpath` | String；空值选择磁盘根目录 | 投影数据盘内的目录；新 target/subpath 声明拒绝 `.`、`..` 路径分量。Slot 投影还须遵守[互不重叠规则](#late-binding)。 |
 | `files[].path`、`.content`、`.mode`、`.owner`、`.read_only` | String 与 Boolean；content 空，mode `0644`，owner `0:0`，read_only `false` | 注入文件声明；绝对路径、八进制 mode 和 Guest 身份规则见 [LaunchSpec](guest-abi_zh.md#launch-spec) |
 | `ephemeral_files[]` | 同 `files[]` | 本次冷启动按路径覆盖持久声明；不进入 portable metadata |
 | `init[].exec`、`.args`、`.env`、`.workdir`、`.user` | String/list/map/string/string | 应用启动前按顺序执行的一次性命令 |
@@ -436,7 +501,11 @@ Runtime semantics:
 - plugin/app 按 cold semantics 重新启动.
 - `run --restore` 不重跑 launch/files/init/plugin.
 
-Restore host若显式提供 `boot.cmdline`、`resources.diff_cow.discard`、launch persistent/ephemeral fields、mounts、files/ephemeral_files、init 或 metadata,会在副作用前拒绝,而不是静默忽略. `resources.startup` 是 host-only node policy,可在 restore 时提供;它写入 node reservation contract,但 Snapshot 捕获的 `BudgetAtSnapshot` 仍是 restore initial Budget 的权威值.
+恢复 Host 若显式提供 `boot.cmdline`、`resources.diff_cow.discard`、launch 的持久或临时字段、
+files/ephemeral_files、init 或 metadata，会在副作用前拒绝。复述数据盘挂载拓扑的有限例外见
+[恢复归属规则](#loading-and-overrides)；恢复不重新执行挂载。`resources.startup` 是 Host 节点
+策略，可在恢复时提供并进入节点预留契约；初始恢复 Budget 仍由 Snapshot 捕获的
+`BudgetAtSnapshot` 决定。
 
 <a id="usage-policy"></a>
 

@@ -11,18 +11,44 @@
 [Runtime](runtime_zh.md#capture-barrier)定义跨磁盘与 VM 的原子边界，
 [制品](artifacts_zh.md#offline-reset)定义离线 E 构造及依赖图保留。单盘提交成功不等于 VM snapshot 成功。
 
+## 按任务阅读
+
+| 任务 | 入口 |
+| --- | --- |
+| 增加数据盘或绑定预留 slot | [磁盘配置与绑定](configuration_zh.md#late-binding) |
+| 捕获、列举、发布或删除本地版本 | [Checkpoint 流程](#checkpoints) |
+| 导出单盘供另一沙箱使用 | [单盘导出与绑定](configuration_zh.md#late-binding)、[结果格式](artifacts_zh.md#publication-report) |
+| 排查空间未释放或 checkpoint 操作失败 | [存储故障排查](#storage-troubleshooting)、[discard 与回收](#discard-and-reclamation) |
+| 限制 Guest I/O 或保护宿主磁盘带宽 | [Diff COW 策略](configuration_zh.md#diff-cow-policy)、[Linux 宿主 I/O 控制](disk-qos-linux_zh.md) |
+| 在 Go 进程内集成可写存储 | [分层与依赖](#storage-layers)、[OpenDisk](#open-disk)、[所有权](#ownership-and-completion) |
+| 理解容量、缓存与物理分配 | [Presence 与布局](#presence-and-layout)、[缓存记账](#logical-state) |
+| 重复测量存储性能 | [COW 方法](#cow-measurement)、[多段读](#segmented-read-evidence)、[checkpoint 方法](#checkpoint-validation) |
+
 <a id="checkpoints"></a>
 
 ## 本地磁盘 Checkpoint
 
-本地磁盘 Checkpoint 需要显式启用。先在启动时选择存储后端，再逐次选择捕获方式：
+本地磁盘 Checkpoint 需要显式启用。先按[独立使用流程](runtime_zh.md#standalone-workflow)
+准备 `sandbox.yaml`，在启动实例时启用版本化存储后端。`run` 持有实例并在前台持续运行；
+工作负载就绪后，在第二个 shell 执行控制命令。
 
 ```bash
 sandbox-ctl run --config sandbox.yaml --sandbox-id demo --path-id worker \
   --base-root /var/lib/sandbox --enable-checkpoint
-sandbox-ctl checkpoint create --path-id worker --checkpoint cp-001 --snapshot=true --json
-# 只需磁盘和配置时使用 --snapshot=false；继续运行时添加 --resume。
 ```
+
+按所需状态选择一种捕获：
+
+| 捕获目标 | 在控制 shell 中执行 | `--json` 结果 |
+| --- | --- | --- |
+| 磁盘与工作负载配置，随后继续运行 | `sandbox-ctl checkpoint create --path-id worker --checkpoint cp-001 --resume --json` | `checkpointId`、`sandboxRef`、`removedRefs: []` |
+| 磁盘、配置及运行内存，随后退役本次运行 | `sandbox-ctl checkpoint create --path-id worker --checkpoint cp-001 --snapshot=true --json` | `checkpointId`、`sandboxRef`、`snapshotRef`、`removedRefs: []` |
+| 一块已绑定数据盘，随后继续运行 | `sandbox-ctl checkpoint create --path-id worker --checkpoint cp-data-001 --disk data --resume --json` | `checkpointId` 及 `source` 中的 `.disk-checkpoint` 路径 |
+
+前两个示例互为选择，每个 checkpoint ID 必须唯一。仅磁盘与单盘形式省略 `--resume` 时，
+默认退役本次运行。内存 checkpoint 拒绝 `--resume`；需要捕获内存后继续运行原 VM 时，
+使用普通 [`snapshot --output DIR --resume`](runtime_zh.md#snapshot)。单盘示例要求
+`boot.disks[]` 中存在已绑定的 `data` 盘，不能选择根盘或空 slot。
 
 `PathID` 默认等于 `SandboxID`。`--config`、`--from` 和 `--restore` 都沿用
 `CheckpointDir = BaseRoot/PathID/checkpoint`；根盘和数据盘的可写文件位于
@@ -47,9 +73,13 @@ sandbox-ctl checkpoint delete --path-id worker --checkpoint cp-001 \
 # 离线管理需要目录独占所有权；存在运行 owner 时明确报 busy。
 sandbox-ctl checkpoint list --checkpoint-dir /var/lib/sandbox/worker/checkpoint
 sandbox-ctl checkpoint delete --checkpoint-dir /var/lib/sandbox/worker/checkpoint \
-  --producer-id worker --checkpoint cp-001 --diff-id ROOT_DIFF_ID --diff-id DATA_DIFF_ID \
+  --producer-id demo --checkpoint cp-001 --diff-id ROOT_DIFF_ID --diff-id DATA_DIFF_ID \
   --sources "$(cat complete-sources.json)"
 ```
+
+`--producer-id` 是原始 `SandboxID`（此处为 `demo`），目录名则是 `PathID`（`worker`）。
+`ROOT_DIFF_ID`、`DATA_DIFF_ID` 和所需的 `--memory-id` 应取自对应 `checkpoint list --json`
+结果，不能按设备名推导。离线管理须等待实例及全部目录 owner 释放目录。
 
 在线管理通过 `RunRoot/PathID/ctl.sock` 定位（也接受 `--sandbox-id` 和 `--run-root`）。
 List 返回可见磁盘版本和已提交、非 Aborted/Deleted 的内存版本。JSON 为精确
@@ -60,6 +90,8 @@ List 返回可见磁盘版本和已提交、非 Aborted/Deleted 的内存版本�
 `{"retain":[]}`；省略/null 拒绝。runtime 加入活动来源，调用方还须保护外部完整登记。
 后代仍需要的后端不能撤销。成功撤销拒绝新 Open，已有视图续读，物理释放可以延后。
 
+`complete-sources.json` 必须根据外部登记生成。`checkpoint list` 只枚举本地版本，
+不能发现调用方保留的全部 E/S，也不能作为删除所需的完整外部根集合。
 
 ```bash
 sandbox-ctl checkpoint gc --checkpoint-dir /var/lib/sandbox/worker/checkpoint --json
@@ -81,11 +113,19 @@ pin 与目标 owner 是不同资源。历史 GC 和在线 List/Delete 共用有�
 磁盘，最后释放 owner。已删除版本描述、分组管理页、固定管理区和活动根继续保留；
 GC 不截短文件，也不复用已使用的 Checkpoint ID。
 
+发布已捕获的 E 或 S 时，将返回的完整 `sandboxRef` 或 `snapshotRef` 保存为
+`CAPTURE_REF`，以 checkpoint 目录作为来源上下文，提供所选输入与目标使用的 Manifest/密钥配置：
+
 ```bash
-cd /var/lib/sandbox/worker/checkpoint
-sandbox-ctl publish --to-ref-location archive=file:///var/lib/sandbox/published \
-  --json '<snapshotRef>'
+sandbox-ctl publish --source-dir /var/lib/sandbox/worker/checkpoint \
+  --manifest-config /etc/sandbox/manifest.yaml \
+  --to-ref-location archive=file:///var/lib/sandbox/published \
+  --json "$CAPTURE_REF"
 ```
+
+单盘 checkpoint 则直接把返回的 `source` 路径传给同一发布命令，不加 `--disk`；
+绑定前先从发布 JSON 中提取 `disk`。本地 checkpoint 描述不是独立备份，版本化 DIFF、
+内存记录/holder 及引用的父层须保留到普通发布完成。参见[发布结果与来源绑定](artifacts_zh.md#publication-report)。
 
 发布只物化所选本地版本，源制品及版本始终保留。需要删除时独立调用 `checkpoint delete` 并提供完整保留集合；`checkpoint gc` 负责回收。发布报告不授权删除，也没有私有清理台账。单盘描述可用 `disk_checkpoint` 作为保留根。`OpenCheckpoint` 返回强类型磁盘 View 或内存
 Root，保留 Top/History/HistoryFull/Dirty 语义。
@@ -145,6 +185,24 @@ Delete 可以先撤销名称可见性，真正的导出读者仍保护旧页。�
 使用同一个 `Disk` 前端；两者均将逻辑 presence 与物理 payload 分开存储。旧 raw/v1/v2
 工作文件会被拒绝且不被修改。升级前应使用旧可执行文件导出这些文件；已有可移植 tarstream
 仍可读取，并可用于初始化新格式 DIFF。不提供原地迁移。
+
+<a id="storage-troubleshooting"></a>
+
+## 存储故障排查
+
+| 现象 | 含义与处理 |
+| --- | --- |
+| `checkpoint create` 返回退出码 `78` | 本次运行的存储后端不支持所请求的版本操作。使用 `--enable-checkpoint` 启动合适的实例，或通过 `snapshot/export --output` 捕获普通制品。 |
+| 离线 list/delete/GC 报目录忙 | 仍有 owner 持有目录。实例运行时使用在线 list/delete；离线 GC 须等待 owner 释放。删除锁文件不能释放所有权。 |
+| 删除 checkpoint 后宿主用量没有下降 | 名称撤销与物理回收分开完成。保留根或 reader pin 仍可能保护数据；检查完整保留集合，待读者关闭后执行 GC。 |
+| GC 退出码为 `0`，结果却是 `blocked_by_readers` | 本轮扫描已结束，但数据仍受读者保护。读者释放 pin 后重试；待回收位置不能计为已释放空间。 |
+| DIFF 文件比 Guest 盘长，或 GC 后文件长度不变 | 文件长度包含格式布局/历史，并非逻辑容量或已分配存储。应分别查看配置容量与文件系统实际分配块数。 |
+| Guest 删除文件后，宿主/共享存储空间没有全部释放 | 自动 discard 作用于适用的可写 ext4 块。不可变父层、快照与保留版本各自持有数据；删除文件不会删除这些副本。 |
+| 捕获后恢复无法直接重开原活动 DIFF | 身份、图、容量或 epoch 可能已变。使用固定的 checkpoint 恢复；无法原地重开时，runtime 会物化选定版本。 |
+
+排查时保留完整命令、SandboxID/PathID、checkpoint ID、所选 DiffID/MemoryID、
+来源引用和首次 I/O 错误。不可变来源不可用见 [Runtime 读取恢复](runtime_zh.md#read-recovery)，
+设备级争用见[宿主 I/O 控制](disk-qos-linux_zh.md)。
 
 <a id="storage-layers"></a>
 
@@ -480,15 +538,19 @@ Close 停止准入和调度、join 已准入操作/当前 batch，再关闭历�
 仓内调用者均已使用迁移后的 API。`vhost.BlockReader` 仍是只读传输设备所接受源的类型别名。存储 benchmark
 flag 和 `VHOST_*` 环境变量名保持兼容，但编译测试包现为 `./pkg/diffstore`。现有 ENOSPC 脚本名仍为 CI 入口。
 
-运行 `go test ./...`、`go test -race ./pkg/diffstore/... ./pkg/vhost ./pkg/sandbox ./pkg/restore ./pkg/artifact ./pkg/snapshot`、
-`go vet ./...`、`make test-e2e-scripts`、`bash scripts/test-vhost-tmpfs-runner.sh` 以及真实
-`scripts/test-vhost-tmpfs-enospc.sh`。Direct-I/O 测试要求 `TMPDIR` 所在文件系统受支持；userfaultfd transport
-测试和隔离 ENOSPC 要求相应文档列出的权限。Skip 或前提失败不能算作验证通过。
+按修改涉及的存储边界选择验证。普通测试使用 `go test -skip='^TestRace' ./...`，
+已标记的并发用例通过[显式 race selector](../CONTRIBUTING.md#explicit-race-cases)执行。
+静态与 helper 检查使用 `go vet ./...` 和 `make test-e2e-scripts`。
+需要完整源码 gate 时，运行 `scripts/ci-source-checks.sh`，其中包含真实隔离 ENOSPC 检查。
+Direct-I/O 测试要求 `TMPDIR` 所在文件系统受支持；userfaultfd transport 测试和隔离 ENOSPC
+要求相应文档列出的权限。Skip 或前提失败不能算作验证通过。
 
 契约测试覆盖两种格式的 plaintext/XTS、base 上部分写入、共享 cache 所有权、取消、active sparse export、
 named-view pin 和不支持 checkpoint 的能力结果。格式、损坏、恢复、short-I/O、失败清理、并发和传输测试
 保留在各自所属层。性能方法与解释见本页[可重复 COW 测量](block-storage_zh.md#cow-measurement)和
-[Checkpoint 验证](block-storage_zh.md#checkpoint-validation)。<a id="payload-boundary"></a>
+[Checkpoint 验证](block-storage_zh.md#checkpoint-validation)。
+
+<a id="payload-boundary"></a>
 
 ## Payload boundary
 
@@ -528,10 +590,9 @@ presence。普通全零 Data 仍分类为 Data。新建磁盘须先等待既有 
 活动可写 diff（包括 tmpfs 上的文件）通过同一定位 I/O API 请求 O_DIRECT。
 运行时策略不识别底层文件系统类型。
 `sandbox-ctl` 为每个沙箱持有一份有界明文页缓存；root 与数据盘共享预算，包括混合使用
-tmpfs 与磁盘的情况。这实现了 [issue #230](https://github.com/kuasar-sandbox/sandboxer/issues/230)，
-并由 [issue #238](https://github.com/kuasar-sandbox/sandboxer/issues/238) 恢复 tmpfs 兼容性。
-改动范围是活动数据访问、配置与生命周期；immutable base、template、历史 overlay、manifest
-解密缓存、制品输出、tarstream 表示、cgroup、balloon 和 guest 资源预算保持现有行为。
+tmpfs 与磁盘的情况。此缓存负责活动数据访问、配置与生命周期；immutable base、template、
+历史 overlay、manifest 解密缓存、制品输出、tarstream 表示、cgroup、balloon 和 Guest
+资源预算分别遵循各自契约。
 
 <a id="logical-state"></a>
 
@@ -712,7 +773,7 @@ B+ 树映射到物理槽。4 KiB 索引页包含 16 字节页头和最多 255 �
 叶项保存逻辑块到数据槽的映射，内部项保存子树最大逻辑 key 及对应子索引槽。
 项中的整数使用 little-endian；数据槽与索引槽独立。header 绑定 DiffID、不可变 BaseID、
 逻辑容量和加密策略；control 页保存活动根、epoch、当前捕获标记、版本链、空闲/垃圾链
-。原 cursor 字段保留，纯 GC 扫描进度改为只保存在内存。版本记录保存 ID、根、epoch、前驱/后继及 visible/retained 状态；
+。原 cursor 字段保留，纯 GC 扫描进度只保存在内存。版本记录保存 ID、根、epoch、前驱/后继及 visible/retained 状态；
 槽 descriptor 保存出生 epoch、种类和链指针。512 页有界元数据缓存不为全部版本
 建立全盘逻辑块映射。原始页和解码节点共用此预算，每个 owner/view 约 4 MiB。
 四个共享匿名 8 MiB direct-I/O 工作区将进程级对齐暂存空间固定为 32 MiB，
@@ -839,8 +900,8 @@ Cloud Hypervisor（CH）使用 128 项 direct ring。协商该位时，队列必
 会增加复制和明文清理的 CPU 与内存流量，热读也有这项成本。缓存容量默认 32 MiB，
 共享与单盘独立脏上限默认 0；增大预算不会改变缓存未命中时 Guest 拆分请求的方式。
 
-完整读取成功，满长度伴普通 EOF/EAGAIN 也可完成。短读现在只交付有效前缀并报告 IOERR，
-修正了旧循环可能将短计数报告为成功的行为。其他普通错误即使返回满长度也报告 IOERR。
+完整读取成功，满长度伴普通 EOF/EAGAIN 也可完成。短读只交付有效前缀并报告 IOERR；
+其他普通错误即使返回满长度也报告 IOERR。
 used 长度只计有效交付字节和一个状态字节。vhost 不重读失败窗口。终止性错误或已观察到的
 取消保留待处理请求，停止写状态、发布 used 和推进 base。同步 pread 可能仍需等待返回，
 已经写入 Guest 的字节不会回滚。Guest FLUSH 沿用既有语义，前台写完成和 Guest FLUSH
@@ -905,7 +966,7 @@ go test -tags no_rocksdb ./pkg/diffstore -run '^$' \
 
 Direct-I/O 预填充分离 cache 读取和温热 kernel file cache 的影响。热路径检查覆盖 nil/background/cancelable context 和收到信号的 waiter。确定性测试验证固定批处理 deadline、pressure/Drain 绕过等待、backlog 时无每批延迟、最老 dirty 进展、小 cache 下有界相邻读取、cache/base/hole 混合、重叠/取消、sub-page 和 short-read 边界，以及与 Guest 修改输出 buffer 隔离的 copyout。
 
-实际 Guest 验证使用现有 owner E2E 的 diff template、encrypted diff、snapshot/restore 和 data disk 用例，配合 `REQUIRE_KVM`、私有 `TMPDIR` 及匹配的 `BIN`/native/runtime 输入。每项缺失前置条件均记录为缺少验证。Guest probe 可先用 1 MiB 请求写入 64 MiB 范围，再预热并对前 4 MiB 执行 4,096 次对齐的 4 KiB 覆盖，使用 mmap-backed buffer 和 O_DIRECT，核对字节数和 payload。Guest descriptor 分段不等于 1 MiB Host batch 测量；没有 Drain/fsync 的准入计时不代表完整回写耗时。原始运行结果保留在原 PR/Issue 或不可变 Git 历史中。
+实际 Guest 验证使用现有 owner E2E 的 diff template、encrypted diff、snapshot/restore 和 data disk 用例。按[构建与测试](../README_zh.md#构建与测试)的已准备产物 runner 运行，满足用例声明的能力，并提供私有工作目录及匹配的 BIN/native/runtime 输入。每项缺失前置条件均记录为缺少验证。Guest probe 可先用 1 MiB 请求写入 64 MiB 范围，再预热并对前 4 MiB 执行 4,096 次对齐的 4 KiB 覆盖，使用 mmap-backed buffer 和 O_DIRECT，核对字节数和 payload。Guest descriptor 分段不等于 1 MiB Host batch 测量；没有 Drain/fsync 的准入计时不代表完整回写耗时。原始运行结果保留在原 PR/Issue 或不可变 Git 历史中。
 
 新建 Checkpoint 初始化的分阶段探针位于既有
 `checkpoint_template_perf_test.go`，需要显式启用：
@@ -928,113 +989,36 @@ go test ./pkg/diffstore -run '^TestCheckpointInitializationPhases$' -count=1 -v
 
 <a id="segmented-read-evidence"></a>
 
-### vhost 多段读的 Guest 对照（2026-11-03）
+### 可重复的 Guest 多段读测量
 
-基线 A 是 `185f50b6`。它与调查提交 `3fa03fc7` 的 `pkg/vhost` 相同。本轮使用当前主干的缓存配置与本地加密策略。H 是最终实现。每种模式在同机分别冷启动两次 A 和两次 H。2 vCPU、2 GiB Guest 使用 CH v51.1.0、Linux 6.1.169、fio 3.39、libaio、Direct I/O 和单 job。工作盘为 ext4 / v3 DIFF，缓存和脏页上限为 32/16 MiB。每次实际检查 DIFF 头、CRC 和 O_DIRECT FD。碎片负载使用已验证的倒序 PFN 缓冲，每组实际检查相邻正序 PFN 对数为零。
+记录基线与候选版本、原生或嵌套宿主环境、Guest 架构/内核、带补丁的 VMM 版本、fio 版本、
+数据盘格式、加密、缓存/脏数据预算和底层文件系统。两份构建使用相同的已准备数据与配置，
+交替进行独立启动并保留全部原始样本。吞吐测试不启用 tracing，另用诊断轮解释请求形状与后端 I/O。
 
-各格为 **A 的两次吞吐 → H 的两次吞吐**，单位 MiB/s。1M、4K 分别表示 1 MiB 和 4 KiB 应用 I/O，Q 表示应用队列深度。除 8 MiB 预热外，每个表中作业均实际传输 512 MiB，热读循环使用已预热的 8 MiB 工作集。单独的 CRC32C 校验轮完整写入并读回 512 MiB。表中只列该轮写阶段，用于区分正式写与内容校验。首轮基线未执行的自然布局正式写取自同配置的独立补测。准备、写、正式读和热读均未附加 trace。
+覆盖自然和受控碎片布局的 1 MiB 读（队列深度 1 和 32）、4 KiB 读、热工作集重复读、写入及完整内容校验。
+同时报告延迟与吞吐。应用 I/O、Guest 块请求、vhost 描述符链、后端 ReadAt 和宿主 pread 分别统计不同边界，
+应分层跟踪。仅凭应用的 2 MiB 读不能证明单条 vhost 请求跨越 1 MiB 窗口；对此须使用原始块设备大读探针，
+并逐页验证内容。
 
-| 任务 | WSL x86 / 明文 | WSL x86 / 加密 | 原生 x86 / 明文 |
-|:---|:---|:---|:---|
-| 准备写，1M Q32 | 151.03/178.83 → 442.14/316.44 | 85.83/73.21 → 104.38/73.52 | 157.64/157.83 → 165.27/170.89 |
-| 预读，1M Q32 | 413.90/403.79 → 570.79/481.66 | 121.79/97.23 → 123.82/113.83 | 195.20/186.18 → 158.32/171.41 |
-| 自然读，1M Q1 | 48.54/22.70 → 269.47/368.88 | 12.10/19.78 → 106.82/105.68 | 149.84/154.22 → 91.44/182.40 |
-| 自然读，1M Q32 | 513.54/248.54 → 583.14/459.61 | 118.38/111.96 → 93.93/117.89 | 159.01/182.40 → 194.23/153.20 |
-| 碎片读，1M Q1 | 21.24/12.88 → 225.15/163.58 | 12.97/13.60 → 73.94/81.01 | 16.15/12.51 → 144.31/174.45 |
-| 碎片读，1M Q32 | 12.52/14.14 → 244.04/190.41 | 12.74/11.75 → 76.44/64.82 | 16.12/12.81 → 161.36/173.50 |
-| 4K 读，Q1 | 6.13/5.39 → 6.28/6.59 | 5.84/5.75 → 5.07/6.23 | 14.81/11.99 → 12.01/12.37 |
-| 4K 读，Q32 | 14.44/13.02 → 10.97/12.34 | 12.96/11.08 → 9.53/10.98 | 16.27/13.06 → 13.29/13.28 |
-| 2M 应用读，Q1 | 32.64/89.25 → 268.34/208.47 | 63.17/31.50 → 104.47/101.71 | 178.58/169.42 → 161.41/159.60 |
-| 8M 工作集预热，Q1 | 37.74/88.89 → 156.86/170.21 | 14.36/30.19 → 88.89/85.11 | 163.27/222.22 → 285.71/421.05 |
-| 8M 热工作集，1M Q1 | 1387.53/224.66 → 521.92/881.24 | 281.32/251.35 → 1233.73/567.63 | 5019.61/2415.09 → 3261.15/3240.51 |
-| 自然写，1M Q1 | 515.09/170.89 → 372.63/405.71 | 111.21/109.35 → 142.38/96.66 | 160.85/183.12 → 186.66/185.84 |
-| 自然写，1M Q32 | 505.93/172.74 → 350.93/405.71 | 129.33/108.89 → 147.93/107.88 | 186.86/164.00 → 159.35/174.15 |
-| 碎片写，1M Q1 | 146.49/154.68 → 268.20/263.24 | 110.42/105.76 → 117.38/102.24 | 184.57/182.27 → 181.24/165.59 |
-| 碎片写，1M Q32 | 151.75/171.99 → 308.99/295.95 | 112.21/108.31 → 134.99/70.17 | 176.01/180.54 → 174.74/171.41 |
-| CRC32C 校验轮（写阶段） | 143.74/136.90 → 276.61/230.53 | 104.00/104.85 → 129.33/80.58 | 179.52/159.50 → 185.31/188.79 |
+即使数据已在缓存中，碎片缓冲区仍有复制/清理成本。同时覆盖小型不连续片段与大块直接读取片段，
+区分缓存命中行为与存储受限的整盘扫描。旧到新、新到新的快照恢复应记录协商的 feature mask 与 segment 上限，
+另行检查不支持所保存 feature 时的降级拒绝。宿主进程存储读取字节数不能证明物理介质缓存为空；
+一个架构、DIFF 格式或嵌套环境的结果不能代表其他环境。
 
-| 任务 | ARM / 明文 | ARM / 加密 |
-|:---|:---|:---|
-| 准备写，1M Q32 | 162.75/194.23 → 206.20/206.37 | 153.62/152.25 → 156.05/152.15 |
-| 预读，1M Q32 | 174.92/150.94 → 146.75/147.00 | 148.49/132.06 → 149.93/159.90 |
-| 自然读，1M Q1 | 108.43/27.57 → 185.31/183.12 | 119.51/79.04 → 143.62/154.31 |
-| 自然读，1M Q32 | 161.77/197.23 → 149.27/149.01 | 161.11/149.80 → 150.81/149.75 |
-| 碎片读，1M Q1 | 19.62/19.70 → 179.59/177.35 | 19.55/19.64 → 143.10/141.91 |
-| 碎片读，1M Q32 | 19.73/19.74 → 165.00/162.85 | 19.56/19.68 → 144.35/141.79 |
-| 4K 读，Q1 | 19.63/19.55 → 19.58/19.48 | 19.61/19.60 → 18.22/19.07 |
-| 4K 读，Q32 | 19.74/19.74 → 19.77/19.74 | 19.67/19.55 → 19.55/19.70 |
-| 2M 应用读，Q1 | 29.09/155.72 → 201.89/203.66 | 146.79/43.31 → 166.18/146.96 |
-| 8M 工作集预热，Q1 | 26.67/148.15 → 500.00/470.59 | 89.89/133.33 → 160.00/190.48 |
-| 8M 热工作集，1M Q1 | 350.93/2473.43 → 3555.56/1450.42 | 2072.87/1896.30 → 3657.14/3605.63 |
-| 自然写，1M Q1 | 185.78/177.65 → 205.46/164.10 | 163.47/162.39 → 164.47/153.80 |
-| 自然写，1M Q32 | 148.88/152.29 → 188.03/196.39 | 153.57/153.71 → 153.34/164.95 |
-| 碎片写，1M Q1 | 158.61/159.06 → 177.59/154.17 | 153.66/164.31 → 153.34/164.21 |
-| 碎片写，1M Q32 | 158.22/159.20 → 161.26/213.33 | 153.98/165.75 → 153.85/164.16 |
-| CRC32C 校验轮（写阶段） | 183.97/185.10 → 188.37/149.27 | 153.16/163.16 → 164.47/153.20 |
-
-各组 QD1 的平均总延迟（µs）。每个值为两个独立 Guest 的中位数，按 fio 的 slat + clat 计算。
-
-| 平台和 DIFF | 自然 1M/Q1 | 碎片 1M/Q1 | 4K/Q1 |
-|:---|---:|---:|---:|
-| wsl / off | 32318.4 → 3202.1 | 62361.7 → 5270.2 | 675.7 → 604.1 |
-| wsl / auto | 66584.6 → 9403.6 | 75306.0 → 12926.6 | 668.1 → 695.0 |
-| native / off | 6577.2 → 8208.0 | 70934.5 → 6329.0 | 294.2 → 319.8 |
-| arm / off | 22743.3 → 5427.3 | 50866.4 → 5601.4 | 199.0 → 199.6 |
-| arm / auto | 10507.8 → 6720.1 | 51023.0 → 7015.9 | 198.8 → 209.2 |
-
-在原 x86 主机另建两种消融版本。B 只启用多段协商，C 只使用正式读路径。诊断轮应用发出 64 次 1 MiB 读取。按读取数据 DIFF 的工作线程匹配用户态探针与 strace，起止边界也涵盖少量辅助调用。pread 按线程配对 unfinished/resumed 后统计完整返回。
-
-| 代码 | 512 MiB 无跟踪读 MiB/s | 64 MiB 诊断的 chain / ReadAt | data.diff pread |
-|:---|---:|---:|:---|
-| A | 16.15 / 12.51 | 16,387 / 16,388 | 16,384 × 4 KiB |
-| B | 16.40 / 13.92 | 256 / 16,397 | 16,384 × 4 KiB |
-| C | 13.19 / 13.17 | 16,390 / 16,395 | 16,384 × 4 KiB |
-| H | 144.31 / 174.45 | 256 / 257 | 256 × 256 KiB |
-
-固定 PFN 的热读补测令每个 1 MiB 读恰好包含 4 个互不连续的 256 KiB 物理范围。8 MiB 工作集预热后，每个独立 Guest 内交替测量连续及四段布局，每轮传输 512 MiB。四段热读的两次 Guest 内中位数（MiB/s）为 A 5100/4837，始终聚合不连续段的中间版 3429/3414，保留大段直读的 H 5438/5708。同布局顺序扫过 512 MiB 时分别为 150/148、161/163、161/160。这组比较决定了 256 KiB 大段直读规则。自然热读仍受实际物理布局影响。
-
-本机 WSL 还以常驻内存后端隔离了描述符遍历、复制和清理成本。单 CPU，A/H 交替测量六对，按每请求中位数 µs 计，单段 4 KiB 0.68 → 0.82，单段 1 MiB 86.71 → 80.82，倒序 64×4 KiB 26.60 → 53.15，倒序 4×256 KiB 74.82 → 69.48。碎片工作区增加的内存流量在无存储等待时仍可测量。
-
-主矩阵 ARM 加密 4 KiB/QD1 中位数为 19.61 → 18.65 MiB/s。为检验单段路径，另让两个版本轮流打开同一份已准备的加密数据 DIFF。每次冷启动先完整执行 4 KiB/QD32 扫描，再执行两次 QD1、一次 QD32，每次 512 MiB。所有启动的文件 SHA-256 一致。固定数据和预读顺序后，结果如下。主矩阵的差值仍保留在表中。
-
-| 独立启动 | 两次 4 KiB/QD1 读，MiB/s | 4 KiB/QD32，MiB/s |
-|:---|---:|---:|
-| H1 | 19.61 / 19.54 | 19.69 |
-| A1 | 19.61 / 19.59 | 19.55 |
-| A2 | 19.63 / 19.58 | 19.55 |
-| H2 | 19.59 / 19.59 | 19.68 |
-
-另以同一份明文数据 DIFF 复测相邻负载，四次独立启动按 A/H/H/A 顺序完整读取，逐次核验文件 SHA-256。表内为 MiB/s。自然 1 MiB/QD32 和 2 MiB/QD1 各取同一 Guest 内两次读取的中位数，WSL 的 4 KiB/QD32 为一次完整扫描。
-
-| 同一明文数据盘 / 作业 | A 的两个独立启动 | H 的两个独立启动 |
-|:---|---:|---:|
-| wsl / 4 KiB Q32 | 17.12/13.31 | 11.12/13.00 |
-| wsl / 1 MiB Q32 | 297.93/303.68 | 490.47/369.48 |
-| wsl / 2 MiB Q1 | 34.93/110.51 | 310.60/234.97 |
-| native / 1 MiB Q32 | 172.47/171.33 | 155.51/184.17 |
-| native / 2 MiB Q1 | 38.48/141.68 | 183.19/152.21 |
-| arm / 1 MiB Q32 | 158.94/154.30 | 149.23/147.20 |
-| arm / 2 MiB Q1 | 54.70/31.16 | 181.92/187.63 |
-
-固定后端数据后，自然布局的 Guest 页仍可能不同。ARM 明文 QD32 的差距在该序列中缩小，仍偏低。再对同一数据连续执行三次自然 1 MiB/QD32 扫描，两个 Guest 各自的中位数为 A 153.16/152.61、H 151.48/148.71 MiB/s。仅在诊断构建中把大段门槛改为 128 KiB，结果为 157.06/147.55。提前切分长片段之前的短前缀为 147.42/151.93。这些数值依赖扫描次序和实际请求形状，未证明另一种规则能稳定改善自然布局。原生 x86 的独立写专项中，受控 1 MiB/QD1 写为 A 156.81/180.85、H 185.71/156.15 MiB/s。
-
-WSL 的主矩阵中，4 KiB/QD32 明文和加密的中位数分别约低 15%。同一明文数据盘上采用 A/B/C/H 四种构建再测，各两个独立启动依次为 17.46/10.42、13.78/10.81、11.80/13.30、13.81/10.61 MiB/s。该路径每个 4 KiB 读只有一个数据片段，无工作区复制。保留这组较低结果作为嵌套 WSL 的性能边界，不能据此宣布所有环境的小请求都无回退。
-
-1280 KiB 专项探针使用只读数据盘 preadv，每页独立读回比较，检查设备恰好完成 1 次读、2560 个扇区。最终 x86 和 ARM 均观察到单请求。另在 x86 把 4 KiB 页放在长物理段前，单独跟踪到数据 DIFF 的 1 × 1024 KiB, 1 × 256 KiB 调用。仅凭应用的 2 MiB 作业不能判定单条 vhost 请求跨窗。WSL 真快照中，旧/新可写盘的已协商掩码分别为 `0x140002200`/`0x140002204`，保存的 seg_max 为 0/64，ring 都是 128。旧→新、新→新恢复后均核对 Guest 段数限制和磁盘内容。新→旧因不支持位 `0x4` 被拒绝。WSL 的一次独立 Guest 测试完成 3 次 FLUSH 和 32 次 DISCARD，状态均成功，保留文件的内容正确。
-
-fio 计应用 I/O，Guest 盘的 stat 计 Linux 块请求，blk2 rd/s 和 logical_backend 计整条 vhost 请求。ReadAt 与实际文件 pread 分别在调用层和系统调用层测量。两台原生主机主矩阵中的 84 次自然、碎片、4 KiB 和 2 MiB 读扫描，其进程存储读取字节均与 fio 字节相等。WSL 的 56 次扫描缺少这个内核计数。即便它等于 fio 字节数，也无法据此判定物理介质缓存为空。各组两次独立启动可揭示波动，无法估计生产环境碎片频率。本轮吞吐限于所列 CH、内核、v3 DIFF 和缓存预算。ARM 快照恢复及 v4 DIFF 的真实 Guest 性能未单独测量。
-
-在与 Guest libc/架构匹配的环境编译探针。准备 root.ref、两个 ext4 模板 root.template/data.template 和含私有 run-fio 加载器的 fio-runtime.tar。每次使用全新输出目录，off 和 auto 各运行两次独立启动。
+在与 Guest 架构/libc 匹配的环境中编译探针。准备 `root.ref`、ext4 的 `root.template` 和
+`data.template`，以及含私有 run-fio 加载器的 `fio-runtime.tar`。每次启动使用新输出目录，
+对比明文（`--crypto off`）与加密（`--crypto auto`）。计时轮省略 `--trace`，只在独立诊断轮启用：
 
 ```bash
 cc -O2 -Wall -Wextra -Werror -fPIC -shared test/perf/fio_reverse_pfn.c -o /tmp/libgeometry.so
 cc -O2 -static test/perf/vhost_large_read.c -o /tmp/large-read
 sudo python3 test/perf/vhost_guest_fio.py --inputs "$FIXTURES" --output "$NEW_RUN" \
   --ctl "$CTL" --ch "$CH" --kernel "$KERNEL" --runtime "$RUNTIME" \
-  --crypto auto --pfn-lib /tmp/libgeometry.so --large-probe /tmp/large-read --trace
+  --crypto auto --pfn-lib /tmp/libgeometry.so --large-probe /tmp/large-read
 ```
 
-调查原型的 x86 碎片 QD1 中位数为明文 A/B/C/D 16.82/15.68/13.18/168.62 MiB/s，加密 A/D 15.46/102.68。每组两轮共用同一个 Guest。上述验收表使用本次独立启动的实际结果。 [#398](https://github.com/kuasar-sandbox/sandboxer/issues/398)
+与具体版本绑定的吞吐矩阵、原始日志和验收结论保留在原 PR/Issue 中。
+本节定义当前代码的测量方法，不设定固定性能目标。
 
 <a id="checkpoint-validation"></a>
 
@@ -1052,9 +1036,10 @@ scratch；Windows 挂载目录、仅 tmpfs 测试或跳过特权用例不能证�
 
 ```bash
 # 准备好的 Go 源码环境；TMPDIR 应位于待测文件系统：
-CGO_ENABLED=0 go test -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
+CGO_ENABLED=0 go test -skip='^TestRace' -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
   ./pkg/config ./pkg/sandboxfile ./pkg/snapshot ./pkg/restore ./pkg/sandbox ./pkg/ctl ./cmd/sandbox-ctl
-CGO_ENABLED=1 go test -race -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact ./pkg/restore
+# 在协调源码工作区中，仅执行已标记的 race 用例：
+python3 -B ../kuasar-sandbox/ci/integration/race_cases.py
 # Workbench system mode，具备 mount/namespace 权限的完整源码 gate：
 bash scripts/ci-source-checks.sh
 

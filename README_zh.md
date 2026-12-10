@@ -32,7 +32,7 @@ Snapshot 复用由显式 parent/child 引用表示。从同一 template 创建�
 
 | 二进制 | 用途 |
 | --- | --- |
-| `sandbox-ctl` | Host CLI：run/restore、exec、snapshot、export、reset、checkpoint 管理、usage、info、publish 与配置 |
+| [`sandbox-ctl`](docs/runtime_zh.md#operations) | Host CLI：run/restore、exec、shutdown、snapshot、export、reset、disk/checkpoint 管理、usage、info、publish 与配置 |
 | `cloud-hypervisor` | 支持 external memory、UFFD、balloon 与生命周期操作的 patched host VMM |
 
 [`guest-runtime`](https://github.com/kuasar-sandbox/guest-runtime) 维护并构建 `sandbox-init`，在 `runtime-v...` archive 中发布，并把同一二进制内嵌为 `sandbox-runtime.bundle` 的 `/sbin/init`。本仓通过 Go 模块依赖消费其公共 guest ABI。
@@ -54,7 +54,18 @@ Snapshot 复用由显式 parent/child 引用表示。从同一 template 创建�
 | [Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md) | 准备工作负载或修改 Host/Guest 集成 | sandbox-init 阶段、进程、文件系统、vsock、MUX 与原始观测 |
 | [VMM](docs/vmm_zh.md) | 构建匹配 monitor 或维护补丁 | Cloud Hypervisor/KVM 集成、设备模型、交接与补丁契约 |
 
-八个主题均维护完整中英文版本；Native 构建与 license scope 也有双语指南。指南应与二进制使用相同源码或
+常见任务可直接进入对应操作：
+
+| 我想要…… | 入口 |
+| --- | --- |
+| 运行一个 VM 并在其中执行命令 | [完整独立使用流程](docs/runtime_zh.md#standalone-workflow) |
+| 准备配置或查看生效值 | [配置生成与校验](docs/configuration_zh.md#render-config) |
+| 捕获状态，选择重新启动或恢复进程 | [Runtime 捕获](docs/runtime_zh.md#snapshot)、[制品模型](docs/artifacts_zh.md#artifact-model) |
+| 发布沙箱、快照或磁盘，并使用返回结果 | [发布操作](docs/artifacts_zh.md#publish)、[结果字段与引用集合](docs/artifacts_zh.md#publication-report) |
+| 保留本地 checkpoint 或检查数据盘 | [磁盘操作与 checkpoint 存储](docs/block-storage_zh.md#checkpoints) |
+| 查询资源用量或排查 Host 磁盘争用 | [Usage 查询](docs/resources_zh.md#usage-cli)、[Linux Host I/O 控制](docs/disk-qos-linux_zh.md) |
+
+八个主题及 Linux Host I/O 指南均维护中英文版本；Native 构建与 license scope 也有双语指南。指南应与二进制使用相同源码或
 所选发行版。[贡献策略](CONTRIBUTING.md#documentation)规定主题归属，以及重组时如何保留维护中的契约。
 
 
@@ -88,15 +99,11 @@ Memory 按 page fault-in,磁盘按 block 读取。未访问的数据无需在恢
 
 构建使用环境提供的 Go，并继承 `GOROOT`、`GOTOOLCHAIN` 等工具链选择；发布自动化需要环境在 `PATH` 中提供支持 `api --slurp` 的 `gh`。项目不下载、替换或按固定二进制摘要认证这些环境工具。 Rust 构建使用环境中的 `cargo`、`rustc` 和目标链接器，不要求由 rustup 管理。
 
-CI 在一次运行中为各原生架构选择已通过验证的不可变 Workbench 镜像.
-发布构建、普通测试和打包使用 build 模式, 在原生 x86_64 和 aarch64 Runner 上
-以 ordinary UID 执行. 完整的 `bash scripts/ci-source-checks.sh` 门禁在 Workbench
-system 模式运行, 保留源码测试、race、vet 及真实 mount namespace ENOSPC 检查.
-门禁需要这些测试实际使用的 namespace 和 mount 能力.
-`KUASAR_BUILD_JOBS` 限制构建并发,源码、临时目录、Cargo 与 native
-cache 均属于本次任务. 产品 E2E 仍使用精确预构建制品. 发布凭据只用于 Actions
-编排步骤;publisher 通过 `RELEASE_ARCHIVE_VALIDATOR` 执行由 Workbench 编译的
-受信 workflow revision 对应的归档解析器.
+使用 [Workbench](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/workbench/README_zh.md)
+取得项目维护的构建环境，`KUASAR_BUILD_JOBS` 限制构建并发。源码检查、显式标记的
+`TestRace` 用例与产品 E2E 各有执行要求，见[贡献指南](CONTRIBUTING.md)（英文）及
+[统一 CI 契约](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci_zh.md)。
+文档专用通道检查文档和链接，不构建产品或运行 E2E。
 
 ```bash
 make build                      # sandbox-ctl and patched cloud-hypervisor
@@ -125,6 +132,9 @@ python3 "$PREPARED/test/e2e/e2e" run --workdir "$PREPARED" \
 - MicroVM E2E 需要 KVM 和相应 kernel interface;
 - 需要 `guest-runtime` 提供 `sandbox-runtime.bundle` 和 VMLinux;
 - 需要 `sandboxer/native-deps` 构建的 patched Cloud Hypervisor。
+
+VMM、内核和工作负载架构必须与 Host 匹配。外部 Guest RAM 还要求 Host 使用 4 KiB 页，
+`getconf PAGESIZE` 必须返回 `4096`。二进制选择及 Host 检查见 [VMM 前置条件](docs/vmm_zh.md#prerequisites)。
 
 Unit/static 检查不能证明 privileged KVM、TAP、cgroup、vhost 或 restore 路径已执行。被 skip 的 privileged suite 不能表述为已完成集成验证。
 
@@ -178,7 +188,7 @@ Native/Runtime 前置。完整系统见[项目工作区](https://github.com/kuas
 - Node/cluster 编排属于 [`orchestrator`](https://github.com/kuasar-sandbox/orchestrator);
 - 数据访问、存储、加密与缓存属于 [`accelerator`](https://github.com/kuasar-sandbox/accelerator);
 - MicroVM 网络属于 [`connector`](https://github.com/kuasar-sandbox/connector);
-- Guest Runtime image 与 Kernel artifact 属于 [`guest-runtime`](https://github.com/kuasar-sandbox/guest-runtime);
+- Guest PID 1、Guest ABI、Runtime image 与 Kernel artifact 属于 [`guest-runtime`](https://github.com/kuasar-sandbox/guest-runtime);
 - 系统设计、共享集成测试与聚合 Release 属于 [`kuasar-sandbox/kuasar-sandbox`](https://github.com/kuasar-sandbox/kuasar-sandbox)。
 
 ## 贡献与安全

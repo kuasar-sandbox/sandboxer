@@ -14,70 +14,22 @@ checkpoint persistence and administration. The [memory subsystem](memory.md)
 owns capture and restore of memory pages. Accelerator owns generic tarstream,
 Manifest and Bundle bytes; this page owns their E/S interpretation.
 
-## Live Publish
+## Choose a task
 
-Live Publish exposes an already frozen E, S, DiskV1, or checkpoint before copying
-its payload. The receiver fetches required metadata and demand reads immediately,
-while receiving every reachable Live layer in the background. It uses ordinary
-capture sinks and completion semantics: there is no additional fsync, durability
-barrier, payload prescan, or completed-carrier reread. See [proposal #521](https://github.com/kuasar-sandbox/sandboxer/issues/521).
+| Task | Start here | Result to keep |
+| --- | --- | --- |
+| Understand E, S and a single disk | [Artifact model](#artifact-model), [carriers](#carriers) | An E/S root reference or a complete DiskV1 description |
+| Build a cold-start artifact from an image | [Image-to-E assembly](#assemble) | `sandboxRef` |
+| Capture a running sandbox | [Runtime capture](runtime.md#capture-barrier); [managed checkpoints](block-storage.md#checkpoints) | The capture JSON and its output/checkpoint directory |
+| Recover retained disks after a run ends | [Ended export](runtime.md#export); [offline Reset](#offline-reset) | Exported E, or the exact reset operation ID and returned E |
+| Publish E/S or one disk for another host | [Publish](#publish), [result formats](#publication-report) | The final root reference or `disk`, plus required storage/location bindings |
+| Consume frozen state while it is copied | [Live Publish](#live-publish) | Ready report, service route and receiver completion state |
+| Inspect a root or reduce its parent chain | [Info](#inspect), [reference rewriting](#reference-rewriting) | Parsed configuration or the newly published root |
+| Delete retained state safely | [Checkpoint cleanup](#checkpoint-history), [disk reclamation](block-storage.md#discard-and-reclamation) | A complete keep set; publication results alone do not authorize deletion |
 
-```sh
-sandbox-ctl publish --live=dry-run --json SOURCE
-sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
-sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
-sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
-sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
-  --live-from uds:/run/sandbox/live.sock
-sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
-  --live-from fd:3 --live-from U=tcp:node-c:19090
-```
-
-Supply the existing kernel/runtime, manifest key and host configuration as for
-ordinary run/restore. Both peers use the same customer key for authentication.
-Read the one complete ready line; waiting for the publisher to exit waits for
-the service lifetime. JSON includes `live` and, when true, the exact sorted
-`liveRefs` service inventory. Empty Live plans exit immediately. Service logs and
-the default protected UDS address go to stderr. A bare `--live` leaves the next
-argument as SOURCE; explicit values use `--live=...`. Directory destinations and
-output `--mode` do not apply to Live. Ordinary publishing is unchanged.
-
-`live://` identifies a frozen generation, not an endpoint. Optional `@source:T`
-selects a receiver-local route; unqualified children inherit their parent's route.
-Default and named `--live-from` entries accept UDS, TCP and connected FDs. Duplicate
-names and distinct FD numbers referring to the same socket are rejected. No
-resolver searches unrelated endpoints. A complete matching local binding or
-verified local holder can satisfy an open without the original publisher.
-`ProcessStorage.RequiredLiveSources` queries the routes needed by already known
-refs without connecting to an external endpoint or creating a receiver; an online
-root can reveal additional routes when opened.
-
-The instance's `--checkpoint-mode=local|bundle` (default `local`) applies to new
-memfd saves, Live reception and later BindDisk. Explicit mode requires
-`--enable-checkpoint`; `checkpoint create --mode` is rejected. Existing carriers
-keep their format. Holders are created on demand without another enable switch.
-The run process can outlive its VM while retained Live layers finish or borrowed
-readers remain. Each completed layer switches independently; new reads do not wait
-for older reads to drain. Only after the whole selected Live closure is complete
-may the original publisher disappear. Store/location/runtime dependencies keep
-their ordinary availability requirements.
-
-SDK `Runtime.BindDiskWithFiles` and `ctl.BindDiskWithFiles` accept a context,
-`BindDiskRequest` and borrowed `[]*os.File`. `live_from` entries carry optional
-`source` and trusted `binding_id`, plus exactly one `endpoint` or `fd_index`.
-Endpoint entries use UDS/TCP; indices cover the received FD array exactly once.
-Save `attempt_id` (from `ctl.NewBindAttemptID`) and `expected_run_id` for retries.
-Done acknowledges the installed topology, not background completion. A known
-binding can be reused or reauthenticated with a replacement connection without
-creating another receiver or writer. Network preparation runs outside capture.
-
-`LiveOwner.Status` reports each layer's source, binding, phase, byte count,
-timestamps, attempts and last error. A local write failure leaves network-backed
-foreground reads available; ENOSPC retries are bounded. Incomplete records remain
-incomplete. Missing proof or a missing recorded carrier is an explicit error,
-never repaired by scanning files or silently downloading the layer again.
-Checkpoint cleanup honors reader pins and removes only recorded unretained Live
-carriers in its own receiving directories.
+`DiskV1` describes one complete data disk: an ordered immutable layer graph and
+its logical capacity. It has no VM memory or workload configuration. Its exact
+fields and binding workflow are in [disk configuration](configuration.md#late-binding).
 
 <a id="artifact-model"></a>
 
@@ -99,7 +51,7 @@ The system distinguishes four logical roles:
 | Explicit `sandbox.yaml` + `run --config` | Live Runtime | Cold start |
 | Sandbox E + `run --from` | Live Runtime | Cold start from portable defaults |
 | Snapshot S + `run --restore` | Live Runtime | Resume memory and execution state; S references its E through `sandbox_ref` |
-| Live export | E | Cold-start workload and disk state |
+| Running `export` | E | Cold-start workload and disk state |
 | Image-to-E assembly | E | No VM is started |
 | Memory snapshot | E + S | S is the operation root |
 
@@ -385,11 +337,50 @@ of transient input-Bundle scope.
 
 ### Publication result report
 
-`publish --json` and the `upload-snapshot --json` alias emit exactly one success
-JSON object after publication, validation and resource closes succeed. Progress
+The operation determines the result schema. Use the result's designated field
+as the next operation's input; the enclosing JSON object is not itself an E/S
+reference or a DiskV1 description.
+
+| Operation | Success stdout | How to consume it |
+| --- | --- | --- |
+| `export --json` | `sandboxRef`, `removedRefs: []` | Use the E with `run --from` or `publish` |
+| `snapshot --json` | `snapshotRef`, paired `sandboxRef`, `removedRefs: []` | Use S with `run --restore`; E alone cold-starts its captured disks/configuration |
+| Whole-machine `checkpoint create --json` | The corresponding capture fields plus `checkpointId` | Retain the checkpoint directory and publish or reopen the selected root |
+| `export --disk NAME` | Bare DiskV1 JSON, with or without `--json` | Save it beside local output carriers; pass its filename to `disk bind --disk-spec` or `publish` |
+| `checkpoint create --disk NAME --json` | `checkpointId` and `source` | Pass the managed `.disk-checkpoint` path in `source` to `publish` |
+| Ordinary E/S `publish --json` | The publication report described below | Save `sandboxRef` or `snapshotRef`; inspect reference groups separately |
+| Single-disk `publish` | `{disk, refs, diskRefs, removedRefs}` JSON, with or without `--json` | Extract `disk`; the envelope cannot be passed directly to `disk bind` |
+| E/S `publish --live --json` | One ready report, adding `live` and optional `liveRefs` | Supply the matching receiver-local route and keep the service alive until reception completes |
+| Single-disk `publish --live` | Disk publication envelope plus `live` and optional `liveRefs`, always JSON | Extract `disk`, supply its receiver route, and track reception separately from bind completion |
+
+Local capture uses `CaptureReport`, without a `refs` flag, and always emits an
+empty `removedRefs`. This is a separate schema from publication's `refs:false`
+result, which omits `removedRefs`. For example, a local E capture is
+`{"sandboxRef":"file://<digest>.sandbox@digest:<digest>","removedRefs":[]}`.
+The angle-bracket values are explanatory placeholders, not valid identities.
+Use `--json` for automation; ordinary E/S capture's human output includes labels
+and timing lines rather than a bare root reference.
+
+For a basename-only E/S result, preserve its identity suffix and supply the
+source directory separately. For example, after assigning the returned
+`sandboxRef` to `E`:
+
+```bash
+sandbox-ctl publish --source-dir /srv/sandbox-captures \
+  --manifest-config /etc/sandbox/manifest.yaml --json "$E"
+```
+
+A reference with `@location:NAME` instead needs
+`--ref-location NAME=file:///absolute/path` at each consumer. `manifest://` dependencies need the
+corresponding Manifest storage and customer key. Copying a root string alone
+does not copy its dependencies. Managed checkpoint roots additionally depend on
+their local version/holder records until portable publication completes.
+
+For E/S, `publish --json` and the `upload-snapshot --json` alias emit exactly one
+success JSON object after publication, validation and resource closes succeed. Progress
 stays on stderr; `--quiet` suppresses progress and does not change the result.
-Without `--json`, stdout remains the single final root reference followed by a
-newline. An output write failure is a command failure.
+For ordinary E/S publication without `--json`, stdout is the single final root
+reference followed by a newline. An output write failure is a command failure.
 
 Sandbox E:
 
@@ -488,6 +479,106 @@ including `removedRefs`. The caller keeps ownership of the assembled source.
 sandbox-ctl publish --json --quiet --to-ref-location release=file:///srv/sandbox-artifacts ./s1.snapshot
 ```
 
+<a id="live-publish"></a>
+
+## Live Publish
+
+Live Publish exposes an already frozen E, S, DiskV1, or checkpoint before copying
+its payload. The receiver fetches required metadata and demand reads immediately,
+while receiving every reachable Live layer in the background. It uses ordinary
+capture sinks and completion semantics: there is no additional fsync, durability
+barrier, payload prescan, or completed-carrier reread. The source must already be
+frozen; `publish --live` does not capture a running sandbox.
+
+```sh
+sandbox-ctl publish --live=dry-run --json SOURCE
+sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
+sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
+sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
+sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
+  --live-from uds:/run/sandbox/live.sock
+sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
+  --live-from fd:3 --live-from U=tcp:node-c:19090
+```
+
+`SOURCE` is an existing E/S reference or path, a frozen `*.json` DiskV1 file,
+or a managed `.disk-checkpoint` path. Use `--disk NAME` only when selecting a
+named data disk from E/S; a standalone disk descriptor already selects its disk.
+For basename-only source references, supply `--source-dir` with the capture's
+actual directory. `--live=dry-run` prints the planned report and exits without
+starting a service; its Live references are not ready for a receiver to open.
+
+In the run examples, `E` is the ready report's `sandboxRef` and `S` is its
+`snapshotRef`. Use the [standalone workflow](runtime.md#standalone-workflow) to
+supply the existing kernel/runtime, customer key and host configuration as for
+ordinary run/restore. Both peers use the same customer key for authentication.
+Read the one complete ready line; waiting for the publisher to exit waits for
+the service lifetime. JSON includes `live` and, when true, the exact sorted
+`liveRefs` service inventory. Empty Live plans exit immediately. Service logs and
+the default protected UDS address go to stderr. A bare `--live` leaves the next
+argument as SOURCE; explicit values use `--live=...`. Directory destinations and
+output `--mode` do not apply to Live. Ordinary publishing is unchanged.
+
+`live://` identifies a frozen generation, not an endpoint. Optional `@source:T`
+selects a receiver-local route; unqualified children inherit their parent's route.
+Default and named `--live-from` entries accept UDS, TCP and connected FDs. Duplicate
+names and distinct FD numbers referring to the same socket are rejected. No
+resolver searches unrelated endpoints. A complete matching local binding or
+verified local holder can satisfy an open without the original publisher.
+`ProcessStorage.RequiredLiveSources` queries the routes needed by already known
+refs without connecting to an external endpoint or creating a receiver; an online
+root can reveal additional routes when opened.
+
+The instance's `--checkpoint-mode=local|bundle` (default `local`) applies to new
+memfd saves, Live reception and later BindDisk. Explicit mode requires
+`--enable-checkpoint`; `checkpoint create --mode` is rejected. Existing carriers
+keep their format. Holders are created on demand without another enable switch.
+The run process can outlive its VM while retained Live layers finish or borrowed
+readers remain. Each completed layer switches independently; new reads do not wait
+for older reads to drain. Only after the whole selected Live closure is complete
+may the original publisher disappear. Store/location/runtime dependencies keep
+their ordinary availability requirements.
+
+### Service lifetime
+
+The listener starts accepting after the ready line has been flushed. These
+options use Go durations such as `30s` and `5m`; every timeout defaults to `0`
+(disabled). Choose them to allow the receiver to complete the intended transfer.
+
+| Option | Scope and completion rule |
+| --- | --- |
+| `--max-sessions` (default `10`) | Maximum concurrent authenticated sessions; must be positive |
+| `--timeout` | Admission window after ready; expiry closes admission while existing sessions finish |
+| `--session-timeout` | Deadline for each session starting after authentication |
+| `--init-timeout` | Deadline for the first successful authentication; expiry before one is an error |
+| `--idle-timeout` | Exit after this idle interval with no active session, after at least one successful session |
+
+`fd:N` serves one already connected stream socket and accepts only
+`--session-timeout` from this group. Dry-run accepts none of these service controls.
+With default timeouts a UDS/TCP publisher can keep running after a receiver
+finishes; the owner must end the service when it is no longer needed. Read the
+ready line while the process runs instead of capturing it with a command
+substitution that waits for process exit.
+
+### SDK binding and receiver progress
+
+SDK `Runtime.BindDiskWithFiles` and `ctl.BindDiskWithFiles` accept a context,
+`BindDiskRequest` and borrowed `[]*os.File`. `live_from` entries carry optional
+`source` and trusted `binding_id`, plus exactly one `endpoint` or `fd_index`.
+Endpoint entries use UDS/TCP; indices cover the received FD array exactly once.
+Save `attempt_id` (from `ctl.NewBindAttemptID`) and `expected_run_id` for retries.
+Done acknowledges the installed topology, not background completion. A known
+binding can be reused or reauthenticated with a replacement connection without
+creating another receiver or writer. Network preparation runs outside capture.
+
+`LiveOwner.Status` reports each layer's source, binding, phase, byte count,
+timestamps, attempts and last error. A local write failure leaves network-backed
+foreground reads available; ENOSPC retries are bounded. Incomplete records remain
+incomplete. Missing proof or a missing recorded carrier is an explicit error,
+never repaired by scanning files or silently downloading the layer again.
+Checkpoint cleanup honors reader pins and removes only recorded unretained Live
+carriers in its own receiving directories.
+
 <a id="portable-config"></a>
 
 ## PortableSandboxConfig
@@ -505,7 +596,7 @@ The same canonical bytes are written to:
 .sandbox trailing ZIP/sandbox.runtime.cfg
 ```
 
-Portable schema V1:
+Example using portable schema V1:
 
 ```yaml
 version: 1
@@ -541,6 +632,33 @@ init:
   - { exec: /bin/sh, args: ["-c", "prepare-data"] }
 metadata: { workload.kind: api }
 ```
+
+The reader accepts portable versions 1 and 2. Projection writes version 1 for
+the fields above and selects version 2 when disk extensions are present:
+
+| Version 2 field | Meaning in a captured artifact |
+|---|---|
+| `boot.disks[].slot` | Reserved device topology; omitted `size` adopts the bound disk capacity, while explicit `size` fixes it |
+| `boot.disks[].binding` | Captured medium identity: `id`, `size_bytes` and `source_id`; absent on an unbound slot |
+| `boot.disks[].pure_block` | The data disk graph uses pure block layers |
+| `mounts[].subpath` | Directory projection within a data disk |
+| `boot.disk_capabilities` | Recorded `disk_slot_v1`, `disk_mount_projection_v1` and optional `vhost_capacity_change` support |
+
+A nonempty `subpath`, a slot, a binding, `pure_block: true`, or any
+`disk_capabilities` object requires version 2; encoding these as version 1 is
+rejected. Version 2 retains the same portable/host separation and limits.
+An unbound slot has no medium graph; a bound slot records its actual capacity
+and identity. See [disk configuration and binding](configuration.md#late-binding)
+for declaration, capacity and mount rules.
+
+Memory restore checks the captured capability evidence against the topology:
+slots require `disk_slot_v1`; a subpath or multiple mounts from one disk require
+`disk_mount_projection_v1`. Missing required evidence is an error.
+`vhost_capacity_change` records notification support and is not required for
+restore admission. Cold launch negotiates its own Guest capabilities, so an
+offline-produced E does not need captured capability evidence. These version
+rules belong to `sandbox.runtime.cfg`; the checkpoint metadata below has its
+own version.
 
 Portable content includes:
 
@@ -599,7 +717,7 @@ For memory restore, runtime selection checks the explicit host path first. If pr
 
 Portable configuration uses deterministic YAML marshaling and strict known-fields parsing. The artifact reader rejects unknown fields/versions, duplicate keys, YAML aliases/merge keys, multiple documents, invalid refs, and noncanonical bytes. The schema parser alone accepts valid noncanonical YAML; `sandboxfile.Open` enforces canonical byte equality after re-marshaling.
 
-V1 limits:
+Portable configuration limits (versions 1 and 2):
 
 | Item | Limit |
 |---|---:|
@@ -738,11 +856,19 @@ Local disk Checkpoint layout (no root payload):
 ]
 ```
 
-`checkpoint.json` is canonical JSON with `version: 1`, `checkpoint_id`,
-`root: {diff_id}`, and `disks: [{name,diff_id}, ...]`. The disk list corresponds
-exactly to the portable data disks by name, without duplicate names or DiffIDs.
-IDs are nonempty; the capture ID is at most
-128 UTF-8 bytes without control characters, and DiffIDs are safe filename tokens.
+`checkpoint.json` is canonical JSON with `version`, `checkpoint_id`, optional
+`generation`, `root: {diff_id}`, and `disks: [{name,diff_id}, ...]`. The reader
+accepts metadata versions 1 and 2. Capture writes version 2 when the portable
+configuration contains a slot, and version 1 otherwise. The disk list exactly
+matches all portable data-disk names, including unbound slots. Names and nonempty
+DiffIDs must be unique across the graph; an unbound slot has an empty `diff_id`,
+while the root and every bound data disk require a DiffID. The capture ID is
+1–128 UTF-8 bytes without control characters; a DiffID is 1–128 ASCII letters,
+digits, hyphens or underscores.
+
+New captures create one stable `generation` of 32 lowercase hexadecimal
+characters. Ordinary readers accept older captures without it; Live Publish
+requires a stable frozen identity for local checkpoint payloads.
 No host path, second disk graph, disk capacity, `config.json`, or data payload is
 accepted in this layout. The runtime config retains only the immutable graph;
 the reader selects its zero-self parser from the enclosing layout. DIFF sources
@@ -929,7 +1055,7 @@ relabeling and budget fallbacks belong to [memory history](memory.md#checkpoint-
 
 ## Output graph and commit point
 
-Live export graph:
+Running export graph:
 
 ```text
 data/lower disk artifacts first
@@ -960,7 +1086,7 @@ These use separate schemas. Re-snapshot can merge disk layers and memory layers 
 
 Snapshot/export dependency planning materializes only node-local dependencies that lack portable provenance. Remote `manifest://` refs remain unchanged, as do already located file refs. If a logical Manifest comes from a located Bundle, its ref becomes that Bundle's canonical located `@manifest` selector. Consequently a Manifest-backed immutable root image is not duplicated as a new `.overlay` every time a snapshot is saved or published, and located parent chains are not copied into the new publication directory. Unlocated local tarstream/Bundle dependencies are validated before freeze and materialized when the destination does not already own them so the portable root does not depend on the calling node's private paths. Immutable root carriers materialize as `.image`; only root/data writable layers that must be retained as separate dependencies materialize as `.overlay`. The current writable root top is carried by Sandbox E's payload and does not produce another `.overlay`.
 
-Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; directory output preserves existing private carriers and uses mode for newly generated payloads; any output Bundle contains only layers that need publication. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding-and-directory-projections) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
+Single-disk export follows this same provenance rule for published pure block layers. Its `DiskV1` preserves their immutable references and lists any newly materialized layers in order; directory output preserves existing private carriers and uses mode for newly generated payloads; any output Bundle contains only layers that need publication. Existing published parents remain in their original locations, so consumers still need those locations and their keys. Private checkpoint versions and unpublished Bundle members are materialized before the source sandbox can be removed. See [disk export and binding](configuration.md#late-binding) for the CLI and the capacity, legacy-format and layer-limit cases that require source reads.
 
 <a id="checkpoint-history"></a>
 
@@ -1085,8 +1211,13 @@ Restoring an older disk version can materialize a new E while RAM still comes
 from the selected S; these are not a new S/E pair. Trusted `MemoryRefs` retain
 only the memory graph and never promote historical execution/disk configurations.
 
-CaptureRecord writes version 2 and reads/upgrades version 1; the fixed Descriptor
-remains version 1. Monotonic `Deleted` rejects new Open; existing typed views
+CaptureRecord normally writes version 2 and reads legacy version 1, which can be
+upgraded when revoked. A capture using negotiated
+[deferred VMM retirement](#physical-retirement) writes version 3 with the exact
+VMM identity used for exit verification; current readers accept versions 1, 2
+and 3. Version 3 requires that identity, while versions 1 and 2 cannot carry it.
+The fixed Descriptor remains
+version 1. Monotonic `Deleted` rejects new Open; existing typed views
 continue and may switch to completed files. Business lists omit uncommitted,
 Aborted and Deleted records; full inventory still serves settlement. Deleted is
 not RAMReleased; saved Deleted + FileReady + RAMReleased need not become Discarded.

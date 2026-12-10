@@ -27,6 +27,12 @@ native-deps/bin/<arch>/cloud-hypervisor
 
 ## 2. 构建
 
+使用 Linux 构建环境，并在 `PATH` 中提供 `make`、Git、tar、curl、`sha256sum`、
+Cargo、rustc 和目标 C 链接器。交叉编译还需要所选 Rust 编译器支持目标架构，并提供
+相应的 `aarch64-linux-gnu-gcc` 或 `x86_64-linux-gnu-gcc`。配方使用环境中的编译器，
+不要求 rustup。项目 [Workbench](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/workbench/README_zh.md)
+提供维护中的构建环境。
+
 以下命令从 `sandboxer/native-deps` 目录运行。
 
 ```bash
@@ -43,9 +49,23 @@ make cloud-hypervisor TARGET_ARCH=aarch64
 4. 若目标文件或材料记录不存在,用 Cargo 构建 `cloud-hypervisor`。
 5. 拷贝到 `bin/<arch>/cloud-hypervisor`。
 
-目标文件、构建报告和链接映射均存在时构建会跳过。需要强制重建时删除
-`bin/<arch>/cloud-hypervisor` 或执行 `make clean` 后重跑。格式化 patch 本身不会使
-已有 binary 失效。`make clean` 删除 native 构建输出与 bin,保留 patch 源码工作区和 tarball 缓存。
+`make cloud-hypervisor` 的文件目标在输出二进制已经存在时即跳过。
+`make ch-build` 直接执行构建阶段；该阶段仅在二进制、非空构建报告和链接映射均存在时
+复用产物。缺少材料记录时，用匹配的源码执行 `make ch-build` 修复。修改当前源码工作区
+并导出完整补丁集后，删除输出二进制或先执行 `make clean` 再重建；仅导出补丁不会使已有二进制失效。
+`make clean` 删除所选 native 构建目录及整个 native `bin/`，保留补丁源码工作区与
+tarball 缓存。仅在 native 目录构建后，还需从 sandboxer 根目录执行
+`make cloud-hypervisor`，更新 `sandbox-ctl` 旁的副本。
+
+若直接修改或替换 `deps/ch-patches/` 中的文件，先保留本地源码工作，再选择全新的
+`CLOUD_HYPERVISOR_SRC` 目录应用并构建所选补丁集。应用阶段只比较已有提交的数量和
+主题，不比较补丁正文；数量和主题不变时会继续保留旧的已应用源码。
+仅执行 `make clean` 无法应用新的补丁内容。清理构建产物后，后续构建与打包均须使用
+同一个新源码目录。
+
+<a id="release-materials"></a>
+
+### 打包与构建材料
 
 使用组件 Makefile 从选定源码构建。`release.sh package` 使用匹配的
 `bin/<arch>` 二进制,或显式指定的 `RELEASE_BIN_DIR`;只收集材料并生成 bundle,
@@ -119,14 +139,20 @@ Crate 材料目录包含完整 Cargo 来源身份的摘要,不同 registry 或 G
 ## 3. Patch 开发循环
 
 ```bash
-make ch-fetch
+make ch-patches-apply
 cd build/src/cloud-hypervisor
-# edit + git commit
+# 修改并提交到所属功能补丁。
 cd ../../..
 make ch-patches-format
 make clean
 make cloud-hypervisor
 ```
+
+从已应用完整补丁集的源码开始：`ch-patches-apply` 在需要时获取新源码，然后应用
+维护中的补丁；`ch-fetch` 单独执行只导入上游源码。`ch-patches-format` 会用完整的
+`ch-patches-base..HEAD` 已提交序列替换 `deps/ch-patches/*.patch`，不导出未提交修改。
+导出前检查源码目录中的 `git status`，重建前检查生成的补丁差异。应用阶段因未导出的
+工作而拒绝继续时，应先保留并检查源码目录中的修改。
 
 约定:
 
@@ -136,8 +162,10 @@ make cloud-hypervisor
   ARM 寄存器保留及适用的上游时钟/seccomp 修复。修正和测试随功能所属补丁维护，
   未来演进及移除条件记录在 CH owner 文档中。
 - patch 文件按 commit 顺序落在 `deps/ch-patches/`。
-- 升级 CH 版本时先更新 pin,再重新执行 `ch-fetch`、应用 patch、构建、跑
-  sandboxer 和 platform e2e。
+- 升级 CH 版本时更新源码 pin 和校验和，选择全新的 `CLOUD_HYPERVISOR_SRC` 目录，
+  导入目标源码、移植完整补丁集、构建，再运行 sandboxer 和 platform E2E。
+  已有目录含 `ch-patches-base` 时 fetch 会跳过；仅改变 pin 或执行 `make clean`
+  不会替换已有源码目录。
 - `build/src/cloud-hypervisor` 是 patch 工作区;不要在未 format patch 前
   清理该目录。
 
@@ -158,14 +186,14 @@ patch 语义和设备模型详见 [cloud-hypervisor 文档](../docs/vmm_zh.md)�
 
 ## 5. 验证
 
-最低验证:
+原生构建后，验证本目录生成的产物：
 
 ```bash
 make cloud-hypervisor
 ./bin/$(uname -m)/cloud-hypervisor --version
 ```
 
-完整验证应在 `sandboxer/` 仓库根运行:
+进一步的源码验证从 `sandboxer/` 仓库根目录运行：
 
 ```bash
 make test

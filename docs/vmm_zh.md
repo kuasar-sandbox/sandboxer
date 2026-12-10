@@ -12,6 +12,41 @@ Runtime 提供外部 RAM、协调暂停/恢复并控制设备；Cloud Hypervisor
 
 当前补丁系列以 Cloud Hypervisor **v51.1** 为目标，保留 Host Linux **5.10** 基线。0001–0008 提供外部 RAM/UFFD、vsock 与生命周期屏障，0009 保存 ARM 寄存器，0010/0011 回移 restore-order/seccomp 修复，0012 增加 checkpoint 内存变化累计记录，0013 同步 vhost-user 块设备容量，0014 在已暂停 VM 最终退出前释放 TAP 队列。多数其他 VMM 路径沿用上游行为。
 
+<a id="prerequisites"></a>
+
+## 选择兼容的 VMM
+
+采用同一选定平台发行版中的 patched `cloud-hypervisor`、`sandbox-ctl`、Guest Runtime
+和内核。上游二进制仅报告 `v51.1` 不能证明包含所需补丁。源码构建须应用完整补丁集，
+按 [Native 构建流程](../native-deps/README_zh.md#2-构建)操作。
+
+启动 VM 前检查 Host：
+
+```bash
+uname -m
+getconf PAGESIZE
+test -r /dev/kvm && test -w /dev/kvm
+sandbox-ctl --version
+```
+
+选择与 Host 匹配的 x86_64 或 aarch64 VMM、内核和工作负载制品。
+外部 RAM 配置要求 `getconf PAGESIZE` 返回 `4096`。Runtime 需要可用的 KVM、
+shmem userfaultfd 特性，以及所选 cgroup/网络配置需要的权限。检查 KVM 设备访问只是
+初步检查，尚未执行 UFFD、TAP 或 cgroup 初始化；见[内存保护要求](memory_zh.md#uffd-registration)
+及[独立使用流程](runtime_zh.md#standalone-workflow)。
+
+CLI 按以下顺序定位 VMM：显式 `run --ch-binary`、`SANDBOX_CH_PATH`、运行中的
+`sandbox-ctl` 同目录下的 `cloud-hypervisor`、`PATH`。直接对选中的二进制查询
+`--version`；shell 找到的 `cloud-hypervisor` 可能与 sandbox-ctl 使用的同目录副本不同。
+恢复还要求保存的 CPU/设备状态兼容且 Runtime 身份匹配，见[制品兼容性](artifacts_zh.md#compatibility)。
+
+| 任务 | 入口 |
+| --- | --- |
+| 检查架构和设备布局 | [启动协议](#boot-protocols)、[设备模型](#device-model) |
+| 理解 Host/VMM 交接 | [行为契约](#behavior)、[启用条件](#activation) |
+| 修改或移植补丁 | [维护策略](#maintenance)、[补丁契约](#patches) |
+| 排查启动、捕获或恢复失败 | [故障排查](#diagnosis) |
+
 <a id="patch-purpose"></a>
 
 ## 为什么需要 patch
@@ -47,33 +82,30 @@ Runtime 提供外部 RAM、协调暂停/恢复并控制设备；Cloud Hypervisor
 
 ## 补丁范围与未来演进
 
-每项补丁包含完整意图、对应修正及测试。下表 0001–0011 的旧编号指 #377 恢复的原十二项补丁。
-前十一项继续保持 #379 的维护范围。0012 独立维护完整累计内存日志；UFFD 接管继续使用原 ACK。
+每项补丁包含一项完整能力、对应修正及测试。生产使用须应用完整补丁集。前十一项定义
+工作集捕获兼容基线；0012 增加累计内存日志，并保持 UFFD 接管 ACK。0013 的块设备
+容量和 0014 的终态 TAP 释放分别维护独立能力。
 
-原容量补丁 0013 和 0014 合并为 0013；原 TAP 释放补丁 0015 重编号为 0014。
-此整理保留应用后的源码，以及正式前十一项补丁组成的兼容基线。
+| 补丁 | 目的与范围 | 未来维护及移除条件 |
+| --- | --- | --- |
+| 0001 | 接收外部 RAM fd，完成映射及所有权管理 | 项目自行维护。可向上游讨论通用外部 RAM 接口；仅在已发布等价实现通过集成验证后替换。 |
+| 0002 | 将外部 RAM 的快照内容交给外部所有者 | 随 0001 自行维护。上游方案须保留外部保存/恢复职责；不扩展现有 virtio-mem 范围。 |
+| 0003 | 完整旧版 MISSING UFFD 进程内创建、交接、配置与权限 | 自行维护协议。跟踪上游外部缺页接口；迁移须保持通信端兼容和所有权语义。 |
+| 0004 | 先通知逻辑释放，再稀疏物理回收；含错误路径和真实 UFFD 测试 | 自行维护项目优化。若向上游提交稀疏回收，须保持 REMOVE 语义；不能把本地优化引入的问题归为未修改 CH 的缺陷。 |
+| 0005 | 持久化 vsock 本地端口分配游标 | 将恢复后的端口冲突修复及复现提交上游。采用已发布等价修复并验证后移除。 |
+| 0006 | 预发布 vsock reset、保存确认状态并限制恢复 RX | 与端口分配分开向上游讨论 reset 时机及惰性恢复语义。接受、发布并验证前自行维护。 |
+| 0007 | vCPU 生命周期 kick、请求对应 ACK、超时和恢复 | 通用上游修复候选，附丢失 kick 和重复生命周期复现。等价实现验证后优先采用上游。 |
+| 0008 | worker 暂停发布与恢复确认 | 独立上游同步修复候选。替代实现通过设备静止和恢复 barrier 回归后再移除。 |
+| 0009 | 完整 ARM SVE/FPSIMD/浮点控制状态 | SVE 已在上游，仅提交剩余 FPCR/FPSR 修正及原生测试。选定版本覆盖各部分后逐项移除回补。 |
+| 0010 | 先恢复时钟，再设备，最后 vCPU | 临时上游回补。固定版本包含修复且恢复顺序验证通过后移除。 |
+| 0011 | HTTP allocator 受限读取与映射增长，含真实 BPF 测试 | 临时上游回补。选定版本具备等价权限且正反过滤测试通过后移除。 |
+| 0012 | CPU/CH 生命周期累计位图、原始写入、初始化、累计 API 及测试 | 固定基线 API 暂自行维护并推动上游接口讨论；原始写入对齐上游 3777ba8d。仅在等价源码及集成验证成立后移除对应部分。 |
+| 0013 | vhost-user 块设备容量通知、零容量刷新及设备快照状态 | 作为独立块设备能力维护。选定上游实现保留通知、读取/快照刷新、generation 一致性及 Guest 内核契约后再替换。 |
+| 0014 | 释放已暂停且即将退出 VM 的 TAP 队列 | 与可恢复的 worker barrier 分开维护终态 API。等价上游机制及 Host 调用方完成集成验证后再移除。 |
 
-| 补丁 | 目的与范围 | 来源 | 未来维护及移除条件 |
-| --- | --- | --- | --- |
-| 0001 | 接收外部 RAM fd，完成映射及所有权管理 | 旧 0001，移出未使用的 UFFD 配置 | 项目自行维护。可向上游讨论通用外部 RAM 接口；仅在已发布等价实现通过集成验证后替换。 |
-| 0002 | 将外部 RAM 的快照内容交给外部所有者 | 旧 0002 | 随 0001 自行维护。上游方案须保留外部保存/恢复职责；不扩展现有 virtio-mem 范围。 |
-| 0003 | 完整旧版 MISSING UFFD 进程内创建、交接、配置与权限 | 旧 0003，加旧 0001 的 socket 配置 | 自行维护协议。跟踪上游外部缺页接口；迁移须保持通信端兼容和所有权语义。 |
-| 0004 | 先通知逻辑释放，再稀疏物理回收；含错误路径和真实 UFFD 测试 | 在旧 0004 内修复 #378 | 自行维护项目优化。若向上游提交稀疏回收，须保持 REMOVE 语义；不能把本地优化引入的问题归为未修改 CH 的缺陷。 |
-| 0005 | 持久化 vsock 本地端口分配游标 | 旧 0005 | 将恢复后的端口冲突修复及复现提交上游。采用已发布等价修复并验证后移除。 |
-| 0006 | 预发布 vsock reset、保存确认状态并限制恢复 RX | 旧 0006 | 与端口分配分开向上游讨论 reset 时机及惰性恢复语义。接受、发布并验证前自行维护。 |
-| 0007 | vCPU 生命周期 kick、请求对应 ACK、超时和恢复 | 旧 0007 的 CPU 部分 | 通用上游修复候选，附丢失 kick 和重复生命周期复现。等价实现验证后优先采用上游。 |
-| 0008 | worker 暂停发布与恢复确认 | 旧 0007 的 worker 部分 | 独立上游同步修复候选。替代实现通过设备静止和恢复 barrier 回归后再移除。 |
-| 0009 | 完整 ARM SVE/FPSIMD/浮点控制状态 | 合并旧 0008–0011 | SVE 已在上游，仅提交剩余 FPCR/FPSR 修正及原生测试。选定版本覆盖各部分后逐项移除回补。 |
-| 0010 | 先恢复时钟，再设备，最后 vCPU | 旧 0012 | 临时上游回补。固定版本包含修复且恢复顺序验证通过后移除。 |
-| 0011 | HTTP allocator 受限读取与映射增长，含真实 BPF 测试 | 适配 v51.1 的上游 seccomp 修复 | 临时上游回补。选定版本具备等价权限且正反过滤测试通过后移除。 |
-| 0012 | CPU/CH 生命周期累计位图、原始写入、初始化、累计 API 及测试 | 已撤回 #375 的日志部分，适配 #379 | 固定基线 API 暂自行维护并推动上游接口讨论；原始写入对齐上游 3777ba8d。仅在等价源码及集成验证成立后移除对应部分。 |
-| 0013 | vhost-user 块设备容量通知、零容量刷新及设备快照状态 | 合并 [#447](https://github.com/kuasar-sandbox/sandboxer/pull/447) 和 [#451](https://github.com/kuasar-sandbox/sandboxer/pull/451) 的容量补丁 | 作为独立块设备能力维护。选定上游实现保留通知、读取/快照刷新、generation 一致性及 Guest 内核契约后再替换。 |
-| 0014 | 释放已暂停且即将退出 VM 的 TAP 队列 | 原 0015，仅重编号 | 与可恢复的 worker barrier 分开维护终态 API。等价上游机制及 Host 调用方完成集成验证后再移除。 |
-
-上游核对固定于 2026-10-29 的
-[`0674238bb`](https://github.com/cloud-hypervisor/cloud-hypervisor/commit/0674238bb09082dfe55a4d3215eebf35ee0f5bb1)。
-表中的计划提交不表示上游已经接受。编号不是二进制兼容标识；应记录上游源码、完整
-补丁哈希和构建身份。#374 所指的原始旧 CH 仍是冻结、独立的制品。
+补丁编号标识职责，不标识二进制兼容性。升级时逐项比较目标上游源码与维护中的补丁，
+记录源码 revision、完整补丁哈希和最终二进制身份。表中的移除条件要求替代实现保留
+实际契约，不表示计划中的上游提交已被接受。
 
 <a id="maintenance"></a>
 
@@ -82,8 +114,8 @@ Runtime 提供外部 RAM、协调暂停/恢复并控制设备；Cloud Hypervisor
 - 按顺序应用，每个前缀须可构建且完整实现已经声明的能力；配置随实际消费者引入。
 - 后续修复和回归测试并入功能所属补丁，不累积 fixup。保留原作者、上游链接及
   sign-off；不能将本地新增内容归给上游作者。
-- 比较完整应用后源码树验证纯整理的等价性，单独记录有意行为变化。此前功能修正包括
-  释放通知/顺序、捕获保留释放零、ARM SVE capability 检查及 HTTP allocator seccomp 权限。
+- 比较完整应用后源码树验证纯整理的等价性，单独记录有意行为变化。升级时保留
+  释放通知/顺序、捕获中的释放零、ARM SVE capability 检查及 HTTP allocator seccomp 权限。
 
 - 仓库相对 patch 路径:`native-deps/deps/ch-patches/*.patch`,按编号顺序应用
 - 在 `sandboxer/native-deps` 中执行 `make ch-patches-apply`(全新 `make cloud-hypervisor` 构建也会执行);
@@ -491,7 +523,8 @@ E2E。普通测试覆盖对齐错误和真实打洞失败。保留旧实现失�
 和现有页状态。Data 取当前字节，Hole+Absent 继承父层，Hole+Released 或 Loaded
 保存为显式 Zero；Loaded+Hole 覆盖补零后又被 CH 最终打洞的情况。捕获成功或失败
 均不重置状态。既有层叠与载体保留 Zero，保证无需 refault 或预填全部 RAM 即可
-正确捕获、恢复。不增加 memory.dirty、新 dirty API 或历史裁剪；这些仍留在 #374。
+正确捕获、恢复。该机制无需增加 memory.dirty、新 dirty API 或历史裁剪；独立的累计变化
+API 由 [0012](#patch-0012) 定义，`memory.dirty` 见[制品契约](artifacts_zh.md#memory-dirty)。
 
 <a id="patch-0005"></a>
 
@@ -627,8 +660,9 @@ KVM 时钟前执行 vCPU。回移后先还原时钟，再恢复设备，最后�
 适用于 x86；设备先于 vCPU 的顺序也适用于 ARM。快照 schema、Guest ABI 和固定的
 上游版本均不变。
 
-验证前应应用完整编号补丁序列并重建原生 VMM。补丁内容参与 native build/cache
-identity；不具备对应身份的既有二进制不能用于验证回移。重复执行单 vCPU 的
+验证前应应用完整编号补丁序列并重建原生 VMM。补丁修改不会自动使 native 文件目标
+失效；按[重建流程](../native-deps/README_zh.md#2-构建)操作，验证由选定源码和完整
+补丁集生成的二进制。重复执行单 vCPU 的
 `sandbox.memory-budget` 恢复、pause/wake，以及保留当前 direct-I/O 完整性断言的
 `snapshot.restore`，之后执行普通全量 E2E。记录原生架构和产品来源；仅交叉编译不会
 执行真实 KVM resume。小样本成功不能确定故障率，也不能据此诊断其他恢复错误。
@@ -678,15 +712,15 @@ checkpoint RAM 在访问迁移目标或进入失败清理前即拒绝 live migra
 日志，完整 404 选择工作集兼容，其他错误使捕获失败。结果固定于当前 CH 进程；原生模式
 后续遇到错误不得降级。API 数据版本、页粒度和区域校验仍必须执行。
 
-兼容基线是 v51.1 加 #379 的 0001–0011，不含 0012。它沿用相同惰性源和释放安全的
-Data/Zero/Hole 捕获，全部显式工作集内容保守按 dirty 处理。冻结的 #379 之前 0004
-二进制仍有已单独修复的释放缺陷；404 不能证明已修复。撤回的 #375 版本 ACK 协议
-不属于支持目标。restore 在启动 CH 前校验单 ram0、shared、非 prefault、4 KiB、
+兼容基线是 v51.1 加维护中的 0001–0011，不含 0012。它沿用相同惰性源和释放安全的
+Data/Zero/Hole 捕获，全部显式工作集内容保守按 dirty 处理。404 只表示缺少 dirty-memory
+端点；旧二进制仍须单独满足 [0004](#patch-0004) 的逻辑释放行为。UFFD 接管沿用
+`{"type":"ack"}` 回复，不支持协商版本的 ACK。restore 在启动 CH 前校验单 ram0、shared、非 prefault、4 KiB、
 按序连续 memfd offset 和空 CH memory-ranges；两架构的 GPA 缺口仍遵守旧无偏移报告契约。
 
 累计日志后续修正和测试均回折 0012；释放顺序属于 0004，HTTP allocator 权限属于 0011。
-通用原始写入修正跟随上游，生命周期 API 在上游接口达成一致前自行维护。上游核对到
-d1719ac8，相比 ad5f3eea 仅新增无关的迁移超时处理；继续固定 CH v51.1。
+通用原始写入修正跟随上游，生命周期 API 由项目维护。在完整替代实现通过验证前，
+继续固定 CH v51.1。
 
 验证覆盖原生 KVM slot 失败/重试、迁移日志所有权拒绝、net/vsock 原始写入、初始化，
 以及 `snapshot.dirty-memory` 的完整 RAM 比较、同状态尺寸和响应丢失。
@@ -742,7 +776,7 @@ VM 配置保留的继承 TAP fd。
 ## 构建工作流
 
 `sandboxer/native-deps` 从固定 v51.1 tarball 构建,应用
-`git am deps/ch-patches/*.patch`,再执行 `cargo build --release --locked`。
+`git am deps/ch-patches/*.patch`,再执行 `cargo rustc --release --locked`，并为打包保留链接映射与 Cargo 构建报告。
 输出为 `native-deps/bin/<arch>/cloud-hypervisor`;从 sandboxer 根目录执行
 `make cloud-hypervisor` 还会同步到 `bin/<arch>/cloud-hypervisor`。
 构建时间取决于工具链、机器和缓存。
@@ -783,6 +817,22 @@ Block devices只绑定 logical Payload:
 - ZIP tail永不暴露给 vhost.
 
 CH stdin固定 `/dev/null`;console output由 sandbox-ctl bridge. Net provider为 TAP 或 TapFD,而 portable topology只说明 NIC是否存在和 interface name.
+
+<a id="diagnosis"></a>
+
+## 故障排查
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| VMM 启动拒绝 `fd` 或 `uffd_socket` | 核对实际 `--ch-binary`、环境变量、同目录副本的选择结果，安装匹配的 patched VMM；仅有上游版本号不够。 |
+| KVM 或 UFFD 初始化失败 | 检查 Host 架构、4 KiB 页、KVM 权限，以及 stderr 或所配置 journal 中的 UFFD 特性和错误。修复 Host 前置条件后重试。 |
+| 捕获报告 dirty-memory 错误 | 完整 404 仅在首次识别时选择文档规定的旧版路径；格式、区域错误及选择原生模式后的故障均使捕获失败。替换 VMM 前阅读 [0012](#patch-0012)。 |
+| 恢复后 Guest 中旧 vsock 连接断开 | 快照会预发布传输重置；应用会话应重新连接。见 [0006](#patch-0006) 及 [Guest 连接行为](guest-abi_zh.md#failures)。 |
+| 磁盘 slot 仍显示零容量 | 按[磁盘命令](configuration_zh.md#disk-commands)确认 slot 已绑定，再检查 [0013](#patch-0013) 描述的 VMM 容量支持与配套 Guest 内核。 |
+| `vm.reset-tap` 后 VMM 不再接受请求 | 此 API 开始最终退役，owner 必须终止该 VMM；此后无法恢复运行。见 [0014](#patch-0014)。 |
+
+数据源读取、控制通道和工作负载故障按 [Runtime 故障排查](runtime_zh.md#outage-diagnosis)
+处理；这些故障也可能发生在兼容的 VMM 上。
 
 <a id="related"></a>
 

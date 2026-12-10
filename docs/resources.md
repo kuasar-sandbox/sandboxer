@@ -4,15 +4,25 @@
 
 This page owns per-sandbox resource execution and cumulative usage: deployment
 modes, Capacity/Allocatable/Demand/Budget, cgroup and balloon control, the node
-resource protocol, measurements, persistence and the `usage` command. Start with
-the memory terms to distinguish a VM's address space from its current reservation
-or observed host RSS.
+resource protocol, measurements, persistence and the `usage` command. Capacity,
+reservation and observed host RSS are different quantities; use the
+[memory terms](#memory-terms) when comparing them.
 
 Field syntax/defaults live in [configuration](configuration.md). The
 [Guest ABI](guest-abi.md#usage-observations) owns raw Guest observations; this page
 owns their Host arithmetic and lifetime. [Runtime](runtime.md#capture-barrier)
 coordinates resource mutations with capture, while [memory](memory.md) owns RAM
 page state and fault handling.
+
+## Choose the task
+
+| Task | Start here |
+| --- | --- |
+| Set the VM size and its workload headroom | [Deployment modes](#deployment-modes), [memory terms](#memory-terms), and [configuration fields](configuration.md#field-reference) |
+| Diagnose CPU or memory enforcement | [Cgroups](#cgroups), [balloon control](#balloon-controller), and [pressure sensing](#pressure-sensor) |
+| Limit logical disk I/O or host storage traffic | [Diff-COW policy](configuration.md#diff-cow-policy) and [Linux host I/O controls](disk-qos-linux.md) |
+| Enable collection and read current or saved usage | [Usage workflow](#usage-workflow) and [CLI](#usage-cli) |
+| Interpret missing values or disk-space differences | [Usage diagnostics](#usage-diagnostics) and [filesystem accounting](#filesystem-and-rss) |
 
 <a id="deployment-modes"></a>
 
@@ -173,11 +183,11 @@ support and negotiate the new coordination mode.
 
 ### Lifecycle states
 
-```text
-prepare -> admit -> start -> ready -> steady
-                  \-> freeze -> capture -> resume|destroy
-restore -> resume -> settle -> steady
-```
+| Phase | Resource lifecycle |
+| --- | --- |
+| Cold creation | Prepare policy, admit the initial reservation, start the VMM, then settle after readiness. |
+| Capture | Hold the mutation barrier while freezing and capturing; resume the source or retire it according to the operation. |
+| Restore | Admit the captured initial Budget, restore and resume the VMM, then settle in the new observation epoch. |
 
 Controller leases, heartbeats, and recovery inventory manage only host resource ownership and do not enter Portable configuration.
 
@@ -205,6 +215,36 @@ and `memory.high` writes. In `events_poll` mode, a rising host charge above 95%
 of a finite `memory.high` can request low-urgency predictive growth; this is a
 pressure signal, not substitution of RSS for Guest demand. Guest-report
 epoch/admission belongs to the controller and Guest lifecycle, not the sensor.
+
+<a id="usage-workflow"></a>
+
+## Enable and query usage
+
+Collection is disabled by default. Add this Host policy to the configuration
+used for the next cold start, `run --from`, or `run --restore`:
+
+```yaml
+usage:
+  enabled: true
+  sample_interval: 1s
+  flush_interval: 5m
+```
+
+For a cold start, save the fragment as `usage.yaml` and apply it after a complete
+`sandbox.yaml`. Run from the same working directory as the original configuration:
+
+```bash
+sandbox-ctl config --config sandbox.yaml:usage.yaml --check strict -o sandbox-with-usage.yaml
+sandbox-ctl run --config sandbox-with-usage.yaml --sandbox-id s1 --tty=false
+```
+
+The `run` command stays attached to the instance. Query from a second terminal
+using the commands below. For memory restore, apply the fragment to the
+[destination Host configuration](runtime.md#restore); it is not stored in the
+snapshot. The [usage policy](configuration.md#usage-policy) defines overlay and
+interval validation. Querying `usage` reads existing state; it does not enable
+collection, request a fresh sample, or force a save. Guest metrics become
+available after workload readiness and a successful observation.
 
 <a id="usage-cli"></a>
 
@@ -308,6 +348,43 @@ per process, including canceled ones. Waiting for a slot also honors the query
 deadline. This does not make file syscalls interruptible or change native saving.
 Telemetry
 consumes native stats through conductor, never this ctl/file reader directly.
+
+<a id="usage-diagnostics"></a>
+
+## Read the result and diagnose gaps
+
+A normal query returns a View. Current metrics are under `live`; the last saved
+record contains `saved.snapshot`. History returns `records` and `next_cursor`.
+Counters and Gauges are arrays selected by their `name`, rather than JSON keys
+such as `live.guest.memory`. For example, with `jq` installed:
+
+```bash
+sandbox-ctl usage --sandbox-id s1 | jq '{
+  enabled, saving, unknown_tail, save_error, read_error,
+  gauges: ((.live // .saved.snapshot // {}).gauges // [])
+}'
+```
+
+This displays numeric strings unchanged. Consumers that calculate totals or
+averages must use integer arithmetic capable of representing the documented
+128-bit values.
+
+| Observation | Meaning and next step |
+| --- | --- |
+| Live query reports `enabled: false` | This run has no active sampler. Enable Host usage policy for the next run or restore; repeated queries do not start collection. |
+| `live` exists but `saved` is absent | No complete record has been adopted yet. Check `saving`, `save_error`, and the configured save interval. |
+| `saving: true` | A writer operation is in progress. A query does not wait for it; compare a later view and inspect storage if it remains stuck. |
+| `unknown_tail: true`, `save_error`, or `read_error` | Saving/recovery has an unresolved failure. Preserve the file and inspect its backing filesystem, capacity, permissions and Host logs. Use only the confirmed saved prefix. |
+| `status` is `missing`, `timeout`, `busy`, or `invalid` | The latest attempt did not provide a valid observation. `last_value_bytes` may still be the last known value; check `value_known`, `last_value_at_ns`, and coverage instead of treating it as fresh or as zero. |
+| `status` is `paused` or `unsupported` | The source is outside the active sampling domain or does not support this metric. These intervals do not add Gauge span. |
+| Guest memory is missing while filesystem/RSS advances | Check workload readiness, Guest usage transport, and the freshness of CH balloon actual. A busy mutation/API path can invalidate memory alone; a configured Budget is not a replacement measurement. |
+| Offline read reports an active writer | Query the live owner's control socket. Do not bypass its lock or copy an in-flight file as if it were a confirmed saved view. |
+
+A Counter's `complete: false` preserves its known total while marking an unknown
+segment. A Gauge's `continuous: false` prevents integration through a gap. Neither
+flag means that the known usage is zero. Review the individual metric's status
+and request identity because a live view can include results from different
+observation rounds.
 
 <a id="usage-metrics"></a>
 
@@ -424,9 +501,25 @@ unit = nonzero f_frsize, otherwise f_bsize
 ```
 
 `f_bavail` is not used. Existing occupancy after restore is observed in full,
-without subtracting a startup baseline. RSS reads only two process `status`
-files, converting their kB units to bytes; it never scans `smaps`. These RSS
-items are neither all non-Guest memory nor exclusive physical cost.
+without subtracting a startup baseline. `filesystem.root` names the managed
+writable root filesystem; `filesystem.disk-N` uses the zero-based data-disk
+index in the launch layout. It is not an orchestrator Workspace ID. Unsupported
+filesystem types or invalid statfs unit fields report `unsupported`. Read-only
+lower filesystems are not counted separately.
+
+Keep these disk-space questions separate:
+
+| Quantity | Available from `sandbox-ctl usage`? | Interpretation |
+| --- | --- | --- |
+| Guest managed writable filesystem occupancy | Yes, `filesystem.*` Gauges | The `statfs` formula above includes filesystem metadata; file sizes alone need not equal it. |
+| Blocks logically retained by the virtual disk | No | Deleted files can leave disk data until discard/reclamation; see [discard](block-storage.md#discard-and-reclamation). |
+| Local active DIFF storage and cached dirty pages | No | These belong to the Host storage/cache layer; see [logical accounting](block-storage.md#logical-state). |
+| Reachable shared snapshot/artifact storage | No | Immutable artifacts and shared dependencies require their own storage accounting; see [artifact graphs](artifacts.md#artifact-model). |
+
+A decrease in `filesystem.*` therefore does not prove that Host storage or shared
+snapshot bytes have been reclaimed. RSS reads only two process `status` files,
+converting their kB units to bytes; it never scans `smaps`. These RSS items are
+neither all non-Guest memory nor exclusive physical cost.
 
 <a id="usage-sampling"></a>
 
@@ -586,187 +679,61 @@ Sampling starts with the Host processes; Guest rounds start only after launch/re
 
 <a id="usage-validation"></a>
 
-## Usage performance and validation
+## Repeatable usage validation
 
-Storage grows by cumulative checkpoints, not per-second samples. Record size
-depends on vCPU/disk count, source strings and varint magnitudes; 1 KiB is not
-a measured constant. CPU/Gauge aggregation and persistence tests are in
-[`pkg/usage`](../pkg/usage); protocol and blocking-source tests live with
-[`guestlink`](../pkg/guestlink) and [`sandbox-init`](https://github.com/kuasar-sandbox/guest-runtime/tree/main/cmd/sandbox-init).
-The component-owned [usage E2E](../test/e2e/cases/telemetry.usage.sh) is discovered by
-the platform prepared-workspace runner, requires real KVM, and verifies the
-running Guest init hash against the supplied freshly rebuilt runtime bundle.
-Its short-save cases exercise integration. Restore/clone checks use a one-minute
-sample interval and require fresh memory/filesystem observations before the
-first periodic tick, so retries cannot conceal a missed immediate ACK round.
-The current E2E has no separate `defaults` case that waits for the default
-five-minute save. Short-save integration and the immediate restore checks do
-not establish that cadence was exercised, and are not production-density
-performance measurements.
+Storage grows by cumulative records, not per-second samples. Record size depends
+on vCPU/disk count, source strings and varint magnitudes. Measure the selected
+configuration instead of assuming a fixed record size.
 
-The OOM case pre-establishes an exec/MUX whose test probe waits for one stdin
-byte before allocating pressure memory. A bounded test-only LaunchPort relay
-forwards the ordinary hello/MUX stream and report/ACK frames unchanged. A new
-epoch/sequence with a successfully forwarded ACK supplies a report-delivery
-boundary, not proof that the Host control transaction has completed. The test
-requires a real converged CH baseline and a fresh boundary before starting
-pressure. Only actual growth before the first target change, with no accepted
-or ambiguous resize in that interval, qualifies as autonomous deflation.
-Duplicate reports, error ACKs, expired boundaries and later deflation after
-a control resize do not qualify; the normal control loop remains running.
-Recorded start-byte write endpoints use the Host monotonic clock; they are
-not Guest allocation timestamps or a measurement of Guest scheduling latency.
+| Validation | Entry point and scope |
+| --- | --- |
+| Arithmetic, continuity, saving and recovery | [`pkg/usage`](../pkg/usage) and [`pkg/usagereader`](../pkg/usagereader) tests |
+| Real Guest lifecycle and current/saved queries | [`telemetry.usage.sh`](../test/e2e/cases/telemetry.usage.sh) |
+| ENOSPC, write errors/delays, process death and short runs | [`telemetry.usage-faults.sh`](../test/e2e/cases/telemetry.usage-faults.sh) |
+| Host handling of missing filesystem results, CH contention, transport faults and restore | [`telemetry.source-faults.sh`](../test/e2e/cases/telemetry.source-faults.sh) |
+| Guest producer slots and descriptor ownership | [Guest usage source tests](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_source_boundary_test.go) |
 
-The [storage-fault E2E](../test/e2e/cases/telemetry.usage-faults.sh) uses a private bounded
-tmpfs for real ENOSPC and path-restricted `strace` injection for usage write
-EIO and delayed writes. It also exercises SIGKILL and a sub-second Guest
-run. Injection never targets the business writable disk's sync operations;
-these tests do not simulate physical power loss. The Host-kill case pins and
-verifies its CH child before the crash, then confirms that child's bounded
-termination through a pidfd; it does not leave cleanup to the runner.
-Linux/Python pidfd support, `strace`, mount privileges
-and the ordinary KVM E2E prerequisites are required.
+Use the [prepared-workspace test runner](../README.md#build-and-test) for product
+E2E. It requires the selected binaries, matching runtime/kernel and real KVM;
+fault cases declare additional mount, tracing and pidfd requirements. Protocol
+fault injection tests Host handling of the injected response; it does not prove
+that a Guest kernel syscall remained blocked across a memory snapshot. SIGKILL
+and short-save cases do not test physical power-loss durability or the default
+five-minute save cadence.
 
-The [source-fault E2E](../test/e2e/cases/telemetry.source-faults.sh) checks the
-Host consumer using real Guest usage responses. A test-only vsock relay changes
-one selected filesystem's successful result into a first `timeout`, followed by
-`busy`, removing that result's value fields while preserving its identity. It
-records the original Guest response, the result after source-status injection,
-and any final transport mutation separately. All other sources, request IDs and
-epochs must remain unchanged. This is explicit protocol fault injection; it does
-not delay a Guest syscall or establish that a Guest worker remains occupied.
+### Measure collection overhead
 
-The filesystem case uses a fixed 30-second observation window and requires
-unchanged last-known usage, no integration through missing intervals, and fresh
-coverage from memory, the root filesystem and the other data disk. Both data
-disks receive real writes; release of the fault must expose their current real
-values. A single observer exec records the user-visible init's FD identities,
-threads and RSS. On runtimes with an inner executor, these describe that
-executor, not the outer usage producer. Host resource counts are recorded
-separately. The script has no `--seconds` option and installs no tracer in the
-Guest image or runtime bundle.
-
-The corresponding Guest producer guarantees are exercised in guest-runtime's
-[usage source boundary tests](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_source_boundary_test.go),
-[worker tests](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_test.go)
-and [reattach tests](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_restore_test.go).
-A controlled blocking read verifies timeout followed by busy, one occupied
-worker across reconnect and attach/restore transitions, and rejection of an old
-completion by later request IDs and epochs. Actual registered directory handles
-are checked for CLOEXEC, absence after exec, and exactly-once closure by their
-owner after an in-flight read finishes. These are producer unit/process tests;
-they do not claim a kernel-stalled syscall survived a real VM memory snapshot.
-The user environment need not reach the outer producer's PID, FDs or cgroups.
-
-The `ch-info` and `ch-resize` cases place a test-only Unix HTTP relay before the
-real CH executable. It forwards unchanged response bodies and holds one actual
-reply for 12 seconds. A real Guest allocation drives resize. Selection requires
-a target lower than the preceding real target; the held PUT reply or its
-immediate confirming GET exercises the existing mutation-gate/API-lock
-transaction. Once the old observation expires, Guest memory must be missing
-while filesystem/RSS coverage advances, without more CH requests piling up.
-Recovery requires a new successful `vm.info` read. These bounded functional
-faults do not measure uninstrumented API latency or production-density overhead.
-
-The `vsock` case preserves ordinary management/MUX traffic and applies eight
-disconnects, one late reply, a captured old response and slow fragments beyond
-the original round deadline. The relay maintains the selected source-status
-fault across new connections; the raw Guest result remains independently
-observable. Failed rounds break Gauge coverage rather than filling zero. One
-observer exec spans all eleven faults, with its first complete output proving
-MUX readiness before injection. Health execs occur outside this FD observation
-window. The relay witnesses peer EOF while holding a delayed or fragmented
-reply, so Host closure establishes the deadline. One intervening tick may remain
-missing while the original Host read or Guest admission slot exits.
-Live-query assertions compare each metric with its own forwarded request,
-without assuming an entire round is published atomically. Uninjected root and
-second-filesystem sources must independently return healthy real data and
-advance their request identity and covered time.
-
-The `restore` case performs real quiesce/thaw, capture rollback and lazy memory
-restore using the same SandboxID/usage file. Source-status faults belong to the
-Host test relay and are explicitly re-established for the restored instance;
-the test does not claim to restore an occupied Guest worker. The wrapper changes
-only the vsock path in private restore run state, leaving the business snapshot
-unchanged. On the first restored reply, the relay also replaces the new epoch
-with the actual previous epoch. Host closure and a new request on another
-connection must prove rejection. Release must expose current real filesystem
-usage, and the first new value must not integrate the missing gap.
-
-Before successful capture, the same case exhausts a test-owned snapshot-output
-tmpfs after immutable dependency preflight. It requires data-disk capture ENOSPC
-after Guest quiesce/CH pause, MUX reattachment, a real health exec and CH `Running`
-state. Known usage must survive this failed-capture rollback while healthy
-sources advance. An earlier dependency error cannot pass as rollback evidence;
-the output limit does not affect the usage-file directory. Cleanup unmounts the
-temporary filesystem, stops owned VMs/relays and reaps test subprocesses on both
-success and failure. Report these Host E2E results separately from producer
-ownership tests, including the actual observation windows. Neither reproduces
-physical device failure or power loss.
-
-The performance harness is separate from product E2E. Prepare the test probe
-and canonical artifact-identity reader in the source-build stage and provide
-their executable paths:
+Run the [off/on harness](../test/perf/usage_perf.py) on an isolated native Linux
+host with root, KVM, the filesystem tools, Go and `gdb`. Its process inspection
+requires the matching unstripped Go binary and symbols. Prepare the helper
+binaries in the source-build environment:
 
 ```bash
 make e2e-usage-probe e2e-artifact-ref
 export USAGE_PROBE_BIN="$PWD/build/e2e-tools/$(uname -m)/usage-probe"
 export ARTIFACT_REF_BIN="$PWD/build/e2e-tools/$(uname -m)/artifact-ref"
-```
-
-Run the [off/on harness](../test/perf/usage_perf.py) without concurrent test
-loads, supplying the assembled `BIN` and root privileges:
-
-```bash
+export BIN=/absolute/path/to/matching/assembled/bin
 python3 test/perf/usage_perf.py --densities 1,4 --seconds 30 --repeat 3
 ```
 
-The baseline measures native process CPU, RssAnon/RssFile, FD/thread and
-non-dead Go G counts, actual record bytes, concentrated-stop duration and
-end-to-end exec p95/p99. Go G includes runtime system goroutines; it is not
-`runtime.NumGoroutine`. Exact-binary DWARF/symbol inspection requires `gdb`
-and Go tools. Diagnostic artifacts retain native proc stat text, individual
-utime/stime/guest_time endpoints, read windows, boot identity and tick scale.
-`proc-observations.json` preserves completed reads even when sampling fails;
-incomplete pairs/windows are explicitly marked and missing endpoints are not
-invented. These test artifacts are separate from the compact usage file.
+`BIN` must contain `sandbox-ctl`, `cloud-hypervisor`, `sandbox-init`,
+`sandbox-runtime.bundle`, `vmlinux`, and `flatten-ctl` from the selected source
+set. The harness compares disabled/enabled collection across idle, CPU, memory,
+multi-disk, save and concentrated-stop workloads. It records native CPU,
+per-process `RssAnon`/`RssFile`, FD/thread and non-dead Go G counts, actual record
+bytes, stop duration, and exec p95/p99. Go G includes runtime system goroutines;
+it is not `runtime.NumGoroutine`. Available memory is checked before admitting
+the requested density.
 
-Optional diagnostics can help investigate the baseline; they are not a separate
-performance acceptance target or a prerequisite for merging this feature:
-
-```bash
-python3 test/perf/usage_perf.py --densities 1,4 --seconds 30 --repeat 3 --trace
-```
-
-This optional Linux amd64 tracing run requires a `bpftrace` build
-with instruction-offset support, tracefs access and the initial PID namespace
-(`BPFTRACE_BIN` can select an installed tool). A preflight rejects differing
-kernel and `/proc` PID identities before attaching target probes. It verifies
-the real sched exec event of its own short-lived child, not only bpftrace's
-version-dependent bare `pid` builtin. Empty or
-failed tracing is not zero overhead. It adds wakeups, mallocgc requests/requested bytes, usage
-framing traffic, CH info requests, contended API mutex wait and save-worker
-duration. It verifies ordinary instruction probes against the exact binary;
-it does not insert Go return trampolines. Tracing perturbs timing, so its
-latencies cannot replace the untraced baseline. The harness checks available
-memory before admitting density and does not change host resource limits.
-
-Measure off/on using the same source set, runtime/kernel/CH, configuration,
-density and load. Record those inputs and report Guest/Host CPU, per-process
-RssAnon/RssFile, FD/goroutines, actual record bytes, concentrated-stop duration
-and business p95/p99 across idle, busy CPU, memory pressure, multiple disks
-and saves. This is descriptive feature validation, with no added SLO or
-production-density certification.
-
-Wakeups, allocations, management traffic, CH API counts/lock timing and
-per-save duration are optional diagnostics. Unavailable measurements stay
-explicitly unmeasured, not zero or passed; obtaining a privileged profiling
-environment is not a merge prerequisite. Functional correctness, bounded
-source/writer ownership, lifecycle and fault regressions, and the repository's
-normal review and exact-integration CI remain required. Unit models and
-ordinary-process experiments cannot replace CH/KVM evidence. Keep exact
-measurement revisions, environments and limitations in the PR and evidence
-artifacts; no benchmark number here is inferred from the design.
+Add `--trace` only for a separate diagnostic run. It requires Linux amd64,
+`bpftrace` with instruction-offset support, tracefs access and the initial PID
+namespace; `BPFTRACE_BIN` can select the executable. The trace records wakeups,
+allocation requests/bytes, management traffic, CH API activity/lock waits and
+save-worker duration. Tracing perturbs timing, so use the untraced run for latency
+comparisons. Keep source revisions, binary identities, kernel, configuration,
+density, observation window and errors with the results. Report unavailable
+measurements as unavailable; a short local run cannot establish production
+capacity or a latency guarantee.
 
 <a id="related"></a>
 

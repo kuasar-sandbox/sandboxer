@@ -3,12 +3,22 @@
 # 资源控制与 Usage 计量
 
 本页定义每个 sandbox 的资源执行与累计 Usage：部署模式、Capacity/Allocatable/Demand/Budget、
-cgroup 与 balloon 控制、节点资源协议、观测、持久化和 `usage` 命令。先阅读内存术语，区分 VM 地址空间、
-当前预留和观测到的 Host RSS。
+cgroup 与 balloon 控制、节点资源协议、观测、持久化和 `usage` 命令。Capacity、当前预留和观测到的
+Host RSS 是不同的量，比较它们前先阅读[内存术语](#memory-terms)。
 
 字段语法与默认值见[配置](configuration_zh.md)。[Guest ABI](guest-abi_zh.md#usage-observations)
 定义 Guest 原始观测，本页定义 Host 算术与生命周期；[Runtime](runtime_zh.md#capture-barrier)
 协调资源变更与捕获，[内存](memory_zh.md)定义 RAM 页状态和 fault 处理。
+
+## 按任务选择入口
+
+| 任务 | 从这里开始 |
+| --- | --- |
+| 设置 VM 规格及工作负载内存余量 | [部署模式](#deployment-modes)、[内存术语](#memory-terms)和[配置字段](configuration_zh.md#field-reference) |
+| 排查 CPU 或内存限制 | [Cgroup](#cgroups)、[balloon 控制](#balloon-controller)和[压力感知](#pressure-sensor) |
+| 限制逻辑磁盘 I/O 或宿主存储流量 | [Diff-COW 配置](configuration_zh.md#diff-cow-policy)和[Linux 宿主 I/O 控制](disk-qos-linux_zh.md) |
+| 启用采集并读取当前或已保存用量 | [Usage 操作流程](#usage-workflow)和[CLI](#usage-cli) |
+| 解释缺测或不同的磁盘占用 | [Usage 诊断](#usage-diagnostics)和[文件系统计量](#filesystem-and-rss) |
 
 <a id="deployment-modes"></a>
 
@@ -150,11 +160,11 @@ Admit 同时确认 `cache_reclaim_v1` 后，闲置缓存只通过独立的
 
 ### Lifecycle states
 
-```text
-prepare -> admit -> start -> ready -> steady
-                  \-> freeze -> capture -> resume|destroy
-restore -> resume -> settle -> steady
-```
+| 阶段 | 资源生命周期 |
+| --- | --- |
+| 冷启动 | 准备策略，准入初始预留，启动 VMM，就绪后结算。 |
+| 捕获 | 持有变更屏障完成冻结和捕获，按操作要求继续运行或退役源实例。 |
+| 恢复 | 准入捕获时的初始 Budget，恢复并运行 VMM，在新观测 epoch 中结算。 |
 
 Controller lease、heartbeat和recovery inventory只管理host resource ownership,不进入Portable config.
 
@@ -179,6 +189,34 @@ Static/dynamic 模式可用 PSI 或 `memory.events.local` polling，也可用
 low-urgency 预测增长；这是 pressure signal，不是用 RSS 替代 Guest demand。
 Guest report 的 epoch/admission 由 controller 与 Guest lifecycle 管理，不由 sensor 管理。
 
+<a id="usage-workflow"></a>
+
+## 启用并查询 Usage
+
+采集默认关闭。在下一次冷启动、`run --from` 或 `run --restore` 使用的 Host
+配置中加入以下策略：
+
+```yaml
+usage:
+  enabled: true
+  sample_interval: 1s
+  flush_interval: 5m
+```
+
+冷启动时，将片段保存为 `usage.yaml`，合并到完整的 `sandbox.yaml` 之后。
+在原配置使用的同一个工作目录中执行：
+
+```bash
+sandbox-ctl config --config sandbox.yaml:usage.yaml --check strict -o sandbox-with-usage.yaml
+sandbox-ctl run --config sandbox-with-usage.yaml --sandbox-id s1 --tty=false
+```
+
+`run` 持续连接该实例，在第二个终端执行下文查询命令。内存恢复时，把片段
+合并到[目标 Host 配置](runtime_zh.md#restore)，它不保存在快照中。
+[Usage 配置](configuration_zh.md#usage-policy)定义覆盖规则和周期校验。
+`usage` 查询只读取已有状态，不启用采集、不触发新样本，也不强制保存。
+Guest 指标在工作负载就绪并完成有效观测后可用。
+
 <a id="usage-cli"></a>
 
 ## `sandbox-ctl usage`
@@ -195,17 +233,17 @@ vCPU 执行时间、Guest 物理内存、受管理可写文件系统占用, 以�
 计费策略、消费 ACK、全局 WAL 或删除后保留服务.
 
 ```bash
-# Read current in-memory and confirmed saved state from the running owner.
+# 从运行中的 owner 读取内存状态和已经确认的保存状态。
 sandbox-ctl usage --sandbox-id s1
 
-# PathID locates directories; SandboxID remains the file/record identity.
+# PathID 定位目录；SandboxID 仍是文件及记录身份。
 sandbox-ctl usage --sandbox-id s1 --path-id instance --saved
 
-# Read a stopped sandbox without starting a VM or changing the file.
+# 读取已停止实例的数据，不启动 VM 或修改文件。
 sandbox-ctl usage --sandbox-id s1 --offline
 sandbox-ctl usage --file /var/lib/sandbox/s1/s1.usage
 
-# Bounded history page; pass next_cursor as the next --cursor.
+# 分页读取历史；下一页将 next_cursor 传给 --cursor。
 sandbox-ctl usage --sandbox-id s1 --history --limit 10 --cursor 0
 ```
 
@@ -262,6 +300,39 @@ ctl connection. Owner response 完成 JSON 解码、验证和 saved view 投影�
 这不会使文件系统调用变成可中断操作, 也不改变 native saving.
 Telemetry 通过 conductor 消费原生 stats,
 不直接调用此 ctl/file reader.
+
+<a id="usage-diagnostics"></a>
+
+## 阅读结果并排查缺测
+
+普通查询返回 View，当前指标位于 `live`，最后保存的记录包含 `saved.snapshot`。
+历史查询返回 `records` 和 `next_cursor`。Counter 和 Gauge 是按 `name` 选择的
+数组项，不是 `live.guest.memory` 这样的 JSON 对象路径。例如，安装 `jq` 后可执行：
+
+```bash
+sandbox-ctl usage --sandbox-id s1 | jq '{
+  enabled, saving, unknown_tail, save_error, read_error,
+  gauges: ((.live // .saved.snapshot // {}).gauges // [])
+}'
+```
+
+该命令原样显示数值字符串。消费端计算总量或平均值时，应使用能够表示文档所述
+128 位值的整数运算。
+
+| 观测结果 | 含义及下一步 |
+| --- | --- |
+| 在线查询返回 `enabled: false` | 本轮没有活动 sampler。在下一次运行或恢复的 Host 配置中启用 usage；重复查询不会开始采集。 |
+| 有 `live`，没有 `saved` | 尚未采用完整的保存记录。检查 `saving`、`save_error` 和保存周期。 |
+| `saving: true` | Writer 操作正在执行。查询不会等待它；稍后再查看，持续不结束时检查存储。 |
+| `unknown_tail: true`、`save_error` 或 `read_error` | 保存或恢复尚有未解决错误。保留文件，检查其底层文件系统、容量、权限和 Host 日志，只使用已确认的保存前缀。 |
+| `status` 为 `missing`、`timeout`、`busy` 或 `invalid` | 最新尝试没有提供有效观测。`last_value_bytes` 可能仍是最后已知值；检查 `value_known`、`last_value_at_ns` 和覆盖率，不能当作新观测或零值。 |
+| `status` 为 `paused` 或 `unsupported` | 来源已离开活动采样域，或不支持该指标；这些区间不增加 Gauge span。 |
+| Guest 内存缺测，但文件系统/RSS 持续推进 | 检查工作负载就绪状态、Guest usage 通道和 CH balloon actual 的新鲜度。变更/API 路径忙可能单独使内存缺测；配置的 Budget 不能替代用量观测。 |
+| 离线读取提示活动 writer | 查询在线 owner 的 control socket。不要绕过文件锁，也不要把在途文件副本当作已确认保存视图。 |
+
+Counter 的 `complete: false` 保留已知总量，同时标记存在未知区间；Gauge 的
+`continuous: false` 阻止跨缺测区间积分。它们都不表示已知用量为零。Live 视图
+可能包含不同观测轮次的结果，应逐指标检查状态和请求身份。
 
 <a id="usage-metrics"></a>
 
@@ -358,9 +429,23 @@ filesystem occupancy = (f_blocks - f_bfree) * unit
 unit = nonzero f_frsize, otherwise f_bsize
 ```
 
-不使用 `f_bavail`. 恢复后的已有占用完整计入, 不扣启动初值. RSS 只读取两个
-进程的 status, 将 kB 换算为 byte, 不扫描 `smaps`. 这些分项既不是全部非 Guest
-内存, 也不是独占物理成本.
+不使用 `f_bavail`。恢复后的已有占用完整计入，不扣启动初值。
+`filesystem.root` 表示受管理的可写根文件系统；`filesystem.disk-N` 使用 launch
+布局中从 0 开始的数据盘序号，它不是 orchestrator 的 Workspace ID。不支持的文件系统
+类型或无效的 statfs 单位字段返回 `unsupported`。只读 lower 文件系统不单独计量。
+
+磁盘占用需要区分以下口径：
+
+| 口径 | `sandbox-ctl usage` 是否提供 | 如何理解 |
+| --- | --- | --- |
+| Guest 受管理可写文件系统占用 | 是，`filesystem.*` Gauge | 上述 `statfs` 公式包含文件系统元数据，不必等于文件大小之和。 |
+| 虚拟磁盘仍保留的逻辑块 | 否 | 删除文件后，磁盘数据可能保留至 discard/回收；见[回收机制](block-storage_zh.md#discard-and-reclamation)。 |
+| 本地活动 DIFF 存储与缓存脏页 | 否 | 属于 Host 存储/缓存层，见[逻辑状态计量](block-storage_zh.md#logical-state)。 |
+| 可达的共享快照/制品存储 | 否 | 不可变制品与共享依赖需要独立的存储计量，见[制品图](artifacts_zh.md#artifact-model)。 |
+
+因此，`filesystem.*` 下降不代表 Host 存储或共享快照已经回收相应字节。
+RSS 只读取两个进程的 `status`，将 kB 换算为 byte，不扫描 `smaps`。
+这些分项既不是全部非 Guest 内存，也不是独占物理成本。
 
 <a id="usage-sampling"></a>
 
@@ -485,147 +570,51 @@ Cold 和 restore 使用当前 [Host usage 配置](configuration_zh.md#usage-poli
 
 <a id="usage-validation"></a>
 
-## Usage 性能与验证
+## 可重复的 Usage 验证
 
-磁盘按累计 checkpoint 增长, 不按秒级样本增长. 记录大小取决于 vCPU/磁盘数、
-来源字符串及 varint 数值, 1 KiB 不是实测常数. CPU/Gauge 归并及保存测试位于
-[pkg/usage](../pkg/usage), 协议及阻塞来源测试属于
-[guestlink](../pkg/guestlink) 和 [sandbox-init](https://github.com/kuasar-sandbox/guest-runtime/tree/main/cmd/sandbox-init).
-组件自有 [usage E2E](../test/e2e/cases/telemetry.usage.sh) 由
-平台预备工作区运行器 发现, 必须使用真实 KVM, 并核验 Guest 内
-运行的 init 哈希与所提供的新 runtime bundle 一致. 短保存周期案例验证集成.
-Restore/clone 检查采用一分钟采样周期, 要求第一次周期 tick 前已得到新的内存/
-文件系统观测, 不允许周期重试掩盖 ACK 后立即首轮漏采.
-当前 E2E 没有等待默认五分钟保存的独立 `defaults` 案例。短周期保存集成和 restore
-立即首轮检查不证明已实跑该默认保存周期，也不是生产密度性能测量。
+存储按累计记录增长，不按秒级样本增长。记录大小取决于 vCPU/磁盘数、来源字符串和
+varint 数值，应测量选定配置，不能假定固定记录大小。
 
-OOM 案例先建立 exec/MUX, 测试 probe 在分配压力内存前等待 stdin 的一个字节.
-有界的测试专用 LaunchPort 中继原样转发普通 hello/MUX 流及 report/ACK 帧.
-新 epoch/sequence 的 ACK 成功转发只提供报告交付边界, 不证明 Host 控制事务
-已完成. 测试要求真实 CH 收敛基线及新鲜交付边界, 然后才启动压力.
-只有在首次 target 变化之前 actual 增长, 且该区间没有已接受或结果不明的
-resize, 才计为自主 deflate. 重复报告、错误 ACK、过期边界及控制 resize 之后
-的 deflate 均不合格; 正常控制循环始终运行.
-记录的起跑字节写入端点使用 Host 单调时钟, 不是 Guest 分配时间戳,
-也不是 Guest 调度延迟的测量.
+| 验证对象 | 入口及范围 |
+| --- | --- |
+| 算术、连续性、保存与恢复 | [`pkg/usage`](../pkg/usage) 和 [`pkg/usagereader`](../pkg/usagereader) 测试 |
+| 真实 Guest 生命周期与当前/保存状态查询 | [`telemetry.usage.sh`](../test/e2e/cases/telemetry.usage.sh) |
+| ENOSPC、写入错误/延迟、进程终止与短运行 | [`telemetry.usage-faults.sh`](../test/e2e/cases/telemetry.usage-faults.sh) |
+| Host 对文件系统缺测、CH 争用、传输故障及恢复的处理 | [`telemetry.source-faults.sh`](../test/e2e/cases/telemetry.source-faults.sh) |
+| Guest producer 的执行槽和 descriptor 所有权 | [Guest usage source 测试](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_source_boundary_test.go) |
 
-[存储故障 E2E](../test/e2e/cases/telemetry.usage-faults.sh) 使用私有有界 tmpfs 产生真实
-ENOSPC, 并用限定 usage 路径的 `strace` 注入写入 EIO 和延迟写入; 还覆盖
-SIGKILL 与亚秒级 Guest 运行. 注入不作用于业务可写盘的同步操作, 也不模拟
-物理掉电. Host 强杀案例在崩溃前固定并验证自己的 CH 子进程, 然后通过
-pidfd 确认该子进程在有界清理预算内退出, 不把清理留给 runner.
-需要 Linux/Python pidfd 支持、`strace`、mount 权限及普通 KVM E2E 前置条件.
+产品 E2E 使用[预备工作区测试运行器](../README_zh.md#构建与测试)，需要选定的二进制、
+配套 runtime/kernel 和真实 KVM；故障用例还声明相应的 mount、跟踪和 pidfd 要求。
+协议故障注入验证 Host 对被注入响应的处理，不证明 Guest 内核系统调用跨内存快照持续阻塞。
+SIGKILL 和短保存周期用例不验证物理掉电持久性，也不验证默认五分钟保存周期。
 
-[来源故障 E2E](../test/e2e/cases/telemetry.source-faults.sh) 使用真实 Guest usage
-响应验证 Host 消费者。测试专用 vsock 中继仅把一个选定文件系统的成功结果
-改为首次 `timeout`、后续 `busy`，保留来源身份并移除该结果的数值字段。
-原始 Guest 响应、来源状态注入后的响应及最终传输故障后的响应分别记录。
-其他来源、request ID 和 epoch 必须保持不变。这是明确的协议故障注入，
-不延迟 Guest 系统调用，也不证明某个 Guest worker 一直被占用。
+### 测量采集开销
 
-文件系统案例采用固定 30 秒观测窗口，要求最后已知用量保持不变、缺测区间
-不被积分，内存、根文件系统及另一数据盘持续产生新覆盖。两块数据盘均有
-真实写入；释放故障后必须消费它们当前的真实数据。一个长存观察 exec 记录
-用户可见 init 的 FD 身份、线程和 RSS。使用内层执行器的 runtime 中，这些
-数据属于内层执行器，不代表外层 usage producer；Host 资源计数单独记录。
-脚本不提供 `--seconds` 选项，不向 Guest 镜像或 runtime bundle 安装 tracer。
-
-Guest producer 的相应保证在 guest-runtime 的
-[来源边界测试](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_source_boundary_test.go)、
-[worker 测试](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_test.go)及
-[reattach 测试](https://github.com/kuasar-sandbox/guest-runtime/blob/main/cmd/sandbox-init/usage_restore_test.go)
-中验证：用可控阻塞读取检查先 timeout 后 busy、跨 reconnect 和 attach/restore
-转换始终只占用一个 worker，以及旧读取结果不被后续 request ID 和 epoch
-复用。对实际登记的目录句柄检查 CLOEXEC、exec 后不泄漏，以及在途读取
-结束后由唯一所有者恰好关闭一次。这些是 producer 单元/进程测试，不声称
-内核中阻塞的系统调用已经跨真实 VM 内存快照验证。用户环境不需要访问
-外层 producer 的 PID、FD 或 cgroup。
-
-`ch-info` 和 `ch-resize` 案例在真实 CH 可执行文件前放置测试专用 Unix HTTP
-中继，原样转发响应正文并暂扣一次实际响应 12 秒。Resize 由真实 Guest 分配
-触发。选择时要求 target 低于先前真实 target；暂扣 PUT 响应或紧随其后的
-确认 GET，覆盖既有 mutation gate/API 锁事务。旧观测过期后，Guest 内存
-必须缺测，文件系统/RSS 覆盖继续增长，不能堆积更多 CH 请求。恢复必须经过
-新的成功 `vm.info` 读取。这些有界功能故障不测量无中继时的 API 时延或生产
-密度下的开销。
-
-`vsock` 案例保持普通管理/MUX 流量，并执行八次断连、一次迟到响应、已捕获
-旧响应重放及超过原始整轮 deadline 的慢分段传输。中继跨新连接保持选定的
-来源状态故障，真实 Guest 原始结果仍有独立证据。失败请求断开 Gauge 覆盖，
-不补零。一个观察 exec 覆盖全部十一项故障，注入前用第一份完整输出确认
-MUX 已建立；健康检查 exec 位于 FD 观测窗口之外。中继仍暂扣迟到/分段响应
-时观察 peer EOF，以 Host 关闭连接验证 deadline。原 Host 读取或 Guest 准入
-槽退出期间，中间一个 tick 可继续缺测。Live 查询按每项指标自己的转发请求
-进行核对，不假定整轮原子发布。未注入故障的 root 和第二文件系统必须独立
-返回正常真实数据，并持续推进自己的请求身份与覆盖时间。
-
-`restore` 案例以相同 SandboxID/usage 文件执行真实 quiesce/thaw、捕获失败
-回滚及 lazy 内存恢复。来源状态故障属于 Host 测试中继，在恢复实例上会明确
-重新建立，不声称快照恢复了一个已占用 Guest worker。Wrapper 只修改私有
-恢复运行状态中的 vsock 路径，不改业务快照。首份恢复后响应还会被替换成
-真实上一运行代次的 epoch；必须由 Host 关闭连接及另一连接上的新请求证明
-拒绝。释放故障后必须消费当前真实文件系统用量，首个新值不能积分缺测区间。
-
-成功捕获前，同一案例在不可变依赖预检查完成后耗尽测试自有快照输出 tmpfs。
-必须出现 Guest quiesce/CH pause 之后的数据盘捕获 ENOSPC、MUX 重连、真实
-health exec 和 CH `Running` 状态。此次回滚必须保留已知用量，健康来源继续
-推进。更早的依赖错误不能算作回滚证据，输出限制不影响 usage 文件目录。
-成功和失败路径都会卸载临时文件系统、停止自有 VM/中继并回收测试子进程。
-报告应区分 Host E2E 与 producer 所有权测试，并记录实际观测窗口；两者都不
-复现物理设备故障或掉电。
-
-性能测量与产品 E2E 分开。在源码构建阶段准备探针与规范制品身份读取器，
-并提供已经构建的可执行文件路径：
+在隔离的原生 Linux 主机运行 [off/on 脚本](../test/perf/usage_perf.py)，准备 root、
+KVM、文件系统工具、Go 和 `gdb`。进程检查需要配套的、保留 Go 符号的未剥离二进制。
+先在源码构建环境准备 helper：
 
 ```bash
 make e2e-usage-probe e2e-artifact-ref
 export USAGE_PROBE_BIN="$PWD/build/e2e-tools/$(uname -m)/usage-probe"
 export ARTIFACT_REF_BIN="$PWD/build/e2e-tools/$(uname -m)/artifact-ref"
-```
-
-在没有其他并发测试负载时，以 root 权限和已组装的 `BIN` 运行
-[off/on 测量脚本](../test/perf/usage_perf.py)：
-
-```bash
+export BIN=/absolute/path/to/matching/assembled/bin
 python3 test/perf/usage_perf.py --densities 1,4 --seconds 30 --repeat 3
 ```
 
-基线测量原生进程 CPU、RssAnon/RssFile、FD/thread、非 dead 的 Go G 数量、
-实际记录字节数、集中停止耗时和端到端 exec p95/p99. Go G 包含 runtime 系统
-goroutine, 不等于 `runtime.NumGoroutine`. 精确二进制 DWARF/symbol 检查需要
-`gdb` 和 Go tools. 诊断产物保留原生 proc stat 文本、独立的 utime/stime/
-guest_time 端点、读取窗口、boot identity 和 tick 尺度.
-`proc-observations.json` 在采样失败时仍保留已完成的读取; 不完整的配对/窗口
-明确标记, 不伪造缺失端点. 这些测试产物与紧凑的 usage 文件独立.
+`BIN` 必须包含同一选定源集的 `sandbox-ctl`、`cloud-hypervisor`、`sandbox-init`、
+`sandbox-runtime.bundle`、`vmlinux` 和 `flatten-ctl`。脚本在空闲、CPU、内存、多盘、
+保存和集中停止负载下，对比关闭/启用采集，记录原生 CPU、各进程 `RssAnon`/`RssFile`、
+FD/thread 和非 dead 的 Go G 数量、实际记录字节数、停止耗时及 exec p95/p99。
+Go G 包含 runtime 系统 goroutine，不等于 `runtime.NumGoroutine`。
+脚本在准入所选密度前检查可用内存。
 
-可选诊断可以帮助分析基线, 不是独立的性能验收目标, 也不是本功能合入的前置条件:
-
-```bash
-python3 test/perf/usage_perf.py --densities 1,4 --seconds 30 --repeat 3 --trace
-```
-
-此可选 Linux amd64 跟踪运行需要具备指令偏移支持的
-`bpftrace` 构建、tracefs 权限及 initial PID namespace (`BPFTRACE_BIN` 可选择
-已安装工具). 预检查在挂接目标探针前拒绝 kernel 与 `/proc` PID 身份不一致的
-环境; 它核验自有短生命周期子进程的真实 sched exec 事件, 不只检查语义随
-bpftrace 版本变化的裸 `pid` builtin. 空结果或失败不能解释为零开销.
-跟踪补充唤醒、mallocgc 请求/请求字节、
-usage framing 通信、CH info 请求、
-有争用的 API mutex 等待及保存 worker 耗时. 普通指令探针按精确二进制核验,
-不插入 Go 返回跳板. 跟踪会扰动时序, 其延迟不能替代无跟踪基线. 脚本检查可用
-内存再准入密度, 不修改宿主资源上限.
-
-Off/on 对比必须使用相同源集、runtime/kernel/CH、配置、密度及负载. 记录这些
-输入, 报告空闲、忙 CPU、内存压力、多盘和保存负载下的 Guest/Host CPU、
-各进程 RssAnon/RssFile、FD/goroutine、实际记录字节数、集中停止耗时及业务
-p95/p99. 这是本功能的描述性验证, 不增加 SLO 或生产密度认证.
-
-唤醒、分配、管理通信、CH API 次数/锁等待及单次保存耗时属于可选诊断.
-无法获得的测量明确保留为未测, 不记作零或通过; 取得特权 profiling 环境不是
-合入前置条件. 功能正确性、来源/writer 所有权有界、生命周期和故障回归, 以及
-仓库正常 review 和精确集成 CI 仍然必需. 单元模型和普通进程实验不能替代
-CH/KVM 证据. PR 和证据产物保留实际测量的提交、环境和限制,
-本文不从设计推导虚构 benchmark 数字.
+仅在独立诊断运行中增加 `--trace`。它需要 Linux amd64、支持指令偏移的 `bpftrace`、
+tracefs 权限和 initial PID namespace；可用 `BPFTRACE_BIN` 指定可执行文件。
+跟踪记录唤醒、分配请求/字节、管理流量、CH API 活动/锁等待和保存 worker 耗时。
+跟踪会扰动时序，因此延迟对比使用无跟踪运行。结果应附源提交、二进制身份、内核、
+配置、密度、观测窗口和错误；无法获得的测量明确标为不可用。短时本地测量不能确定
+生产容量或延迟保证。
 
 <a id="related"></a>
 

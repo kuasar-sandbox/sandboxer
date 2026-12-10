@@ -14,6 +14,15 @@ Guest messages and process semantics belong to [Guest ABI](guest-abi.md).
 Manifest/store/crypto/cache configuration remains in accelerator; sharing a YAML
 input does not make it part of the sandbox schema.
 
+| Task | Start here |
+| --- | --- |
+| Write or render host YAML | [Configuration command](#render-config), [field reference](#field-reference) |
+| Derive a cold instance from E | [Presence-aware overrides](#from-rules) |
+| Prepare host-only memory restore input | [Projection and validation](#render-config), [restore ownership](#loading-and-overrides) |
+| Add a workspace or bind a declared slot | [Late binding](#late-binding), [disk commands](#disk-commands) |
+| Set network or disk limits | [Network QoS](#network-qos), [disk/cache policy](#diff-cow-policy) |
+| Route application output and component logs | [Output targets](#journal-output-targets) |
+
 ## Prepare a workload configuration
 
 For a new application, select the published kernel and runtime, a flattened image,
@@ -149,7 +158,33 @@ sandbox-ctl config --config host.yaml:instance.yaml --check strict
 sandbox-ctl config --config restore.yaml --mode restore --check strict
 ```
 
-The template identifies portable, host-only, and ephemeral fields. Restore mode emits a host-only document, removing cold-only workload fields, `resources.diff_cow.discard` and immutable disk refs while retaining the cache budgets. It does not introduce a second restore schema.
+The template identifies portable, host-only, and ephemeral fields. The command
+emits YAML to stdout, or writes it to `-o FILE`; validation errors go to stderr
+and return a nonzero exit status.
+
+| Option | Default and behavior |
+| --- | --- |
+| `--template` | Emit the commented authoring template; mutually exclusive with `--config` and a nonempty `SANDBOX_CONFIG`. |
+| `--config a.yaml:b.yaml` | Load ordered files; otherwise use `SANDBOX_CONFIG`. |
+| `--mode default` | Emit the ordinary configuration with resolved loader defaults. |
+| `--mode restore` | Project host fields for memory restore; use the result as an input to `run --restore`. |
+| `--check skip` / `--check strict` | `skip` is the default. `strict` validates decoded values for the selected mode before writing output. |
+| `-o FILE` | Write normalized YAML to this file; rendering does not preserve source comments. |
+
+Restore projection removes `launch`, `mounts`, files, init, metadata,
+`boot.cmdline`, `resources.diff_cow.discard`, and ordinary disk `base`/
+`base_from_refs`; it retains host bindings and cache budgets. It does not open S
+or E and cannot establish artifact compatibility or runtime readiness. The actual
+`run --restore` additionally checks explicit field ownership, the captured disk
+and network topology, runtime identity and accessible artifacts.
+
+For a cold input using `boot.disks[].disk`, remove that inline `disk` object from
+the projected host file: it declares an immutable source owned by the captured E,
+and the current projection does not remove it. Keep each disk's name and array
+position when specifying host bindings; omit `boot.disks` entirely when no data
+disk binding needs an override. Review explicit `diff` paths before starting an
+independent destination so it receives its own writable state. The resulting
+file uses the same host schema; it does not define a second portable format.
 
 <a id="loading-and-overrides"></a>
 
@@ -163,14 +198,14 @@ structs merge recursively; omitted keys keep the earlier value. Defaults apply
 once after all files. Rendering normalizes YAML and does not preserve comments.
 `config --template` emits the commented authoring template instead.
 
-Use `config --check strict` to validate values for the selected `--mode
-default|restore`. This flag is not a promise that the historical top-level
-ordinary YAML loader rejects every unknown field. Owned strict sub-schemas,
-including `usage`, `resources.diff_cow`, `resources.network` and `resources.watermark_high`, have their
-own decoding checks. `run --from` and restore additionally retain field presence
-and enforce artifact ownership; a zero or empty explicit value is not always
-equivalent to omission. Do not use unconstrained ordinary merging to replace an
-artifact's disk graph.
+`config --check strict` validates decoded values for `--mode default|restore`.
+The ordinary YAML loader ignores unknown top-level fields; they disappear from
+normalized output. Strictly decoded sub-schemas, including `usage`,
+`resources.diff_cow`, `resources.network` and `resources.watermark_high`, reject
+unknown fields according to their own contracts. Inspect the rendered field names
+when checking authoring mistakes. `run --from` and restore also retain explicit
+field presence and enforce artifact ownership: zero, false and empty values can
+differ from omission. Ordinary YAML merging cannot replace an artifact's disk graph.
 
 | Input mode | Workload and state | Host overrides |
 | --- | --- | --- |
@@ -179,8 +214,12 @@ artifact's disk graph.
 | `run --restore S` | S supplies execution state; its E supplies immutable workload and disk graph | Current host policy and bindings; no launch, init, files or mounts replay |
 
 Restore rejects explicitly supplied `boot.cmdline`, `resources.diff_cow.discard`,
-launch (including ephemeral environment and plugins), mounts,
-files/ephemeral_files, init and metadata.
+launch (including ephemeral environment and plugins),
+files/ephemeral_files, init and metadata. A supplied `mounts` list may only restate
+the captured data-disk topology: every entry must be `type: disk`, and the ordered
+source, normalized target and subpath must match E. Omit the list for normal
+restore. Non-disk entries or topology changes are rejected; host mount options
+are not applied, and the captured mounts remain in use.
 Current host network identity/provider, resource execution, runtime local binding,
 active writable bindings, prefetch, usage and timeout policy may be supplied
 subject to the captured topology and identity checks. A legacy `boot.kernel`
@@ -292,9 +331,46 @@ A slot with omitted `size` adopts the source capacity at bind time. A declared s
 
 A dynamic slot (`slot: {}`) initially reports zero capacity. If the VMM sends no capacity-change notification, it must report the bound disk’s capacity on request, and the guest kernel must refresh capacity when the disk opens. This requires the virtio-blk patch from guest-runtime #134 or equivalent support in the `vmlinux` actually running in the guest. Without that support, `disk bind` can succeed while first access to the directory fails. If the running kernel lacks this capability or you cannot confirm it, for example when reusing an older `vmlinux`, prefer a fixed slot such as `slot: {size: 8GiB}` and bind a disk of that size. [Guest kernel patch](https://github.com/kuasar-sandbox/guest-runtime/pull/134)
 
+<a id="disk-commands"></a>
+
+### Inspect and bind a running data disk
+
+`disk list` and `disk bind` require `--path-id`; they do not accept
+`--sandbox-id`. `--run-root` or `SANDBOX_RUN_ROOT` selects the root containing
+`PathID/ctl.sock` (default `/run/sandbox`). The target slot must already exist in
+that runtime's `boot.disks[]`; binding cannot add a new device or replace the root.
+
+`disk list` always writes a JSON object with a `disks` array; no `--json` flag is
+needed. Entries contain `name`, zero-based `ordinal`, `state` (`unbound` or
+`ready`), and optional `size_bytes`. Fixed unbound slots report their declared
+capacity; dynamic unbound slots omit `size_bytes`. `ready` means the host has a
+bound backend; the Guest mounts a slot on its first access. This is device
+inventory, not filesystem usage.
+
+`disk bind --disk-spec FILE` reads one UTF-8 JSON DiskV1 (at most 1 MiB), not the
+publication report envelope. `--disk-spec -` reads stdin. Success returns exit
+code 0 with no payload; query `disk list` to inspect the result. Repeating the
+same source is idempotent; a different source conflicts with an already bound
+slot. There is no unbind command. Repeat `--ref-location` to supply required
+named locations; they must agree with any mapping already owned by the runtime.
+
+For the `input` slot above, an empty 1 GiB disk needs no source file:
+
+```bash
+printf '%s\n' '{"kind":"disk","version":1,"size":1073741824}' | \
+  sandbox-ctl disk bind --path-id receiver --disk input --disk-spec -
+sandbox-ctl disk list --path-id receiver
+```
+
+The receiver is an already running sandbox with PathID `receiver`. A fixed slot
+requires the same size. Use the following publication workflow instead when
+binding existing data; its Python extraction step requires Python 3.
+
 Select and publish one data disk from frozen E, S or a whole-machine checkpoint, then pass the reported DiskV1 to the receiver:
 
 ```bash
+OUT=/absolute/path/to/disk-output
+PAUSED_E=/absolute/path/to/frozen.sandbox
 sandbox-ctl disk list --path-id receiver
 mkdir -p "$OUT"
 sandbox-ctl publish --disk work --output "$OUT" --json "$PAUSED_E" > "$OUT/report.json"
@@ -302,7 +378,7 @@ python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["disk"],open
 sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.disk.json"
 ```
 
-New local layers use basenames and Bundle selectors. Keep the descriptor in its source directory: loading resolves paths internally without rewriting public DiskV1. A named target uses `--to-ref-location shared=file:///srv/disks`; omitting a directory target publishes to Manifest Store.
+New local layers use basenames and Bundle selectors. Keep the descriptor in its source directory: loading resolves paths internally without rewriting public DiskV1. Stdin supplies no source directory, so a descriptor with basename references must be read from a file beside its artifacts; use absolute or named references for stdin. A named target uses `--to-ref-location shared=file:///srv/disks`; omitting a directory target publishes to Manifest Store.
 
 Published pure-block Manifest or named references are retained according to dependency policy without additional payload reads for reporting. An entirely retained graph needs no Store connection or target directory. Private versions and unpublished Bundle members materialize only the selected subset, without copying the whole input Bundle or reading S memory and other disks. Selection matches actual data-disk names; `root` is not a root-disk alias. Unbound slots and overlay data disks fail.
 
@@ -329,6 +405,7 @@ The receiver still needs corresponding location mappings, keys and retained pare
 | `launch.plugin[].exec`, `.args`, `.env`, `.workdir`, `.user` | String/list/map/string/string | Companion process declaration in the same workload root/cgroup; process ABI is in [Guest ABI](guest-abi.md#launch-spec) |
 | `launch.plugin[].restart` | `never`, `on-failure`, `always`; `always` | A plugin exit never reboots the sandbox |
 | `mounts[].target`, `.type`, `.source`, `.options` | Strings; type defaults `empty` | Type is `empty`, `tmpfs` or `disk`; disk source names one data disk; no declarative NFS mount type |
+| `mounts[].subpath` | String; empty selects the disk root | Projects a directory within a data disk; new target/subpath declarations reject `.` and `..` components. Slot projections must satisfy the [disjointness rules](#late-binding). |
 | `files[].path`, `.content`, `.mode`, `.owner`, `.read_only` | Strings plus boolean; content empty, mode `0644`, owner `0:0`, read_only `false` | Injected file declaration; absolute path, octal mode and Guest identity rules follow [LaunchSpec](guest-abi.md#launch-spec) |
 | `ephemeral_files[]` | Same shape as `files[]` | Overrides persistent declarations by path for this cold invocation; excluded from portable metadata |
 | `init[].exec`, `.args`, `.env`, `.workdir`, `.user` | String/list/map/string/string | Ordered one-shot commands before application startup |
@@ -427,7 +504,7 @@ explicit policy choice, not as the product default.
 | Persistent override allowed | `boot.cmdline`, resource workload defaults, launch, mounts, files, init, metadata |
 | Instance-only | IP/MAC/hostname, ephemeral files/env, stdio/forward |
 
-Conflicts with protected fields return explicit field context. Hosts cannot silently change disk graphs through omission or YAML merging. Persistent `mounts` may change ordinary tmpfs/empty declarations, but data-disk mount sources, targets, names, and order must retain artifact topology. A mount override cannot move a disk.
+Conflicts with protected fields return explicit field context. Hosts cannot silently change disk graphs through omission or YAML merging. Persistent `mounts` may change ordinary tmpfs/empty declarations, but data-disk mount sources, targets, subpaths, and order must retain artifact topology. A mount override cannot move a disk.
 
 Select `boot.cmdline` with the target kernel: omission inherits the source E's extra arguments, an explicit empty string clears them, and a nonempty string replaces them. The selected string is stored in the new C0 and subsequent exports; it is never concatenated with the source E's extras. Sandboxer appends it verbatim after its automatic boot arguments, preserving quoting, whitespace, and order. Repeated parameters follow their Linux parameter semantics. Memory restore rejects an explicit `boot.cmdline` and retains the captured value.
 
@@ -482,7 +559,7 @@ Runtime semantics:
 - Plugins/apps restart with cold semantics.
 - `run --restore` does not rerun launch/files/init/plugin.
 
-If the restore host explicitly supplies `boot.cmdline`, `resources.diff_cow.discard`, persistent/ephemeral launch fields, mounts, files/ephemeral_files, init, or metadata, validation rejects them before side effects instead of silently ignoring them. `resources.startup` is host-only node policy and may be supplied on restore. It is included in the node reservation contract, but the Snapshot's captured `BudgetAtSnapshot` remains authoritative for the initial restore Budget.
+If the restore host explicitly supplies `boot.cmdline`, `resources.diff_cow.discard`, persistent/ephemeral launch fields, files/ephemeral_files, init, or metadata, validation rejects them before side effects. The narrow exception for restating data-disk mount topology is defined in [restore ownership](#loading-and-overrides); restore does not replay mounts. `resources.startup` is host-only node policy and may be supplied on restore. It is included in the node reservation contract, but the Snapshot's captured `BudgetAtSnapshot` remains authoritative for the initial restore Budget.
 
 <a id="usage-policy"></a>
 
