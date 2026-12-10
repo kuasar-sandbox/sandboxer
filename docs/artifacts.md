@@ -1060,6 +1060,12 @@ upstream, redumping, or rescanning payload bytes to infer completion. Missing or
 corrupt committed output is an error. An unavailable pending provider is not
 proof of content completion.
 
+After the frozen object is committed, a startup failure keeps the only memfd
+and its Runtime account pinned while Holder startup retries with bounded backoff.
+Capture cannot resume, report terminal retirement, or finish Runtime cleanup until
+ready evidence establishes independent Holder ownership. A failed ready channel
+does not authorize another child while the original child is still alive.
+
 Content records contain no resource balance, release acknowledgment or
 RAMReleased field. The coordinator keeps CID accounts outside checkpoint
 directories. Legacy descriptor version 1 and completed capture records remain
@@ -1078,8 +1084,11 @@ selected values; historical selection boundaries and the ordered parent suffix
 are preserved. No checkpoint-specific interval index is constructed.
 Each opened graph keeps at most eight physical carrier FDs in its checkpoint
 file pool, separate from existing tarstream/Bundle parser metadata. Reopening
-checks the original file identity. Pooling requires an existing directory GC
-pin. Pool registration never creates that protection protocol: external sources,
+checks the original file identity. Unified objects use their object reader guards
+to protect local maps and payloads across reopening and provider switching. Other
+carriers require an existing directory GC pin. The eight-slot bound covers payload
+carriers, not the per-object reader lock descriptors. Pool registration never
+creates that protection protocol: external sources,
 including LocalDescriptors without an existing lock, keep their original
 FD/mmap ownership and remain readable after unlink. A later-created lock does
 not change that graph's decision. Closing joins file-switch readers, closes the

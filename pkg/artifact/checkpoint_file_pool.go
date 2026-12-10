@@ -14,7 +14,8 @@ import (
 )
 
 // checkpointFilePool bounds physical descriptors independently of immutable
-// parser metadata. Only callers holding the source directory's GC pin may use it.
+// parser metadata. Callers must hold the source directory's GC pin or the
+// owning object's reader guard for every carrier that can be reopened.
 type checkpointPoolForPath func(string) (*checkpointFilePool, error)
 
 type checkpointFilePool struct {

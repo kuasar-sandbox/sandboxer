@@ -1456,6 +1456,14 @@ func (r *Runtime) cleanup() {
 func (r *Runtime) cleanupResources() (retErr error) {
 	r.workMu.Lock()
 	defer r.workMu.Unlock()
+	r.mu.Lock()
+	committed := r.memorySave
+	r.mu.Unlock()
+	if committed != nil && committed.ownershipDone != nil {
+		// Startup retries still need the source, storage and exact Runtime
+		// account. Cleanup may proceed only after the Holder owns the source.
+		<-committed.ownershipDone
+	}
 	retErr = errors.Join(retErr, r.checkpointMaintenance.Close())
 	if r.stopSignals != nil {
 		r.stopSignals()
@@ -1525,8 +1533,8 @@ func (r *Runtime) cleanupResources() (retErr error) {
 			if save.physicalCleanup != nil {
 				err = save.physicalCleanup()
 			}
-			// The launcher owns its copy until ready, or until a failed committed
-			// capture retires. It must be closed before releasing this exact R.
+			// Independent Holder ownership was established before cleanup.
+			// Close the launcher copy before releasing this exact R.
 			err = errors.Join(err, closeFrozenSource(save.file))
 		}
 		if err != nil {

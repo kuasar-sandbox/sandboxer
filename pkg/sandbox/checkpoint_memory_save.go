@@ -37,6 +37,7 @@ type checkpointMemorySave struct {
 	chExited                                     <-chan struct{}
 	physicalCleanup                              func() error
 	cleanupDone                                  chan struct{}
+	ownershipDone                                chan struct{}
 	cleanupErr                                   error
 	logf                                         func(string, ...any)
 	newSink                                      func() (snapshot.ArtifactSink, error)
@@ -138,7 +139,7 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 		fd.Close()
 		return nil, err
 	}
-	save := &checkpointMemorySave{preparation: preparation, file: fd, hooks: hooks, parents: parents, external: external, memoryID: mid, holderID: hid, checkpointID: req.CheckpointID, executable: executable, revision: revision, cleanupDone: make(chan struct{}), logf: opts.memoryLogf, newSink: newSink}
+	save := &checkpointMemorySave{preparation: preparation, file: fd, hooks: hooks, parents: parents, external: external, memoryID: mid, holderID: hid, checkpointID: req.CheckpointID, executable: executable, revision: revision, cleanupDone: make(chan struct{}), ownershipDone: make(chan struct{}), logf: opts.memoryLogf, newSink: newSink}
 	save.directory = opts.checkpointDir
 	save.captureIdentity.Run = memorycheckpoint.RunIdentity{SandboxID: opts.SandboxID}
 	if opts.CurrentRun != nil {
@@ -272,17 +273,33 @@ func (s *checkpointMemorySave) capture(opts RunOptions, parents []string, workin
 			opts.runtime.mu.Lock()
 			opts.runtime.memorySave = s
 			opts.runtime.mu.Unlock()
-			if err = s.releasePreparation(); err != nil {
-				return errors.Join(snapshot.ErrFrozenMemoryCommitted, err)
-			}
-			if err = s.start(opts); err != nil {
-				return errors.Join(snapshot.ErrFrozenMemoryCommitted, err)
+			preparationErr := s.releasePreparation()
+			// A committed object cannot resume its writer or lose the only
+			// frozen FD. Keep the Runtime charge and source until the child
+			// proves independent ownership, including after launch failures.
+			s.startUntilOwned(opts)
+			close(s.ownershipDone)
+			if preparationErr != nil {
+				return errors.Join(snapshot.ErrFrozenMemoryCommitted, preparationErr)
 			}
 			return nil
 		},
 	}
 }
-func (s *checkpointMemorySave) start(opts RunOptions) error {
+func (s *checkpointMemorySave) startUntilOwned(opts RunOptions) {
+	delay := 10 * time.Millisecond
+	for {
+		if err := s.start(opts); err == nil {
+			return
+		} else if s.logf != nil {
+			s.logf("checkpoint memory: retry holder startup while retaining frozen source: %v", err)
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, time.Second)
+	}
+}
+
+func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 	storage := opts.checkpointStorage
 	owned := false
 	if storage == nil {
@@ -304,11 +321,25 @@ func (s *checkpointMemorySave) start(opts RunOptions) error {
 	if s.hooks.Enabled() {
 		args = append(args, "--resource-ctl", s.hooks.ControllerSocket(), "--resource-id", s.holderID, "--resource-from", s.hooks.ClientID())
 	}
-	process, err := storage.StartHolder(s.executable, args, []*os.File{s.file}, os.Stderr)
-	if err != nil {
-		return err
+	process := s.process
+	if process == nil {
+		process, err = storage.StartHolder(s.executable, args, []*os.File{s.file}, os.Stderr)
+		if err != nil {
+			return err
+		}
+		s.process = process
 	}
-	s.process = process
+	// A failed notification is not proof that its child has exited. Reuse
+	// that exact child until recovery succeeds or the reaper proves exit.
+	defer func() {
+		select {
+		case <-process.Done():
+			if retErr != nil {
+				s.process = nil
+			}
+		default:
+		}
+	}()
 	split := !s.hooks.Enabled()
 	registrationDeadline := time.Now().Add(30 * time.Second)
 	for {
@@ -321,7 +352,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) error {
 			}
 			// Receipt of complete bypasses Split. Otherwise ready proves the child
 			// observed the durable Split and actually left the old run's scope.
-			return s.file.Close()
+			return closeFrozenSource(s.file)
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			store, storeErr := holder.NewStore(opts.checkpointDir)
@@ -332,7 +363,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) error {
 			recovered, recoverErr := holder.RecoverReady(probe, store, []string{s.memoryID}, process.PID())
 			cancel()
 			if recoverErr == nil && (recovered.Complete || !s.hooks.Enabled() || recovered.Provider.Ref == "@kuasar.holder."+s.holderID) {
-				return s.file.Close()
+				return closeFrozenSource(s.file)
 			}
 			return errors.Join(err, recoverErr)
 		}

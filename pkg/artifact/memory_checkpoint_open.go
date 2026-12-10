@@ -234,7 +234,7 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	if err != nil {
 		return nil, err
 	}
-	openFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+	openCarrier := func(ctx context.Context, raw string, objectCarrier bool) (fetch.Stream, error) {
 		ref, err := manifest.ParseRef(raw)
 		if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Digest == "" {
 			return nil, errors.New("memory checkpoint requires a content-identified local file ref")
@@ -243,10 +243,13 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 		if err != nil {
 			return nil, err
 		}
-		if unified {
-			return s.OpenFileWithLocations(ctx, path, ref, opts.RefLocations)
-		}
 		return s.openFile(ctx, path, ref, opts.RefLocations, false, func(physical string) (*checkpointFilePool, error) {
+			// The object reader guard pins this object's local map/payload
+			// across reopen and RPC-to-file switching. It does not protect
+			// arbitrary external parents, which keep the directory-pin policy.
+			if unified && objectCarrier && filepath.Dir(physical) == directory {
+				return owners.pool, nil
+			}
 			pinned, err := owners.pin(filepath.Dir(physical))
 			if err != nil || !pinned {
 				return nil, err
@@ -254,10 +257,16 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 			return owners.pool, nil
 		})
 	}
+	openFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+		return openCarrier(ctx, raw, false)
+	}
+	openObjectFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+		return openCarrier(ctx, raw, true)
+	}
 	var backing io.Closer
 	var backingReader io.ReaderAt
 	var backingMap *memory.CaptureView
-	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openFile, SkipDirectoryPin: true}
+	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openObjectFile, SkipDirectoryPin: true}
 	if unified {
 		opened, openErr := memorycheckpoint.OpenObject(ctx, *descriptor, options)
 		err = openErr
