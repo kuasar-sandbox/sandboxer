@@ -127,6 +127,7 @@ func TestCaptureQuiesceBoundary(t *testing.T) {
 				if err = os.Mkdir(h.CheckpointDir, 0700); err != nil {
 					t.Fatal(err)
 				}
+				opCtx := context.Background()
 				if tc.name == "pinger" {
 					// Keep a real ping waiting for CH's OK. Cancel capture
 					// once PauseContext is joining the admitted probe.
@@ -139,7 +140,7 @@ func TestCaptureQuiesceBoundary(t *testing.T) {
 					_ = ln.SetDeadline(time.Now().Add(4 * time.Second))
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
-					h.Context = ctx
+					opCtx = ctx
 					h.Pinger = &guestlink.Pinger{
 						Cfg:    guestlink.PingerConfig{Interval: time.Hour, Timeout: time.Minute},
 						Client: &guestlink.HostClient{BasePath: path},
@@ -169,9 +170,9 @@ func TestCaptureQuiesceBoundary(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer h.Memfd.Close()
-					_, err = h.handle(req, "", exited)
+					_, err = h.handleContext(opCtx, req, "", exited)
 				} else {
-					_, err = h.handleExport(req, "", exited)
+					_, err = h.handleExportContext(opCtx, req, "", exited)
 				}
 				if err == nil || !strings.Contains(err.Error(), tc.match) {
 					t.Fatalf("capture: %v", err)
@@ -195,6 +196,13 @@ func TestCaptureQuiesceBoundary(t *testing.T) {
 				if isTerminalCaptureError(err) != terminal || f.ExecAllowed() == terminal {
 					t.Fatalf("terminal=%v exec allowed=%v: %v", isTerminalCaptureError(err), f.ExecAllowed(), err)
 				}
+				want := ctl.RuntimeUnchanged
+				if terminal {
+					want = ctl.RuntimeTerminating
+				} else if tc.sent {
+					want = ctl.RuntimeRecovered
+				}
+				checkRuntimeOutcome(t, h, "cp1", want)
 				wantCH := ""
 				if terminal {
 					wantCH = "/api/v1/vmm.shutdown"

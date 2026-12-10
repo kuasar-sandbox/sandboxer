@@ -875,6 +875,7 @@ usage_request    -> usage_response | error
 resource_stats_request -> resource_stats_response | error
 checkpoint_snapshot_request -> snapshot_done | error
 checkpoint_export_request   -> export_done | error
+capture_state_request       -> capture_state_response | error
 checkpoint_list_request_v2     -> checkpoint_list_chunk_v2* -> checkpoint_list_done_v2 | error
 checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 ```
@@ -889,6 +890,14 @@ checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 response 及输出字段；不能仅给普通捕获请求添加字段来判断能力。不支持的 owner 返回
 `code: "checkpoint_unsupported"`；客户端也识别旧服务端针对这两个捕获类型返回的
 unknown-type 错误。两种情况都不会静默退回磁盘复制捕获。
+
+托管捕获每次使用新的 `checkpoint_id`。在 `capture_state_query` 中携带该 ID
+及精确的 `sandbox_id`、`instance_id`、`run_id`，并核对响应中回显的四项身份。
+处理期间 `runtime_outcome` 为 `recovering`。清理完成且捕获门禁解除后，
+`unchanged` 表示请求在下发 quiesce 前失败，`recovered` 表示已重新连接并恢复。
+进入退出流程时返回 `terminating`。运行时仅在内存中保留最近一次操作的结果。
+`unknown`、身份不匹配或旧端缺少结果时，均无法确认原机已恢复。
+该查询跳过历史内存保存记录，不能据此判断 checkpoint 已提交或 RAM 已释放。
 
 List chunk 的 `checkpoints` 最多携带 128 个精确 `{diff_id,id}` 或 `{memory_id,id}` 引用；最终帧包含
 `checkpoint_count`，空列表的计数为零。未收到最终匹配计数就 EOF，属于列表不完整，

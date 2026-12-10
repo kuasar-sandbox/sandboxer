@@ -48,6 +48,7 @@ import (
 type RunOptions struct {
 	RunID                    string // exact execution identity, independent of retained disks
 	runtime                  *Runtime
+	captureAttempt           *captureAttempt
 	memoryAsyncDisabled      bool
 	memoryLayout             snapshot.MemoryLayout
 	memoryLogf               func(string, ...any)
@@ -1138,10 +1139,13 @@ type SnapshotHandler struct {
 // non-resume capture is terminal through retirement and response delivery;
 // no second capture may enter while its continuation is still running.
 type captureGate struct {
-	mu       sync.Mutex
-	active   bool
-	terminal bool
-	changed  chan struct{}
+	checkpointID   string
+	runtimeOutcome string
+	fatalPing      bool
+	mu             sync.Mutex
+	active         bool
+	terminal       bool
+	changed        chan struct{}
 }
 
 type terminalCaptureError struct{ err error }
@@ -1157,6 +1161,10 @@ func isTerminalCaptureError(err error) bool {
 func (g *captureGate) begin() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.beginLocked()
+}
+
+func (g *captureGate) beginLocked() error {
 	if g.terminal {
 		return errors.New("sandbox capture already committed and shutdown is in progress")
 	}
@@ -1169,13 +1177,17 @@ func (g *captureGate) begin() error {
 
 func (g *captureGate) finish(terminal bool) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.finishLocked(terminal)
+}
+
+func (g *captureGate) finishLocked(terminal bool) {
 	g.active = false
 	g.terminal = g.terminal || terminal
 	if g.changed != nil {
 		close(g.changed)
 		g.changed = nil
 	}
-	g.mu.Unlock()
 }
 
 // Live preparation rejoins on a gate transition, without polling and without
@@ -1257,16 +1269,19 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 		}
 	}()
 	if err := h.validateCaptureRetention(ctx, req); err != nil {
+		h.rejectedCheckpoint(req)
 		return ctl.Response{}, err
 	}
-	if err := h.capture.begin(); err != nil {
+	if err := h.capture.beginCapture(req.CheckpointID); err != nil {
 		return ctl.Response{}, err
 	}
+	attempt := captureAttempt{outcome: ctl.RuntimeUnknown}
 	defer func() {
-		h.capture.finish(resp.AfterWrite != nil || resp.BeforeWrite != nil || (err == nil && !req.ResumeAfter) || isTerminalCaptureError(err))
+		h.capture.finishCapture(attempt, req.ResumeAfter, resp, err)
 	}()
 	opts := RunOptions{
-		runtime: h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
+		captureAttempt: &attempt,
+		runtime:        h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
 		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode,
 		memoryLayout:  h.MemoryLayout,
 		captureMemory: h.CaptureMemory,
@@ -1282,6 +1297,7 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 			return ctl.Response{}, errors.New("snapshot: Cloud Hypervisor process is not started")
 		}
 	}
+	attempt.outcome = ctl.RuntimeUnchanged
 	resp, err = handleSnapshotRequest(ctx, req, opts, h.Memfd, h.Disks, h.Servers, h.CHSock, h.RunDir, cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
 
 	return resp, err
@@ -1302,14 +1318,16 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 	if err := ctl.ValidateCaptureRequest(req); err != nil {
 		return resp, err
 	}
-	if err := h.capture.begin(); err != nil {
+	if err := h.capture.beginCapture(req.CheckpointID); err != nil {
 		return ctl.Response{}, err
 	}
+	attempt := captureAttempt{outcome: ctl.RuntimeUnknown}
 	defer func() {
-		h.capture.finish(resp.AfterWrite != nil || resp.BeforeWrite != nil || (err == nil && !req.ResumeAfter) || isTerminalCaptureError(err))
+		h.capture.finishCapture(attempt, req.ResumeAfter, resp, err)
 	}()
 	opts := RunOptions{
-		runtime: h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
+		captureAttempt: &attempt,
+		runtime:        h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
 		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode,
 		memoryLayout: h.MemoryLayout,
 		Cfg:          h.Cfg, PortableConfig: h.PortableConfig, SourceBinding: h.SourceBinding, MemoryBinding: h.MemoryBinding,
@@ -1324,26 +1342,9 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 			return ctl.Response{}, errors.New("export: Cloud Hypervisor process is not started")
 		}
 	}
+	attempt.outcome = ctl.RuntimeUnchanged
 	return handleExportRequest(ctx, req, opts, h.Disks, h.Servers, h.CHSock, h.RunDir,
 		cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
-}
-
-// quiesceForCapture applies the same transport barrier to disk and memory
-// captures. Before dispatch the original MUX and admitted sessions still
-// belong to the live VM. After dispatch even a lost response requires recovery.
-func quiesceForCapture(ctx context.Context, client *guestlink.HostClient, skipDropCaches bool, forwarder *Forwarder) (result proto.DropCachesResult, recoveryRequired bool, err error) {
-	result, err = guestlink.SendQuiesceContext(ctx, client, skipDropCaches)
-	if guestlink.QuiesceNotSent(err) {
-		return result, false, err
-	}
-	if forwarder != nil {
-		if err != nil {
-			forwarder.AbortAndDrain()
-		} else {
-			forwarder.Drain()
-		}
-	}
-	return result, true, err
 }
 
 func handleExportRequest(
@@ -1672,9 +1673,10 @@ func handleExportRequest(
 		}
 		logf("stdio MUX re-attached after %s", reason)
 		guestRecoveryRequired = false
+		opts.captureAttempt.recovered()
 		return nil
 	}
-	_, guestRecoveryRequired, quiesceErr := quiesceForCapture(ctx, client, true, forwarder)
+	_, guestRecoveryRequired, quiesceErr := opts.captureAttempt.quiesceForCapture(ctx, client, true, forwarder)
 	if quiesceErr != nil {
 		recoveryErr := failRecovery(reattach("failed quiesce"))
 		return ctl.Response{}, errors.Join(fmt.Errorf("export quiesce: %w", quiesceErr), recoveryErr)
@@ -2034,6 +2036,7 @@ func handleSnapshotRequest(
 		}
 		logf("stdio MUX re-attached after %s", reason)
 		guestRecoveryRequired = false
+		opts.captureAttempt.recovered()
 		return nil
 	}
 	failRecovery := func(recoveryErr error) error {
@@ -2141,7 +2144,7 @@ func handleSnapshotRequest(
 	if pinger != nil && pinger.Client != nil {
 		client = pinger.Client
 	}
-	result, guestRecoveryRequired, qerr := quiesceForCapture(ctx, client, !dropCaches, forwarder)
+	result, guestRecoveryRequired, qerr := opts.captureAttempt.quiesceForCapture(ctx, client, !dropCaches, forwarder)
 	if qerr != nil {
 		operationErr := fmt.Errorf("quiesce: %w", qerr)
 		logf("quiesce: %v (aborting snapshot)", operationErr)

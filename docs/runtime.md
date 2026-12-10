@@ -1029,6 +1029,7 @@ usage_request    -> usage_response | error
 resource_stats_request -> resource_stats_response | error
 checkpoint_snapshot_request -> snapshot_done | error
 checkpoint_export_request   -> export_done | error
+capture_state_request       -> capture_state_response | error
 checkpoint_list_request_v2     -> checkpoint_list_chunk_v2* -> checkpoint_list_done_v2 | error
 checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 ```
@@ -1047,6 +1048,16 @@ they do not negotiate support by adding a field to an ordinary capture request.
 An unsupported owner reports `code: "checkpoint_unsupported"`; the client also
 recognizes an older server's unknown-type reply for these two capture types.
 Neither case silently falls back to a disk-copy capture.
+
+For a managed capture, add a fresh `checkpoint_id` to `capture_state_query`
+along with the exact `sandbox_id`, `instance_id`, and `run_id`. The owner echoes
+all four identifiers. The `runtime_outcome` is `recovering` while the handler
+runs. Once cleanup releases the capture gate, `unchanged` confirms the attempt
+stopped before quiesce dispatch and `recovered` confirms successful reattach.
+A retiring runtime reports `terminating`. Only the latest attempt is tracked
+in memory. Treat `unknown`, an identity mismatch, or a missing outcome on an
+older peer as inconclusive. This query skips historical memory saves and
+provides no checkpoint commit or RAM release guarantee.
 
 A list chunk contains at most 128 exact `{diff_id,id}` or `{memory_id,id}` references in
 `checkpoints`; the final frame carries `checkpoint_count`, including zero for an
