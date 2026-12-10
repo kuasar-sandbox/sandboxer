@@ -36,7 +36,7 @@ Snapshot reuse is represented by explicit parent and child references. Multiple 
 
 | Binary | Purpose |
 | --- | --- |
-| `sandbox-ctl` | Host CLI: run/restore, exec, snapshot, export, reset, checkpoint administration, usage, info, publish and configuration |
+| [`sandbox-ctl`](docs/runtime.md#operations) | Host CLI: run/restore, exec, shutdown, snapshot, export, reset, disk/checkpoint administration, usage, info, publish and configuration |
 | `cloud-hypervisor` | Patched host VMM for external memory, UFFD, balloon and lifecycle operations |
 
 [`guest-runtime`](https://github.com/kuasar-sandbox/guest-runtime) owns and builds `sandbox-init`, publishes it in its `runtime-v...` archive, and embeds the same binary as `/sbin/init` in `sandbox-runtime.bundle`. This repository consumes its public guest ABI as a Go module dependency.
@@ -60,8 +60,19 @@ needed to understand one state owner or boundary.
 | [Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md) | Prepare workloads or change host/Guest integration | sandbox-init phases, processes, filesystem, vsock, MUX and raw observations |
 | [VMM](docs/vmm.md) | Build a compatible monitor or maintain patches | Cloud Hypervisor/KVM integration, device model, handoffs and patch contracts |
 
-All eight topics have complete English and Chinese editions. Native-build and
-license-scope guides also have both editions. Use the guides from the same source
+For common tasks, go directly to the relevant operation:
+
+| I want to… | Entry point |
+| --- | --- |
+| Run one VM and execute a command in it | [Complete standalone workflow](docs/runtime.md#standalone-workflow) |
+| Prepare configuration or inspect effective values | [Configuration rendering and validation](docs/configuration.md#render-config) |
+| Capture state and choose a restart or restore workflow | [Runtime capture](docs/runtime.md#snapshot), [artifact model](docs/artifacts.md#artifact-model) |
+| Publish a sandbox, snapshot or disk and consume its result | [Publication](docs/artifacts.md#publish), [result fields and reference sets](docs/artifacts.md#publication-report) |
+| Retain local checkpoints or inspect a data disk | [Disk operations and checkpoint storage](docs/block-storage.md#checkpoints) |
+| Read resource usage or diagnose host disk contention | [Usage queries](docs/resources.md#usage-cli), [Linux host I/O controls](docs/disk-qos-linux.md) |
+
+The eight topics and the Linux host I/O guide have English and Chinese editions.
+Native-build and license-scope guides also have both editions. Use the guides from the same source
 or selected release as the binaries. The [contribution policy](CONTRIBUTING.md#documentation)
 defines ownership and how to preserve maintained contracts when reorganizing.
 
@@ -96,17 +107,12 @@ Memory is faulted in by page; disk data is read by block. Data that is never tou
 
 Builds use environment-provided Go and inherit its `GOROOT` and `GOTOOLCHAIN` selection. Release automation requires a working `gh` with `api --slurp` support on `PATH`; the project does not install, replace, or authenticate these environment tools against fixed binary digests. Rust builds use the environment's `cargo`, `rustc`, and target linker, without requiring rustup management.
 
-CI selects a verified immutable Workbench image once for each native architecture.
-Release builds, ordinary tests and packaging use build mode with an ordinary UID
-on native x86_64 and aarch64 runners. The complete
-`bash scripts/ci-source-checks.sh` gate runs in Workbench system mode, retaining
-the source tests, race detector, vet and real mount-namespace ENOSPC checks.
-The gate requires the actual namespace and mount capabilities used by those tests.
-`KUASAR_BUILD_JOBS` bounds build concurrency; source, scratch, Cargo and native
-cache directories belong to the invocation. Product E2E still consumes exact
-prebuilt artifacts. Publishing credentials stay in the Actions orchestration
-steps; the publisher executes the trusted workflow revision's archive parser
-compiled in Workbench through `RELEASE_ARCHIVE_VALIDATOR`.
+Use [Workbench](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/workbench/README.md)
+for the maintained build environment. `KUASAR_BUILD_JOBS` bounds build concurrency.
+Source checks, explicit `TestRace` cases and product E2E have distinct execution
+requirements; see [Contributing](CONTRIBUTING.md) and the
+[central CI contract](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/docs/ci.md).
+The documentation lane checks documents and links without product builds or E2E.
 
 ```bash
 make build                      # sandbox-ctl and patched cloud-hypervisor
@@ -137,6 +143,10 @@ Requirements:
 - KVM and the required kernel interfaces for MicroVM E2E;
 - `sandbox-runtime.bundle` and VMLinux from `guest-runtime`;
 - the patched Cloud Hypervisor built by `sandboxer/native-deps`.
+
+The VMM, kernel and workload architecture must match the host. External guest RAM
+also requires 4 KiB host pages; `getconf PAGESIZE` must report `4096`. See the
+[VMM prerequisites](docs/vmm.md#prerequisites) for binary selection and host checks.
 
 Unit and static checks do not prove that privileged KVM, TAP, cgroup, vhost, or restore paths have been exercised. A skipped privileged suite must not be presented as a completed integration validation.
 

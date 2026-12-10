@@ -8,6 +8,11 @@ prepare inputs, create a base runtime, launch a workload, execute or capture it,
 and close it. It owns operation/state preconditions and coordination across the
 guest, VMM, memory, disks and resource controller.
 
+A **Sandbox E** carries the workload configuration and disk graph for a cold
+start. A **Snapshot S** carries memory and VMM execution state and references its
+Sandbox E. Use E to start fresh processes and S to resume captured processes;
+the [artifact model](artifacts.md#artifact-model) defines their formats.
+
 For a first standalone run, use the matching published sandboxer, Runtime and
 Kernel from a selected aggregate release. Prepare a flattened workload image with
 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/using-guest-runtime.md),
@@ -21,7 +26,8 @@ snapshot as an independent instance. There is no separate live-fork CLI or SDK;
 | Task or boundary | Read here |
 | --- | --- |
 | Embed `StartRuntime`, `Launch`, `Start`, `Restore` and ownership | [Runtime SDK](#runtime-sdk) |
-| Run, execute, snapshot, live export | [Run](#run), [exec](#exec), [snapshot](#snapshot), [export](#export) |
+| Choose a CLI command and its result | [Operation map](#operations) |
+| Run, execute, capture, restore or shut down | [Run](#run), [exec](#exec), [snapshot](#snapshot), [export](#export), [restore](#restore), [shutdown](#shutdown) |
 | Cross-resource capture and host control socket | [Capture barrier](#capture-barrier), [control protocol](#control-protocol) |
 | Offline assembly, reset, inspection and publication | [Artifacts](artifacts.md) |
 | Disk checkpoint list/delete/GC and `Disk` APIs | [Block storage](block-storage.md#checkpoints) |
@@ -30,6 +36,35 @@ snapshot as an independent instance. There is no separate live-fork CLI or SDK;
 Use the guides and matching artifacts from the same selected platform release.
 The reader rejects the legacy `snapshot.cfg` disk-graph schema; there is no dual
 reader, automatic migration or arbitrary cross-version restore guarantee. See [artifact compatibility](artifacts.md#compatibility).
+
+<a id="operations"></a>
+
+## Operation map
+
+Use the command for the state you have and follow its owning contract:
+
+| Command | Input and result | Reference |
+| --- | --- | --- |
+| `--version` | Installed executable → version and Git identity | `sandbox-ctl --version` |
+| `run`, `run --from`, `run --restore` | Host config, E or S → one foreground runtime | [Run](#run), [restore](#restore) |
+| `exec` | Running workload → guest command output and exit status | [Exec](#exec) |
+| `shutdown` | Exact running SandboxID + RunID → completed systemd shutdown | [Shutdown](#shutdown) |
+| `snapshot` | Running workload → local E + S | [Snapshot](#snapshot) |
+| `export` | Running or retained ended disks → local E or one DiskV1 | [Export](#export) |
+| `checkpoint create` | Checkpoint-enabled runtime → retained local capture | [Checkpoints](block-storage.md#checkpoints), [memory saving](#checkpoint-memory-save) |
+| `checkpoint list/delete/gc` | Local checkpoint owner → version inventory or cleanup | [Block storage](block-storage.md#checkpoints) |
+| `disk list/bind` | Running disk table / declared slot → inventory / bound disk | [Disk commands](configuration.md#disk-commands) |
+| `publish --from` | Flattened image + configuration → runnable E | [Assembly](artifacts.md#assemble) |
+| `publish`, `upload-snapshot` | Frozen E/S/Disk/checkpoint → published references | [Publication](artifacts.md#publish) |
+| `reset` | Exact retained run → cold E from its current disks | [Offline reset](artifacts.md#offline-reset) |
+| `usage` | Running or saved usage → lossless JSON | [Resources](resources.md#usage-cli) |
+| `config` | Authoring template or YAML overlays → normalized YAML | [Configuration](configuration.md#render-config) |
+| `info` | E or S → decoded artifact configuration | [Inspection](artifacts.md#inspect) |
+
+`upload-snapshot` is a compatibility alias for `publish`. Restore uses
+`run --restore`; there are no standalone `restore`, `pause`, `resume` or `stats`
+subcommands. Running capture retires the source by default; choose `--resume`
+when the source must continue. A memory checkpoint always retires its source.
 
 <a id="standalone-workflow"></a>
 
@@ -161,28 +196,6 @@ reconstructs an existing application directly and returns the same public owner
 type; it does not invoke a new cold Launch. `Wait(ctx)` only waits, while `Close`
 reclaims resources and joins the retained exit result. The detailed source,
 context, descriptor and callback ownership contract follows below.
-
-<a id="operations"></a>
-
-## Operation map
-
-Read commands with the state or capability they operate on:
-
-| Command | Reference |
-| --- | --- |
-| `run` | [runtime](runtime.md#run) |
-| `exec` | [runtime](runtime.md#exec) |
-| `snapshot` | [runtime](runtime.md#snapshot) |
-| `export (live)` | [runtime](runtime.md#export) |
-| `publish --from` | [artifacts](artifacts.md#assemble) |
-| `reset` | [artifacts](artifacts.md#offline-reset) |
-| `checkpoint list/delete/gc` | [block-storage](block-storage.md#checkpoints) |
-| `usage` | [resources](resources.md#usage-cli) |
-| `config` | [configuration](configuration.md#render-config) |
-| `info` | [artifacts](artifacts.md#inspect) |
-| `publish / upload-snapshot` | [artifacts](artifacts.md#publish) |
-
-`upload-snapshot` is a compatibility alias for `publish`. Restore uses `run --restore`; there are no standalone `restore`, `pause`, `resume` or `stats` subcommands.
 
 <a id="runtime-sdk"></a>
 
@@ -367,53 +380,8 @@ SIGINT and retains second-signal escalation. It also supplies SIGWINCH through
 signals. Cleanup cancels and joins idle input pumps without closing inherited
 stdin. An input descriptor has one consumer while bridged.
 
-`Runtime.Shutdown(ctx)` requests normal Guest shutdown and waits for the retained
-exit result. Acceptance closes new workload-operation admission. Duplicate calls
-share the first accepted deadline; caller cancellation stops that wait without
-undoing the owner operation. ACK/EOF never substitutes for actual VMM reaping.
-A freezing or committed frozen capture is rejected, so cleanup can destroy it
-without implicitly thawing it.
-
-For an active systemd environment, the Guest reports the completed environment
-PID 1 Wait separately from the primary process. The owner records that terminal
-fact before acknowledging it, including after S restore. An environment failure
-remains a failed `ExitResult` even if CH subsequently exits with code zero. A
-missing terminal fact is an observation error for natural exit and normal
-`Shutdown`; the shutdown request alone cannot prove the manager's result.
-Physical `Close` and committed capture-source retirement do not require Guest
-execution or a final report, and do not erase an already reported failure. A
-normal PID-namespace reboot may retain a real signal in the diagnostic fact;
-the observed environment outcome determines success, not a fabricated primary
-exit code.
-
-The owner uses the existing effective Guest stop grace G (positive wire seconds,
-otherwise 10 seconds) and internal F = 5 seconds: Guest stop gets G + F, then the
-VMM fence completes by G + 2F. A shorter caller deadline narrows both stages.
-The VMM timer starts before memory.high preparation or API calls, and a second
-signal still escalates immediately. A forced retirement returns an error; an
-unreaped process is never reported as released.
-
-Normal Guest `Shutdown` is used only for an active systemd environment.
-Direct mode preserves its existing StopUnit/physical fence; attempting the
-normal Guest shutdown API on direct returns unsupported without changing the
-running environment. The host-local API
-`ctl.Shutdown(ctx, socket, ctl.ShutdownTarget{SandboxID, RunID})`
-requires the exact execution generation. `Runtime.RunID()` exposes it; a CLI run
-logs it and generates a fresh value if `--run-id` is omitted. This identity alone
-does not enable disk retention. For example:
-
-```bash
-sandbox-ctl shutdown --sandbox-id demo --run-id RUN_ID --path-id demo
-```
-
-`--timeout` optionally narrows the owner's budget. Connect, request write and
-`shutdown_accepted` share a five-second bound. The accepted frame carries the
-first owner's absolute same-host monotonic deadline; the client waits only until
-that deadline or its own earlier deadline for `shutdown_done`. A silent or older
-owner returns a bounded transport/unsupported error. Loss of the accepted frame
-or caller disconnect does not cancel an accepted stop. Final response writers
-are detached before the owner begins, so fast cleanup neither closes their
-connection early nor waits on a shutdown waiter.
+Use [`Runtime.Shutdown` or `sandbox-ctl shutdown`](#shutdown) for normal Guest
+shutdown of a systemd environment; `Close` remains the physical cleanup API.
 
 Live `Exec`, `Snapshot`, `Export` and `Stats` call the owner directly. Exec returns
 a caller-owned guest MUX connection and its negotiated stdio spec. Capture uses
@@ -521,6 +489,116 @@ PathID must be a nonempty, safe, single path component: neither `.` nor `..`, an
 
 Run's stdio, TTY, console, `--ready-fd`, connect forwarding, and resource parameters retain the same host control semantics in all three modes. Memory restore does not resend the cold launch specification.
 
+<a id="run-control"></a>
+
+### Process ownership, terminal I/O and readiness
+
+`run` stays in the foreground and owns the VM until exit and cleanup finish.
+Use a process supervisor for unattended execution. `--run-root` defaults to
+`SANDBOX_RUN_ROOT` or `/run/sandbox`; `--base-root` defaults to `SANDBOX_BASE_ROOT`
+or `/var/lib/sandbox`. Use the same run root and PathID in later local commands.
+`--ch-binary` selects an explicit VMM; otherwise lookup uses `SANDBOX_CH_PATH`,
+the sandbox-ctl executable directory, then `PATH`.
+
+| Option | Effect |
+| --- | --- |
+| `--tty` / `--tty=false` | Force a terminal or pipe mode. Without either, both stdin and stdout being terminals selects TTY, unless explicit pipe options select pipe mode. Forced TTY requires both terminals and rejects pipe options. |
+| `--stdin`, `--stdin-from FILE` | Enable guest stdin; pipe mode otherwise supplies `/dev/null`. A file implies enabled stdin. |
+| `--stdout`, `--stderr` | Pipe-mode streams default to enabled; an explicit `false` discards that stream. |
+| `--stdout-to TARGET`, `--stderr-to TARGET` | Send the guest stream to a file or its own journal target; conflicts with disabling that stream. |
+| `--console off\|default\|file=PATH\|journald=TAG` | Guest kernel console; default uses host stderr. |
+| `--log-to default\|journald=TAG` | Component diagnostics; default uses host stderr. See [output destinations](configuration.md#journal-output-targets) for structured fields and failure behavior. |
+| `--ready-fd N` | Transfer an inherited writable descriptor `N >= 3` to the CLI for startup events; it closes after `ready`, delivery failure or cleanup. |
+| `--stats-interval DURATION`, `--stats-json FILE` | Periodic lazy-I/O diagnostic logs (default `30s`, zero disables) and an optional backend/UFFD report at exit. Usage accounting has its [own command and enablement](resources.md#usage-cli). |
+| `--ping-fatal-threshold N` | End the VM after N consecutive failed health pings; default zero disables this threshold. Pair it with a bounded `timeouts.ping` when a stalled reply must count as failure. |
+
+Explicit flags override `SANDBOX_STATS_INTERVAL` and
+`SANDBOX_PING_FATAL_THRESHOLD`; when neither flag nor environment value is set,
+the defaults are `30s` and `0`, respectively.
+
+For repeatable scripts, choose `--tty=false` and direct the streams explicitly.
+The same terminal/pipe options apply to `exec`; console and component run logging
+remain owned by `run`. An explicit `--stdin=false` conflicts with
+`--stdin-from`, just as disabled output conflicts with its destination.
+
+The readiness descriptor emits `control_ready\n`, then `ready\n`, then EOF.
+`control_ready` makes the host control socket available; wait for `ready` before
+workload operations. EOF before `ready` is incomplete startup notification. The
+ready event confirms runtime startup barriers, not application-level health or a
+new process invocation on restore. The owning `run` process continues after EOF.
+
+Repeat `--connect LOCAL:TARGET` to expose a host-local Unix listener whose
+connections make the Guest dial TARGET. LOCAL is a new socket path or an inherited
+already-listening `fd=N`; TARGET is `host:port`, `/absolute/socket` or `@abstract`.
+`LOCAL::TARGET` selects guest-accept mode. A path must be unused. These streams
+use vsock/MUX and do not configure TAP routing or virtio-net QoS; see
+[forward session semantics](guest-abi.md#forward-sessions).
+
+Live references require `run --enable-checkpoint` and matching repeatable
+`--live-from [name=]uds:/path|tcp:host:port|fd:N` inputs. The source provider must
+remain available until the receiver has saved the selected content locally;
+follow the [Live publication workflow](artifacts.md#live-publish).
+
+<a id="shutdown"></a>
+
+## `sandbox-ctl shutdown`
+
+Use this operation to stop an active systemd environment and wait for its VM to
+exit. Obtain the exact RunID from that `run` invocation's log, or provide a unique
+`run --run-id` when starting it. PathID selects the socket; SandboxID and RunID
+are both checked by the owner. A stale RunID cannot stop a successor instance.
+The command prints no success payload and exits with code 0 after successful
+retirement; errors go to stderr with a nonzero status.
+
+`Runtime.Shutdown(ctx)` requests normal Guest shutdown and waits for the retained
+exit result. Acceptance closes new workload-operation admission. Duplicate calls
+share the first accepted deadline; caller cancellation stops that wait without
+undoing the owner operation. ACK/EOF never substitutes for actual VMM reaping.
+A freezing or committed frozen capture is rejected, so cleanup can destroy it
+without implicitly thawing it.
+
+For an active systemd environment, the Guest reports the completed environment
+PID 1 Wait separately from the primary process. The owner records that terminal
+fact before acknowledging it, including after S restore. An environment failure
+remains a failed `ExitResult` even if CH subsequently exits with code zero. A
+missing terminal fact is an observation error for natural exit and normal
+`Shutdown`; the shutdown request alone cannot prove the manager's result.
+Physical `Close` and committed capture-source retirement do not require Guest
+execution or a final report, and do not erase an already reported failure. A
+normal PID-namespace reboot may retain a real signal in the diagnostic fact;
+the observed environment outcome determines success, not a fabricated primary
+exit code.
+
+The owner uses the existing effective Guest stop grace G (positive wire seconds,
+otherwise 10 seconds) and internal F = 5 seconds: Guest stop gets G + F, then the
+VMM fence completes by G + 2F. A shorter caller deadline narrows both stages.
+The VMM timer starts before memory.high preparation or API calls, and a second
+signal still escalates immediately. A forced retirement returns an error; an
+unreaped process is never reported as released.
+
+Normal Guest `Shutdown` is used only for an active systemd environment.
+Direct mode preserves its existing StopUnit/physical fence; attempting the
+normal Guest shutdown API on direct returns unsupported without changing the
+running environment. The host-local API
+`ctl.Shutdown(ctx, socket, ctl.ShutdownTarget{SandboxID, RunID})`
+requires the exact execution generation. `Runtime.RunID()` exposes it; a CLI run
+logs it and generates a fresh value if `--run-id` is omitted. This identity alone
+does not enable disk retention. For example:
+
+```bash
+sandbox-ctl shutdown --sandbox-id demo --run-id RUN_ID --path-id demo
+```
+
+`--timeout` is a Go duration, for example `--timeout 30s`; zero uses the owner's
+bound and a positive value can only shorten it. Connect, request write and
+`shutdown_accepted` share a five-second bound. The accepted frame carries the
+first owner's absolute same-host monotonic deadline; the client waits only until
+that deadline or its own earlier deadline for `shutdown_done`. A silent or older
+owner returns a bounded transport/unsupported error. Loss of the accepted frame
+or caller disconnect does not cancel an accepted stop. Final response writers
+are detached before the owner begins, so fast cleanup neither closes their
+connection early nor waits on a shutdown waiter.
+
 <a id="restore"></a>
 
 ## Memory restore data flow
@@ -554,9 +632,8 @@ version's structured VM-not-created response and a not-yet-listening socket are
 pending conditions. `timeouts.api_ready` bounds that entire barrier, including
 a connected but stalled response. `timeouts.ch_api` independently bounds the
 subsequent resume response, and `timeouts.restore` bounds the guest restore ACK
-and MUX establishment. This completes the restore-readiness correctness part of
-#72; eliminating the resume round trip remains a future optimization and would
-require a compatible Cloud Hypervisor version.
+and MUX establishment. A connected API socket alone is therefore insufficient
+to authorize `/vm.resume`.
 
 Restore does not:
 
@@ -657,6 +734,21 @@ After an explicit cold start or cold start from E, the memory-parent list is emp
 sandbox-ctl exec --path-id a --run-root /run/sandbox/builds/build-01 -- /bin/sh -c 'id'
 ```
 
+Use `--cwd` for the guest working directory, repeat `--env KEY=VALUE` for
+command environment entries, and use `--user` for a guest user name or
+`uid[:gid]`; omitted user selects root and omitted cwd selects the guest root.
+For example, when the workload contains `/bin/sh` and user 1000:
+
+```bash
+sandbox-ctl exec --path-id demo-1 --tty=false --user 1000:1000 \
+  --cwd /workspace --env MODE=check -- /bin/sh -c 'id; pwd'
+```
+
+The guest command follows `--`; flags after it belong to that command. Exec
+returns its exit status (128 + signal number for a signal termination), subject
+to the output/transport failure rules below. [Terminal and stream options](#run-control)
+apply independently to this exec session.
+
 Local exec may use only `--path-id`. Supplying both `--sandbox-id build-01-phase-a --path-id a` still dials only `RunRoot/a/ctl.sock`; the request gains neither a SandboxID nor a consistency check. Without PathID it continues to use `RunRoot/SandboxID/ctl.sock`.
 
 Exec creates a sibling process through the current ctl/MUX. The export/snapshot quiesce gate atomically prevents new exec/forward sessions from entering the unstable window, and closes and joins already admitted sessions. In-flight execs are terminated and do not automatically rerun after `--resume`. After thaw, enrolled applications finish their resume handlers on the source, or their restore handlers in each restored VM. The guest then reopens exec, forwarding, plugins, and app restart before acknowledging the host. See the [Guest lifecycle contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#lifecycle-hooks). The host can publish readiness after ACK and its MUX setup without exposing a still-quiescing exec gate. Guest memory reports resume only after ACK and guest MUX setup. Failed thaw sends no ACK; failed ACK does not undo an already completed thaw, and the existing host recovery/terminal-cleanup path remains responsible. Guest `attach` is an idempotent recovery operation. The host immediately retries once when the request/ACK boundary is ambiguous; lifecycle-context cancellation controls the entire dial/ACK sequence.
@@ -684,10 +776,20 @@ Before request admission succeeds, the caller must not dial the backend or trigg
 
 ## `sandbox-ctl snapshot`
 
-`snapshot` captures ordinary local E+S from a running sandbox and requires `--output`. Defaults are `--resume=false`, `--mode=local`, `--merge-ref=true`, `--drop-caches=false` and `--timeout=0`. Explicit `--resume=true` resumes the original run only after frozen-source reads finish. Ordinary capture creates no checkpoint versions, including on a versioned backend.
+`snapshot` captures ordinary local E+S from a running sandbox and requires
+`--output`. A successful capture **retires the source runtime by default**. Set
+`--resume` to continue that same run after frozen-source reads finish. Other
+defaults are `--mode=local`, `--merge-ref=true`, `--drop-caches=false` and
+`--timeout=0`. Capture timeout is an integer number of seconds, for example
+`--timeout 30`; zero leaves the client wait unbounded. Ordinary capture creates
+no checkpoint versions, including on a versioned backend.
+
+This example uses Python 3 to extract the returned S reference before publishing
+the capture to the configured Manifest store:
 
 ```bash
-sandbox-ctl snapshot --path-id a --output /artifacts/capture --json
+sandbox-ctl snapshot --path-id a --output /artifacts/capture --json > capture-result.json
+SNAPSHOT_REF=$(python3 -c 'import json; print(json.load(open("capture-result.json"))["snapshotRef"])')
 sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.yaml --json "$SNAPSHOT_REF"
 ```
 
@@ -820,7 +922,14 @@ sandbox-ctl export --path-id a --disk work --output /artifacts/disk --json
 sandbox-ctl export --state-dir /var/lib/sandbox/a/checkpoint --run-id RUN_ID --output /artifacts/ended --json
 ```
 
-Defaults are `mode=local` and `resume=false`. Ordinary output requires a directory and creates no named versions. Single-disk JSON is the complete DiskV1, up to 1 MiB, returned through a result-file locator without enlarging ordinary control frames.
+Defaults are `mode=local` and `resume=false`. A successful running export,
+including `--disk`, **retires the whole source runtime** unless `--resume` is
+set. Ordinary output requires a directory and creates no named versions.
+Whole-machine `--json` reports `sandboxRef` and `removedRefs`; single-disk output
+is the complete DiskV1 JSON even without `--json`, up to 1 MiB, returned through
+a result-file locator without enlarging ordinary control frames. See the
+[output shapes and reference report](artifacts.md#publication-report) before
+passing a result to another command. Capture timeout uses integer seconds.
 
 Ended export reads the exact retained run after its owner releases the directory lock. Both `state-dir` and `run-id` are required; running-instance selectors, resume and wait options are invalid. Ordinary and versioned retained DIFFs are supported. It never starts a VM, calls Reset, creates versions, or substitutes a template or old checkpoint. Complete E preserves the disk table and empty slots; single-disk capture reads only its selected dependencies.
 
@@ -1027,7 +1136,9 @@ snapshots and EOF/Pause/Stop barriers. These are protocol/subprocess evidence,
 not real Guest kernel or trusted CI acceptance.
 
 
-Run `go test ./...` and `go test -race ./...`. The SDK regressions in
+Run ordinary tests with `go test ./... -skip=^TestRace`; use the
+[explicit race-case selector](../CONTRIBUTING.md#explicit-race-cases) for marked
+concurrency tests. The SDK regressions in
 [`runtime_sdk_test.go`](../pkg/sandbox/runtime_sdk_test.go) use real child processes
 and Unix sockets to check ownership, base/launch gates, cancellation, concurrent
 Close, retained Wait, failed launch/stdio, late artifact reads, and disk payload
@@ -1139,7 +1250,7 @@ Lazy process Fetcher initialization, referenced Bundle resolution and Bundle Chu
 
 The healthy retry helper allocates no timer and starts no goroutine. A failed synchronous read owns one reusable timer and its existing request/buffer. Backoff is bounded per wait, while the operation may remain pending indefinitely. Connection capacity includes idle, borrowed and dialing connections; bounded maintenance workers cannot grow with outage duration. Validation covers healthy-path allocation/latency comparisons and outage resource checks; these do not constitute a separate performance certification.
 
-The backend marker contract remains in [Accelerator read errors](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/artifacts.md#read-errors-random-access-and-recovery); see also the original [proposal and acceptance checklist](https://github.com/kuasar-sandbox/sandboxer/issues/225).
+The backend marker contract remains in [Accelerator read errors](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/artifacts.md#read-errors-random-access-and-recovery).
 
 <a id="outage-diagnosis"></a>
 

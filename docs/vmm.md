@@ -16,6 +16,47 @@ tracking; they do not promise arbitrary upstream-version snapshot compatibility.
 
 The current series targets Cloud Hypervisor **v51.1** and retains the Host Linux **5.10** baseline. Patches 0001–0008 supply external RAM/UFFD, vsock and lifecycle barriers; 0009 preserves ARM registers; 0010/0011 backport restore-order/seccomp fixes; 0012 adds cumulative checkpoint-memory changes; 0013 synchronizes vhost-user block capacity; 0014 releases TAP queues from a paused VM before terminal exit. Most other VMM paths use upstream behavior.
 
+<a id="prerequisites"></a>
+
+## Select a compatible VMM
+
+Use the patched `cloud-hypervisor` from the same selected platform release as
+`sandbox-ctl`, the guest runtime and kernel. An upstream binary reporting
+`v51.1` alone does not establish that the required patches are present.
+For a source build, use the complete series and the
+[native build workflow](../native-deps/README.md#2-build).
+
+Check the host before starting a VM:
+
+```bash
+uname -m
+getconf PAGESIZE
+test -r /dev/kvm && test -w /dev/kvm
+sandbox-ctl --version
+```
+
+Choose matching x86_64 or aarch64 VMM, kernel and workload artifacts.
+`getconf PAGESIZE` must return `4096` for the external-RAM configuration.
+The runtime needs usable KVM, shmem userfaultfd features and the privileges of
+the selected cgroup/network configuration. KVM device access is an initial
+check; it does not exercise UFFD, TAP or cgroup setup. See
+[memory protection requirements](memory.md#uffd-registration) and the
+[standalone workflow](runtime.md#standalone-workflow).
+
+The CLI resolves the VMM in this order: explicit `run --ch-binary`,
+`SANDBOX_CH_PATH`, a `cloud-hypervisor` beside the running `sandbox-ctl`, then
+`PATH`. Query the selected binary's `--version` directly; a `cloud-hypervisor`
+found by the shell can differ from the adjacent copy used by sandbox-ctl.
+Restore also requires a compatible saved CPU/device state and matching runtime
+identity; see [artifact compatibility](artifacts.md#compatibility).
+
+| Task | Section |
+| --- | --- |
+| Check architecture and device layout | [Boot protocols](#boot-protocols), [device model](#device-model) |
+| Understand the host/VMM handoff | [Behavior](#behavior), [activation](#activation) |
+| Change or port a patch | [Maintenance](#maintenance), [patch contracts](#patches) |
+| Diagnose start, capture or restore failures | [Failure diagnosis](#diagnosis) |
+
 <a id="patch-purpose"></a>
 
 ## Why patches are required
@@ -56,38 +97,34 @@ Patch 0004 may skip redundant inode punching, never the required REMOVE ([0004 �
 
 ## Patch scope and future evolution
 
-Each patch owns a complete intent, its corrections and its tests. For 0001–0011,
-old numbers in this table refer to the original twelve-patch series restored by #377. The
-first eleven patches retain the #379 maintenance scope. Patch 0012 owns the
-complete cumulative memory log; UFFD adoption retains the original ACK.
+Each patch owns one complete capability, its corrections and its tests. Apply
+the complete series for production use. The first eleven patches define the
+working-set capture compatibility baseline; 0012 adds the cumulative memory
+ledger while retaining the UFFD adoption ACK. Block capacity and terminal TAP
+release remain separate capabilities in 0013 and 0014.
 
-The former capacity patches 0013 and 0014 are combined as 0013; the former TAP
-release patch 0015 is renumbered to 0014. This organization preserves the applied
-source and the formal first-eleven-patch compatibility baseline.
+| Patch | Purpose and scope | Future maintenance and removal condition |
+| --- | --- | --- |
+| 0001 | Inherited RAM fd adoption, mapping and ownership | Project-maintained. Discuss a generic external-RAM interface upstream; replace only after a released equivalent passes integration. |
+| 0002 | Delegate externally owned RAM snapshot contents | Project-maintained with 0001. An upstream proposal must preserve the external owner's save/restore responsibility; retain the existing virtio-mem scope. |
+| 0003 | Complete legacy in-process MISSING UFFD handoff, configuration and permissions | Project-maintained protocol. Track upstream external paging interfaces; any migration must preserve peer compatibility and ownership. |
+| 0004 | Notify logical release before sparse physical reclaim; errors and real UFFD tests | Maintain the project optimization. Any upstream sparse-reclaim proposal must preserve REMOVE semantics; this is not an upstream bug caused by unmodified CH. |
+| 0005 | Persist vsock local-port allocation cursor | Submit the restored-port collision fix and its reproducer upstream. Remove after adopting and validating an equivalent released fix. |
+| 0006 | Stage vsock reset, persist acknowledgement and gate restored RX | Propose reset timing and lazy-restore semantics upstream separately from port allocation. Maintain until accepted, released and validated. |
+| 0007 | vCPU lifecycle kick, request-specific ACK, timeout and recovery | Upstream bugfix candidate with lost-kick and repeated-lifecycle reproducers. Prefer an equivalent upstream fix after verification. |
+| 0008 | Device-worker pause publication and resume acknowledgement | Independent upstream synchronization fix candidate. Remove only after worker quiescence and resume-barrier regressions pass with the replacement. |
+| 0009 | Complete ARM SVE/FPSIMD/FP-control snapshot state | SVE is already upstream; submit only the remaining FPCR/FPSR correction and native tests. Retire backported portions when the selected release covers each part. |
+| 0010 | Restore clock, then devices, then vCPUs | Temporary upstream backport. Remove when the pinned release includes the fix and restore-order validation passes. |
+| 0011 | Restricted HTTP allocator reads and mapping growth, with real BPF tests | Temporary upstream backport. Remove after equivalent permissions and positive/negative filter tests pass on the selected release. |
+| 0012 | Lifetime CPU/CH dirty ledger, raw writers, initialization, cumulative API and tests | Maintain the fixed-baseline API locally while discussing an upstream interface. Align raw writers with upstream 3777ba8d; retire equivalent portions only after source and integration verification. |
+| 0013 | Vhost-user block capacity notifications, zero-capacity refresh and device snapshot state | Maintain as one block-device capability. Replace only when the selected upstream implementation preserves notification and read/snapshot refresh, generation consistency and the guest-kernel contract. |
+| 0014 | Release TAP queues from a paused terminal VM | Maintain the terminal API independently of resumable worker barriers. Retire after an equivalent upstream mechanism and its host caller are integrated and verified. |
 
-| Patch | Purpose and scope | Origin | Future maintenance and removal condition |
-| --- | --- | --- | --- |
-| 0001 | Inherited RAM fd adoption, mapping and ownership | Old 0001, without unused UFFD configuration | Project-maintained. Discuss a generic external-RAM interface upstream; replace only after a released equivalent passes integration. |
-| 0002 | Delegate externally owned RAM snapshot contents | Old 0002 | Project-maintained with 0001. An upstream proposal must preserve the external owner's save/restore responsibility; retain the existing virtio-mem scope. |
-| 0003 | Complete legacy in-process MISSING UFFD handoff, configuration and permissions | Old 0003 plus the socket configuration from 0001 | Project-maintained protocol. Track upstream external paging interfaces; any migration must preserve peer compatibility and ownership. |
-| 0004 | Notify logical release before sparse physical reclaim; errors and real UFFD tests | Old 0004, corrected in place for #378 | Maintain the project optimization. Any upstream sparse-reclaim proposal must preserve REMOVE semantics; this is not an upstream bug caused by unmodified CH. |
-| 0005 | Persist vsock local-port allocation cursor | Old 0005 | Submit the restored-port collision fix and its reproducer upstream. Remove after adopting and validating an equivalent released fix. |
-| 0006 | Stage vsock reset, persist acknowledgement and gate restored RX | Old 0006 | Propose reset timing and lazy-restore semantics upstream separately from port allocation. Maintain until accepted, released and validated. |
-| 0007 | vCPU lifecycle kick, request-specific ACK, timeout and recovery | CPU half of old 0007 | Upstream bugfix candidate with lost-kick and repeated-lifecycle reproducers. Prefer an equivalent upstream fix after verification. |
-| 0008 | Device-worker pause publication and resume acknowledgement | Worker half of old 0007 | Independent upstream synchronization fix candidate. Remove only after worker quiescence and resume-barrier regressions pass with the replacement. |
-| 0009 | Complete ARM SVE/FPSIMD/FP-control snapshot state | Old 0008–0011 combined | SVE is already upstream; submit only the remaining FPCR/FPSR correction and native tests. Retire backported portions when the selected release covers each part. |
-| 0010 | Restore clock, then devices, then vCPUs | Old 0012 | Temporary upstream backport. Remove when the pinned release includes the fix and restore-order validation passes. |
-| 0011 | Restricted HTTP allocator reads and mapping growth, with real BPF tests | Upstream seccomp fixes adapted to v51.1 | Temporary upstream backport. Remove after equivalent permissions and positive/negative filter tests pass on the selected release. |
-| 0012 | Lifetime CPU/CH dirty ledger, raw writers, initialization, cumulative API and tests | Dirty-only parts of withdrawn #375, adapted to #379 | Maintain the fixed-baseline API locally while discussing an upstream interface. Align raw writers with upstream 3777ba8d; retire equivalent portions only after source and integration verification. |
-| 0013 | Vhost-user block capacity notifications, zero-capacity refresh and device snapshot state | Capacity patches from [#447](https://github.com/kuasar-sandbox/sandboxer/pull/447) and [#451](https://github.com/kuasar-sandbox/sandboxer/pull/451), combined | Maintain as one block-device capability. Replace only when the selected upstream implementation preserves notification and read/snapshot refresh, generation consistency and the guest-kernel contract. |
-| 0014 | Release TAP queues from a paused terminal VM | Former 0015, renumbered without code changes | Maintain the terminal API independently of resumable worker barriers. Retire after an equivalent upstream mechanism and its host caller are integrated and verified. |
-
-The upstream audit is pinned to
-[`0674238bb`](https://github.com/cloud-hypervisor/cloud-hypervisor/commit/0674238bb09082dfe55a4d3215eebf35ee0f5bb1)
-(2026-10-29); planned submissions above are not claims of upstream acceptance.
-Patch numbering is not a binary compatibility identifier. Record the upstream
-source, complete patch hashes and resulting build identity; the original legacy
-CH used by #374 remains a frozen, distinct artifact.
+Patch numbers identify responsibilities, not binary compatibility. For an
+upgrade, compare the selected upstream source with each maintained patch and
+record the source revision, complete patch hashes and resulting binary identity.
+The removal conditions in the table require the replacement to preserve the actual
+contract; they do not imply that a planned upstream submission has been accepted.
 
 <a id="maintenance"></a>
 
@@ -99,9 +136,9 @@ CH used by #374 remains a frozen, distinct artifact.
   of accumulating fixup patches. Preserve original authorship, upstream links and
   sign-offs; do not attribute local additions to an upstream author.
 - Verify pure reorganization by comparing complete applied source trees. Record
-  intentional behavioral deltas separately. Earlier functional corrections cover
-  release notification/order, preservation of released zeros in capture, the ARM
-  SVE capability guard, and HTTP allocator seccomp permissions.
+  intentional behavioral deltas separately. Preserve release notification/order,
+  released zeros in capture, the ARM SVE capability guard and HTTP allocator
+  seccomp permissions during upgrades.
 
 - The repository-relative patch directory is
   `native-deps/deps/ch-patches/*.patch`, applied in numeric order.
@@ -571,7 +608,8 @@ is explicit Zero. Loaded+Hole covers a zero installation followed by CH's final
 punch. Capture does not reset state, including on failure. Snapshot layering and
 the existing carriers preserve Zero through capture and restore without refault
 or full-RAM prefilling. This requires no memory.dirty entry, new dirty API or
-history trimming; those remain in #374.
+history trimming; [0012](#patch-0012) defines the separate cumulative-change API
+and [Artifacts](artifacts.md#memory-dirty) defines `memory.dirty`.
 
 <a id="patch-0005"></a>
 
@@ -735,8 +773,9 @@ operation remains x86-specific; the device-before-vCPU ordering also applies
 on ARM. It changes no snapshot schema, Guest ABI or pinned upstream version.
 
 Apply the complete numbered series and rebuild the native VMM before validating
-this ordering. Patch content participates in the native build/cache identity;
-an existing binary without that identity is not validation of the backport.
+this ordering. Patch edits do not automatically invalidate the native file
+target; follow the [rebuild workflow](../native-deps/README.md#2-build) and
+validate the resulting binary from the selected source and complete patch set.
 Run repeated single-vCPU `sandbox.memory-budget` restores, pause/wake, and
 `snapshot.restore` with its current direct-I/O integrity assertions, followed
 by the ordinary full E2E selection. Retain the native architecture and product
@@ -801,20 +840,20 @@ logging; a complete 404 selects working-set compatibility. Other errors fail the
 capture. The result is fixed for that CH process; native logging never downgrades
 after an error. API data geometry/version validation remains mandatory.
 
-The compatibility baseline is v51.1 plus #379's 0001–0011, without 0012. It uses
+The compatibility baseline is v51.1 plus the maintained 0001–0011, without 0012. It uses
 the same lazy source and release-safe Data/Zero/Hole capture, with every explicit
-working-set byte conservatively dirty. Frozen pre-#379 0004 binaries still have
-the independently repaired release bug; 404 does not prove that fix is present.
-The withdrawn #375 version-ACK protocol is not a supported interface target.
+working-set byte conservatively dirty. A 404 establishes only the absence of the
+dirty-memory endpoint; a legacy binary must separately provide the logical
+release behavior in [0004](#patch-0004). UFFD adoption uses the existing
+`{"type":"ack"}` reply; a version-negotiating ACK is not supported.
 Restore validates the single ram0 shared, non-prefaulted, 4 KiB mapping, ordered
 contiguous memfd offsets and empty CH memory-ranges before starting CH. This
 retains the legacy offset-less report contract across GPA gaps on both CPUs.
 
 Keep all future corrections to this ledger and its tests in 0012. Release order
 belongs to 0004; HTTP allocator permissions belong to 0011. Generic raw-write
-corrections should follow upstream; the lifetime API remains project-maintained
-pending upstream interface agreement. Audit through upstream d1719ac8 found only
-unrelated migration timeout additions since ad5f3eea; CH stays pinned to v51.1.
+corrections should follow upstream; the lifetime API remains project-maintained.
+CH stays pinned to v51.1 until the complete replacement has been validated.
 
 Validation includes native KVM slot-failure/retry and migration-owner rejection,
 raw net/vsock writers, initialization, and the sandbox `snapshot.dirty-memory`
@@ -887,7 +926,8 @@ mechanism and a verified host call path.
 ## Build workflow
 
 `sandboxer/native-deps` builds the artifact from the pinned v51.1 tarball,
-`git am deps/ch-patches/*.patch`, and `cargo build --release --locked`.
+`git am deps/ch-patches/*.patch`, and `cargo rustc --release --locked` with a
+link map and Cargo build report for packaging.
 Its output is `native-deps/bin/<arch>/cloud-hypervisor`; running
 `make cloud-hypervisor` from the sandboxer root also copies it to
 `bin/<arch>/cloud-hypervisor`. Build duration depends on the toolchain, machine,
@@ -935,6 +975,22 @@ Block devices bind only logical Payload:
 - The ZIP tail is never exposed to vhost.
 
 CH stdin is fixed to `/dev/null`; sandbox-ctl bridges console output. The network provider is TAP or TapFD; portable topology records only NIC presence and interface name.
+
+<a id="diagnosis"></a>
+
+## Failure diagnosis
+
+| Symptom | Check and next action |
+| --- | --- |
+| VMM startup rejects `fd` or `uffd_socket` | Confirm the actual `--ch-binary`/environment/adjacent-binary selection and install the matching patched VMM. The upstream version string alone is insufficient. |
+| KVM or UFFD setup fails | Check host architecture, 4 KiB pages, KVM permissions and the UFFD feature/error reported in stderr or the configured journal. Fix the host prerequisites before retrying. |
+| Capture reports a dirty-memory error | A complete 404 selects the documented legacy path once; malformed responses, geometry errors and failures after native mode is selected fail capture. Read [0012](#patch-0012) before substituting a VMM. |
+| A restored guest loses old vsock connections | Snapshot deliberately stages a transport reset. Reconnect application sessions; see [0006](#patch-0006) and [Guest connection behavior](guest-abi.md#failures). |
+| A disk slot still shows zero capacity | Confirm the slot is bound with the [disk commands](configuration.md#disk-commands), then check both the VMM capacity support and the matching guest kernel described in [0013](#patch-0013). |
+| A VMM stops accepting calls after `vm.reset-tap` | The API starts terminal retirement. The owner must terminate that VMM; resume is unavailable after this operation. See [0014](#patch-0014). |
+
+Use the [runtime outage diagnosis](runtime.md#outage-diagnosis) for source-read,
+control-channel and workload failures; those failures can occur with a compatible VMM.
 
 <a id="related"></a>
 

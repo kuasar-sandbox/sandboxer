@@ -7,6 +7,26 @@ controls below operate at different boundaries: diffstore's thread I/O priority
 and the host block I/O attributed to a runner or builder service. They do not
 provide a minimum throughput or a latency guarantee.
 
+<a id="io-control-boundaries"></a>
+
+## Choose the control boundary
+
+| Goal | Control | What it measures |
+| --- | --- | --- |
+| Bound Guest disk request rate | [`resources.diff_cow` bandwidth/IOPS fields](configuration.md#diff-cow-policy) | Logical read/write requests admitted by sandboxer; aggregate and per-disk limits both apply. |
+| Bound pending dirty data | `max_dirty_size` and `max_dirty_size_per_disk` in the same policy | Dirty cache reservations, including in-flight writeback; this is a memory bound. |
+| Prefer diffstore's physical reads/writes during contention | [DIO priority](#dio-priority) | Temporary thread I/O priority, subject to the active block scheduler. |
+| Bound Host block traffic from a complete runner/build | [Parent-service I/O limits](#service-policy) | Host block I/O charged to the service and its descendants on the selected device. |
+
+Guest request limits do not cap every Host artifact write. For example, snapshot
+output and publication can produce additional Host I/O. Apply a parent-service
+limit when the goal is to protect the backing device from all attributed work,
+and verify the process and device membership below. Neither logical IOPS nor
+Host IOPS can be inferred from the other because caching, merging and writeback
+change the request stream.
+
+<a id="dio-priority"></a>
+
 ## Diffstore DIO priority
 
 The common diffstore positional read/write helper attempts best-effort class,
@@ -46,11 +66,19 @@ is never replayed just because priority management failed.
 * Moving an operation from a pinned vhost thread to the helper has a measurable
   handoff cost. Cache hits do not enter this syscall helper, but frequent small
   DIOs can be sensitive to that cost. Qualify the actual device and workload
-  before assuming an end-to-end improvement; see the measurements below.
+  before assuming an end-to-end improvement; use the [repeatable measurement](#measure-overhead) below.
+
+For a deployment that relies on BE-level differentiation, select and qualify a
+scheduler that implements it, such as BFQ, during Host provisioning. Verify kernel
+support and compare the actual mixed workload before rollout. An active scheduler
+that ignores BE levels cannot deliver this priority distinction merely because
+`ioprio_set` succeeds.
 
 The priority scope is limited to diffstore's common DIO read/write path. It does
 not permanently raise a complete vhost worker, pin one additional permanent
 thread per disk, or add a global I/O queue.
+
+<a id="backing-device"></a>
 
 ## Find the host backing device
 
@@ -64,8 +92,9 @@ stat -fc %T /sys/fs/cgroup
 cat /sys/fs/cgroup/cgroup.controllers
 ```
 
-Identify the device that actually provides the backing storage. The following
-example assumes that it has been verified as `/dev/nvme0n1`; replace it for the
+The cgroup filesystem should report `cgroup2fs`, and the relevant hierarchy must
+provide the `io` controller. Identify the device that actually provides the
+backing storage. The following example assumes that it has been verified as `/dev/nvme0n1`; replace it for the
 host being configured:
 
 ```sh
@@ -79,6 +108,8 @@ cat "/sys/class/block/$QOS_KNAME/queue/scheduler"
 device's scheduler. Verify the complete device mapping for dm, RAID, and other
 stacked storage; a guest device name or an unchecked filesystem-device lookup
 is not sufficient.
+
+<a id="service-policy"></a>
 
 ## Configure runner and builder parent services
 
@@ -158,6 +189,8 @@ The generated parent service contains sibling `ctl` and `vmm` cgroups.
 `vmm`. The parent service is the common boundary for both. Limiting only `vmm`
 omits diffstore I/O performed by `sandbox-ctl`.
 
+<a id="verify-enforcement"></a>
+
 ## Verify a running instance
 
 ```sh
@@ -175,6 +208,7 @@ systemctl show "$QOS_UNIT" \
   -p IOReadBandwidthMax -p IOWriteBandwidthMax \
   -p IOReadIOPSMax -p IOWriteIOPSMax
 QOS_CGROUP=$(systemctl show "$QOS_UNIT" -p ControlGroup --value)
+test -n "$QOS_CGROUP" && test "$QOS_CGROUP" != / || exit 1
 cat "/sys/fs/cgroup$QOS_CGROUP/io.max"
 cat "/sys/fs/cgroup$QOS_CGROUP/io.stat"
 cat "/sys/fs/cgroup$QOS_CGROUP/ctl/cgroup.procs"
@@ -193,49 +227,15 @@ xfs; simultaneous writes to one inode from multiple cgroups are not accurately
 attributed in all cases. Parent process membership alone does not establish
 ownership of every associated filesystem writeback.
 
-## Validation scope and measurements
+<a id="measure-overhead"></a>
 
-The 2026-11-19 native validation used Linux 6.6, Go 1.26.4, and an x86-64 host.
-Normal and race tests passed, including a real BE0 thread whose injected restore
-failure caused that thread to disappear from `/proc/self/task`. Setup failures
-preserved the actual I/O result, and RT-preservation branches were checked with
-injected states without changing a host thread to RT.
+## Measure priority overhead and enforcement
 
-Separate Go 1.26.4 retirement regressions force the helper onto both an ordinary
-thread and the initial thread. They check disappearance of the ordinary thread,
-retention without reuse of the parked initial thread, unchanged priority on 32
-simultaneously pinned probe threads, and a subsequent successful positional read.
-
-A private 64 MiB loop device, an ext4 filesystem, and a 16 MiB test file were
-created for short read-only device tests. BFQ was selected only on that loop;
-the shared backing device retained its original `none` scheduler. The loop's
-backing file was cached, so these figures describe this fast virtual-device
-test, not physical-disk performance or a production capacity recommendation.
-
-| 4 KiB read case | Bare pinned call | Priority helper with pinned caller |
-| --- | ---: | ---: |
-| `/dev/zero` syscall overhead | 0.416–0.418 µs | 13.10–13.16 µs |
-| Private BFQ loop, no competing reader | 10.47–11.53 µs | 23.47–23.61 µs; first sample 79.73 µs |
-| Private BFQ loop, BE4 background reader | 11.63–18.77 µs | 24.75–38.29 µs |
-
-The full DIO wrapper allocated 224 bytes in three allocations per promoted call
-in this benchmark. An already-BE0 caller avoided the handoff and measured
-10.81–11.18 µs on the idle loop. These results demonstrate meaningful helper cost
-and **no end-to-end speedup for this fast-loop workload**.
-
-A separate fixed-thread fio probe measured roughly equal 78.5k/78.5k IOPS for
-BE4/BE4 and 73.5k/16.1k for BE0/BE4 on the private BFQ loop. That confirms
-BE-level differentiation in that setup; it is not a guaranteed ratio and does
-not remove the helper cost measured above.
-
-A separate transient parent service imposed `8:0 rbps=2097152` on the unchanged
-backing device. Direct readers in sibling `ctl` and `vmm` groups achieved about
-1.047 and 1.060 MB/s over 5.007 seconds. Parent `io.stat` accounted for their
-combined 10,551,296 read bytes. The parent's subtree enabled only `cpu memory`,
-matching the relevant delegation boundary: its own IO limit still covered both
-children. The transient service, mount, and loop mapping were removed afterward.
-
-To repeat the opt-in, read-only DIO benchmark on an isolated prepared file:
+Priority promotion can add thread handoff and syscall overhead. Measure it on
+the selected Host and storage rather than assuming that BE0 improves throughput.
+The opt-in [direct-read benchmark](../pkg/diffstore/internal/directio/priority_bench_linux_test.go)
+requires an isolated existing file containing at least 4 KiB on a filesystem
+that supports O_DIRECT:
 
 ```sh
 SANDBOXER_DIO_BENCH_FILE=/absolute/path/to/an/isolated/data-file \
@@ -243,8 +243,35 @@ SANDBOXER_DIO_BENCH_FILE=/absolute/path/to/an/isolated/data-file \
   -bench '^BenchmarkIOPriorityDirectRead$' -benchtime=1000x -count=3
 ```
 
-The benchmark does not create files, change schedulers, or drop host caches.
-Real-device contention and latency must be qualified for the target deployment.
+The benchmark performs reads only. It does not create the test file, switch a
+scheduler, or drop Host caches. Its cases distinguish the relevant costs:
+
+| Case | Purpose |
+| --- | --- |
+| `plain_pinned` | Direct read with a pinned caller and no priority helper. |
+| `priority_pinned` | Priority helper with a pinned caller, including any handoff. |
+| `priority_unpinned` | The helper from an ordinary goroutine. |
+| `already_BE0_pinned` | An already-BE0 caller, which can avoid the promotion handoff. |
+
+Record the kernel, Go version, storage and filesystem, active scheduler, source
+revision, request size, competing workload and cache conditions with the results.
+Compare idle and contended reads separately. A loop-device or cached-file result
+describes that setup; use the real target device and application workload to
+assess deployment throughput and latency.
+
+For parent-service limits, compare `io.stat` deltas over a known interval with
+the effective `io.max` values, checking both `ctl` and `vmm` membership. Use the
+same parent when testing their combined limit. An `IOWeight` test also needs a
+competing sibling at the relevant cgroup level and a scheduler that implements
+weights. Short bursts and Guest-visible IOPS alone do not establish Host
+bandwidth enforcement. Keep deployment measurements with their environment and
+workload inputs.
+
+The [priority implementation](../pkg/diffstore/internal/directio/priority_linux.go)
+and its [regressions](../pkg/diffstore/internal/directio/priority_linux_test.go)
+define priority preservation, bounded diagnostics, and thread retirement after a
+failed restore. These correctness checks are separate from device-performance
+measurement.
 
 ## References
 
@@ -254,5 +281,7 @@ Real-device contention and latency must be qualified for the target deployment.
 * [Linux mq-deadline implementation, v6.18](https://github.com/torvalds/linux/blob/v6.18/block/mq-deadline.c)
 * [Cgroup v2 IO and writeback](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 * [systemd resource controls](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
-* [Orchestrator resource-pool fields](https://github.com/kuasar-sandbox/orchestrator/blob/1d82400e202d894390e409b385233a8f1b7937e7/config/resource_pools.go)
-* [Orchestrator unit installation](https://github.com/kuasar-sandbox/orchestrator/blob/1d82400e202d894390e409b385233a8f1b7937e7/internal/orch/units.go)
+* [Orchestrator resource-pool fields](https://github.com/kuasar-sandbox/orchestrator/blob/main/config/resource_pools.go)
+* [Orchestrator unit installation](https://github.com/kuasar-sandbox/orchestrator/blob/main/internal/orch/units.go)
+
+[Resource control and usage](resources.md) · [Diff-COW configuration](configuration.md#diff-cow-policy) · [Block storage](block-storage.md)

@@ -10,6 +10,16 @@
 内存 capacity、Budget、cgroup 执行与 balloon 目标策略见[资源](resources_zh.md)；VMM 补丁契约见
 [VMM](vmm_zh.md)；Snapshot 元数据 schema 和发布身份见[制品](artifacts_zh.md#snapshot-format)。
 
+## 按任务选择入口
+
+| 任务 | 从这里开始 |
+| --- | --- |
+| 恢复正在运行的应用 | [Runtime 恢复流程](runtime_zh.md#restore)；Snapshot S 保存内存和执行状态，其 Sandbox E 依赖描述工作负载和磁盘。 |
+| 设置 RAM 容量或活动内存额度 | [资源术语与限制](resources_zh.md#memory-terms)；修改按需加载策略不会改变这些限额。 |
+| 在访问前预热最新保存的内存 | [内存预取](#prefetch)，包括范围、配置和日志结果。 |
+| 解释内存读取或排查内存相关故障 | [缺页读取路径](#fault-path)和[故障诊断](#memory-diagnostics)。 |
+| 判断新快照保存哪些内存 | [Checkpoint 变化](#checkpoint-changes)和[Snapshot 格式](artifacts_zh.md#snapshot-format)。 |
+
 <a id="backing-memory"></a>
 
 ## 内存 backing 与所有权
@@ -36,7 +46,10 @@ Host mapping 与 CH mapping 的虚拟地址不同，fault 必须通过注册在 
 
 ## UFFD handler
 
-Memory restore 使用一个共享 memfd，以及接收 CH-side userfaultfd 的 host handler。CH 可以为同一个 memory zone 报告多个 region，例如 x86 RAM 跨 PCI hole 分段；这些 fd 共用 handler 的 epoll set 和 address map。 S self及`from_refs`被打开为 layered sparse source;top resident data覆盖lower,top Hole向parent fall through,Zero仍是显式zero.
+内存恢复使用一个共享 memfd，由 Host handler 接收 CH 侧的 userfaultfd descriptor。
+CH 可以为同一 memory zone 报告多个 region，例如 x86 RAM 跨 PCI hole 分段；这些 fd
+共用 handler 的 epoll 集合和地址映射。S 的 self 和 `from_refs` 打开为分层稀疏源：
+顶层驻留数据覆盖下层，顶层 Hole 继承父层，Zero 保持为显式零值。
 
 <a id="uffd-registration"></a>
 
@@ -52,79 +65,147 @@ Memory restore 使用一个共享 memfd，以及接收 CH-side userfaultfd 的 h
 
 <a id="fault-path"></a>
 
-### Read path
+### 缺页读取路径
 
-UFFD使用`fault 1 page + best-effort serial tail`两阶段填充. Fault worker先保证
-fault页完成,只有该页实际提交为`Loaded`后才能提交tail;每个handler最多保留一个tail
-reservation,并发fault在reservation busy时只处理fault页. Fault 页不等待 tail reservation
-或 tail 任务完成；安装仍与 tail 共用 `installMu`，可能等待正在执行的 tail ioctl 释放锁。
-同时限制并发 source I/O、共享 buffer 和 guest population. `ChunkRun`为复用
-一次物理解码结果,会在urgent copy前完成下述buffered source read.
+UFFD 采用两阶段填充：先完成一个缺页，再尽力串行填充相邻页（tail）。只有缺页实际
+提交为 `Loaded` 后，fault worker 才能提交 tail。每个 handler 最多持有一个 tail
+预留；预留忙时，并发缺页只处理自身页面。缺页不等待 tail 预留或 tail 任务完成；
+安装操作仍与 tail 共用 `installMu`，可能等待正在执行的 tail ioctl 释放锁。
+并发源 I/O、共享缓冲和 Guest 填页始终有界。`ChunkRun` 为复用一次物理解码结果，
+在紧急页复制前完成下述缓冲读取。
 
-填充上限按最终可见Run类型确定:
+填充上限由最终可见的 Run 类型决定：
 
-| Run类型 | fault阶段 | tail阶段 | 单次fault总上限 |
-|---|---|---|---:|
-| `Hole`、`Zero`、`Released` | 1 页补零，通常使用 `UFFDIO_ZEROPAGE` | 最多15页 | 16页/64 KiB |
-| ordinary `Data` | 读取并`UFFDIO_COPY` 1页 | deferred读取并填充最多15页 | 16页/64 KiB |
-| manifest `ChunkRun` | 一次读取包含fault页的最终可见chunk窗口,先单独填充fault页 | 先填fault后的suffix,成功后再填fault前的prefix | 1个当前可见window，最多1 MiB/256页 |
-| reclaimed `Loaded` | 只恢复当前页 | 无 | 1页 |
+| Run 类型 | 缺页阶段 | Tail 阶段 | 单次缺页总上限 |
+| --- | --- | --- | ---: |
+| `Hole`、`Zero`、`Released` | 一页补零，通常使用 `UFFDIO_ZEROPAGE` | 最多 15 页 | 16 页 / 64 KiB |
+| 普通 `Data` | 读取并 `UFFDIO_COPY` 一页 | 延后读取和填充最多 15 页 | 16 页 / 64 KiB |
+| Manifest `ChunkRun` | 一次读取包含缺页的最终可见 chunk 窗口，先单独填充缺页 | 先填充后缀，成功后再填充前缀 | 一个当前可见窗口，最多 1 MiB / 256 页 |
+| 被回收的 `Loaded` | 仅恢复当前页 | 无 | 一页 |
 
-`ChunkRun`表示最终serving leaf是一个物理manifest chunk. Chunk 是解密、解压缩及启用时 ordinary content verification 的单位，因此 handler 不再把它按 ordinary Data 的固定窗口反复读取。 `SnapshotReader`
-仍只返回从fault offset开始的forward anchor;`StreamSnapshotSource`通过包内可选
-capability调用`fetch.ResolveChunkWindow`,以最终组合Stream的元数据把anchor扩展为
-同一物理chunk中包含fault的最大连续可见窗口. 解析不读取payload;上层Hole透明,
-上层Data或Zero、memory section末端以及不连续的同一lower chunk都会截断窗口,不能
-直接使用绕过overlay的物理chunk边界.
+`ChunkRun` 表示最终提供内容的叶子是物理 Manifest chunk。Chunk 是解密、解压缩及
+启用时内容校验的单位，因此 handler 避免按普通 Data 的固定窗口重复读取它。
+`SnapshotReader` 仍只返回从缺页偏移开始的前向范围；`StreamSnapshotSource` 通过
+包内可选能力调用 `fetch.ResolveChunkWindow`，根据最终组合 Stream 的元数据，把范围
+扩展到同一物理 chunk 内包含缺页的最大连续可见窗口。解析不读取 payload。上层 Hole
+透明；上层 Data/Zero、memory section 末端，以及同一底层 chunk 的可见性中断都会
+截断窗口。物理 chunk 边界不能绕过 overlay 的遮蔽关系。
 
-Tail reservation在窗口解析及payload读取前取得. Busy时只按原anchor读取并填充当前
-4 KiB fault 页。即使取得 reservation，population 候选无效或被截断到仅 fault 页时，
-也会释放 reservation，按原 anchor 只读取 urgent 页。其余情况下，handler 同步将
-不大于 1 MiB 的窗口读入已有 buffer。
-必需源读取暂时失败时, 重新尝试整个窗口.
-对完整可见chunk,这是一次精确的whole-chunk读取;若overlay截断可见性,source仍在
-内部按 chunk 完成必要的解密、解压及配置启用的验证，handler 只接收可安全填充的连续窗口。 Fault
-worker从buffer中间取当前页执行urgent `UFFDIO_COPY`,tail worker先用一个batch填充
-fault后的邻接suffix;仅该batch完整成功时,再用一个batch填充fault前的邻接prefix.
-Tail执行前从fault邻接页向外重检state,最多缩短为首次不匹配前的连续邻接段;
-任一state冲突、partial completion或ioctl错误都会停止更远范围及后续阶段且不重试,
-所以单个`ChunkRun`最多发出1次urgent和2次tail copy.
+Tail 预留在窗口解析和 payload 读取之前取得。预留忙时，只按原前向范围读取并填充
+当前 4 KiB 缺页。即使已取得预留，填充候选无效或被截断到仅含缺页时，也会释放预留，
+只读取紧急页。其余情况下，handler 将不大于 1 MiB 的窗口同步读入已有缓冲；必需
+源读取暂时失败时，重试整个窗口。对完整可见且符合上限的 chunk，这是一次精确的
+整 chunk 读取。若 overlay 截断可见性，source 仍在内部完成 chunk 级解密、解压和
+配置要求的校验，handler 只接收可安全填充的连续窗口。
 
-普通Data handler在worker启动前分配64 KiB共享buffer,具有chunk window capability的
-manifest handler分配1 MiB,Cold `ZeroSource`不分配该buffer;fault和tail路径不扩容、
-不创建临时payload buffer,每个fault worker只持有固定4 KiB urgent buffer. 这是 handler 自身的零新增 payload 分配约束；source内部的Run对象、cache lease及partial-chunk decode
-allocation仍由`SnapshotReader`实现负责. 健康路径中, Handler对
-非zero source只调用一次`SnapshotReader.RunAt`;可选chunk window resolver仅在
-accelerator内部继续执行metadata `Stream.RunAt`. Ordinary Data和zero-like run仍分别
-受64 KiB state boundary约束. `ChunkRun`双向候选只包含完整页,并在一次state读锁扫描中截断于
-fault两侧连续`PageState`、RAM末端及当前CH UFFD region;这些guest population边界不
-缩短已经获准的whole-chunk source read. 默认 CDC chunk 的最大值是 1 MiB，但 Manifest 配置可以在 decoded-format limit 内使用更大 chunk；UFFD buffer/window cap 仍为 1 MiB。扩展 window 不可用、无效或超限时保留原来的安全 forward anchor；buffered window 放不下时，只推进 urgent page，不分配更大 buffer，也不引入超大 chunk 专用 population 路径。源码见 [fault.go](../pkg/uffd/fault.go) 和 accelerator [chunker 配置](https://github.com/kuasar-sandbox/accelerator/blob/main/pkg/manifest/chunker/chunker.go)。
+Fault worker 从缓冲中取出当前页，执行紧急 `UFFDIO_COPY`。Tail worker 先用一批
+填充缺页后的相邻后缀；仅在整批成功后，再用一批填充缺页前的相邻前缀。执行前，从
+缺页相邻位置向外重新检查状态，在首个不匹配处截断。任何状态冲突、部分完成或 ioctl
+错误都会停止更远范围及后续阶段，且不重试。因此，一个 `ChunkRun` 最多执行一次
+紧急 copy 和两次 tail copy。
 
-不触发补零回退的常规路径中，tail 对其连续有效范围只发出一次 multi-page `UFFDIO_COPY` 或
-`UFFDIO_ZEROPAGE`;`ChunkRun`的suffix和prefix各自最多一次. Kernel按页处理并可能
-返回已完成的page-aligned prefix;handler只把该prefix条件提交为`Loaded`,第一次冲突
-或错误后放弃剩余tail且不重试. 因此batch保留内核已完成的成功前缀,同时把普通
-16 页策略的常规 tail 降为 1 次 ioctl、完整可见 256 页 window 的 255 页 tail 降为最多 2 次 ioctl。
+Worker 启动前，普通 Data handler 分配 64 KiB 共享缓冲；有 chunk-window 能力的
+source 使用 1 MiB。冷启动 `ZeroSource` 不分配这两种缓冲。Fault/tail 路径不扩容，
+也不创建临时 payload 缓冲；每个 fault worker 另持固定的 4 KiB 紧急缓冲。这约束
+handler 自身的新增 payload 分配；source 内部 Run 对象、cache lease 和部分 chunk
+解码分配仍由 `SnapshotReader` 负责。
 
-补零存在兼容回退：`UFFDIO_ZEROPAGE` 返回零进度且错误为 `EINVAL` 或 `EOPNOTSUPP` 时，
-handler 使用固定的包级全零 scratch buffer 执行 `UFFDIO_COPY`。这会增加一次 ioctl 尝试，
-不会扩大填充窗口或增加逐 fault 的 payload 分配；补零的 16 页上限不变。见 [dirty.go](../pkg/uffd/dirty.go)。
+健康路径上，handler 对非零 source 只调用一次 `SnapshotReader.RunAt`；可选窗口
+解析器只在 accelerator 内部继续进行元数据 `Stream.RunAt` 调用。普通 Data 和
+类零 Run 仍受 64 KiB 状态边界限制。`ChunkRun` 双向候选只含完整页，在一次状态
+读锁扫描中按缺页两侧连续 `PageState`、RAM 边界和当前 CH UFFD region 截断。
+这些 Guest 填页边界不会缩短已经准入的整 chunk 源读取。
 
-`EVENT_REMOVE`使已丢弃范围重新成为missing,tail提交使用条件状态更新,不能覆盖并发
-产生的 `Released`。`Handler.Close` 拒绝新接入、取消工作、显式停止 event reader，并在
-join worker/caller 后关闭接收的 UFFD 和 epoll fd；仅取消 context 不会完成这些清理。
-Handler 借用 source，绝不自行关闭它。Runtime 先停止 VMM、排空 backend/handler 工作，
-再释放 memfd；restore 先取消并 join prefetch，再由所有者关闭 snapshot 和 parent stream。
+默认 CDC chunk 最大为 1 MiB；Manifest 配置可在解码格式限额内使用更大 chunk，
+但 UFFD 缓冲和窗口上限始终为 1 MiB。扩展窗口不可用、无效或超限时保留原安全前向
+范围；窗口放不进缓冲时只推进紧急页，不分配更大缓冲，也不增加超大 chunk 专用填页
+路径。见 [fault.go](../pkg/uffd/fault.go) 和 accelerator 的
+[chunker 配置](https://github.com/kuasar-sandbox/accelerator/blob/main/pkg/manifest/chunker/chunker.go)。
 
-UFFD 直接重试必需的 `Run.ReadAt`. urgent 页及包含它的 Chunk window 属于必需读取. 纯 speculative tail 只执行一次最佳努力尝试. 保留现有 `ChunkRun` 能力、buffer、tail 预留和 ioctl 部分进展/EEXIST/EAGAIN 收敛. 所有 vhost GPA/UVA 访问首先通过所属 CH UFFD 等待确认填充；内存准备失败在发布 used-ring 完成记录前终止请求。CPU urgent、后端 mandatory 和 speculative tail 安装与内核 REMOVE/UNMAP 事件读取及状态发布共用同一把锁。延迟读取的来源数据在锁内重新校验；观察到释放后丢弃历史字节，不再安排过期 tail。UNMAP 还会唤醒原 UFFD 范围上的等待者，使内核 GUP/KVM 缺页请求重新检查已删除的 VMA 并退出；它不会安装替代字节，也不会在 runner 停止前 detach 资源。注册、取消、所有权边界与真实共享 memfd/O_DIRECT 回归见 [VMM 集成](vmm_zh.md#patch-0003)。
+无需补零回退时，每段连续有效 tail 只发出一次多页 `UFFDIO_COPY` 或
+`UFFDIO_ZEROPAGE`；`ChunkRun` 的后缀和前缀各自最多一次。内核逐页处理，可能只返回
+按页对齐的已完成前缀。Handler 仅将该前缀有条件地提交为 `Loaded`，遇到首个冲突或
+错误后放弃剩余 tail，不重试。批量操作保留内核已完成的前缀，并将普通 16 页策略的
+常规 tail 降为一次 ioctl；完整可见 256 页窗口的 255 页 tail 最多两次 ioctl。
+
+补零有兼容回退：`UFFDIO_ZEROPAGE` 零进度返回 `EINVAL` 或 `EOPNOTSUPP` 时，
+handler 从固定的包级全零缓冲执行 `UFFDIO_COPY`。这会增加一次 ioctl 尝试，
+不会扩大填充窗口或增加逐缺页的 payload 分配；补零的 16 页上限不变。
+见 [dirty.go](../pkg/uffd/dirty.go)。
+
+`EVENT_REMOVE` 使已丢弃范围重新变为 missing；tail 的条件状态更新不能覆盖并发
+产生的 `Released`。`Handler.Close` 拒绝新接入、取消工作、显式停止 event reader，
+等待 worker/caller 退出后再关闭接收的 UFFD 和 epoll fd。仅取消 context 不完成
+这些清理。Handler 借用 source，不自行关闭它：Runtime 先停止 VMM、排空 backend
+和 handler，再释放 memfd；restore 先取消并等待 prefetch 退出，再由所有者关闭
+snapshot 和 parent stream。
+
+UFFD 直接重试必需的 `Run.ReadAt`。紧急页及包含它的 chunk 窗口属于必需读取；
+纯推测性 tail 只尽力尝试一次。`ChunkRun` 能力、缓冲、tail 预留和 ioctl 部分进展、
+EEXIST/EAGAIN 收敛规则继续适用。Vhost 的所有 GPA/UVA 访问先通过所属 CH UFFD
+等待确认填充；准备内存失败时，在发布 used-ring 完成记录前终止请求。
+
+CPU 紧急页、backend 必需页和推测性 tail 的安装，与内核 REMOVE/UNMAP 事件读取及
+状态发布共用同一 gate。延迟读取的源数据须在 gate 内重新校验；已观察到释放时，
+丢弃历史字节且不安排过期 tail。UNMAP 还会唤醒原 UFFD 范围上的等待者，使内核
+GUP/KVM 缺页请求重新检查已移除的 VMA 并退出；它不安装替代字节，也不在 runner
+停止前 detach 资源。注册、取消、所有权限制及真实共享 memfd/O_DIRECT 回归见
+[VMM 集成](vmm_zh.md#patch-0003)。
 
 共享[源读取恢复策略](runtime_zh.md#read-recovery)保留操作 context 和首个终态原因。
 
 <a id="prefetch"></a>
 
-## Memory prefetch
+## 内存预取
 
-`restore.prefetch: memory` 是 host-only optimization，预热当前 S self 的 file page cache 或 Manifest chunks，不包含 parent memory layers 和 disk streams。调用传入的是 opened root stream，因此范围也可能包含 S 的有界 ZIP metadata tail，并非仅 memory payload section。它不改变 sparse truth、fault ordering、C0、S或memory parents. 默认 `off`。Invalid configured mode 在副作用前验证失败；缺少 prefetch capability 或预取 I/O 失败属于 best-effort，不使 restore 失败，而是记录日志并继续 on-demand。异步任务在 stream 关闭前被 cancel 并 join。源码见 [prefetch.go](../pkg/restore/prefetch.go) 及 [restore.go](../pkg/restore/restore.go) 中的调用。
+默认 `off` 按需恢复。最新保存层能代表有效工作集，且预热 I/O 符合部署预算时，
+可启用预取。将以下片段保存为 `memory-prefetch.yaml`：
+
+```yaml
+restore:
+  prefetch: memory
+```
+
+将它合并到已有的目标 Host 配置之后，再用合并结果恢复快照：
+
+```bash
+sandbox-ctl config --config restore-host.yaml:memory-prefetch.yaml \
+  --mode restore --check strict -o restore-prefetch.yaml
+sandbox-ctl run --restore /absolute/path/to/state.snapshot \
+  --config restore-prefetch.yaml --sandbox-id restored-1 --tty=false
+```
+
+配套 runtime 和 Host 绑定按[恢复流程](runtime_zh.md#restore)准备。源码中另有带说明的
+[预取策略示例](../examples/restore-prefetch-memory.yaml)。
+
+`restore.prefetch: memory` 是 Host 策略，只预热当前 S self 的文件页缓存或 Manifest
+chunk，不包含父内存层和磁盘 stream。传给预取的是已打开的根 stream，因此范围可能
+包含 S 的有界 ZIP 元数据尾部，并非仅 memory payload。它不改变稀疏内容、缺页顺序、
+C0、S 或 memory parents。配置值非法时在副作用发生前验证失败；来源不支持预取或
+预取 I/O 失败时记录日志，恢复继续按需读取。异步任务在 stream 关闭前取消并等待退出。
+实现见 [prefetch.go](../pkg/restore/prefetch.go) 和 [restore.go](../pkg/restore/restore.go)。
+
+`memory prefetch` 日志前缀独立报告异步任务结果，不代表恢复就绪状态：
+
+| 日志结果 | 含义 |
+| --- | --- |
+| `started` | 已开始预热，VM 仍可按需缺页。 |
+| `advised` 且 `backend=file` | 已提交文件预热建议，不保证每页已经驻留。 |
+| `completed` 且 `backend=manifest` | 选定根 stream 的预取完成；父内存层和磁盘仍不在预取范围内。 |
+| `skipped reason=no_capability` | 来源没有预取实现，继续按需恢复。 |
+| `failed ... restore_continues=on_demand` 或 `canceled` | 预热未完成；必需运行时读取继续遵守自身的恢复和取消策略。 |
+
+<a id="memory-diagnostics"></a>
+
+## 排查内存与恢复行为
+
+| 现象 | 检查项及解释 |
+| --- | --- |
+| 启动在创建或注册 userfaultfd 时失败 | 检查首个 Host 错误、内核能力及进程的 UFFD 权限，并使用配套的 patched VMM。[Backend guard](#uffd-registration) 是启动必要条件，不支持通过关闭它恢复运行。 |
+| 恢复已就绪，后续工作仍等待内存 | 按需恢复可能在首次访问时读取未触及的父层数据。检查源可用性和[必需读取恢复策略](runtime_zh.md#read-recovery)；S 预取成功不代表父层或所有磁盘已预热。 |
+| 预取失败，但恢复成功 | 预热是尽力执行的优化。用上表日志区分跳过/失败的预热和必需源读取失败。 |
+| Guest 内存用量与 Host RSS 或配置 RAM 不一致 | 对照[资源定义](resources_zh.md#memory-terms)和[内存用量公式](resources_zh.md#memory-observations)。Capacity、Budget、物理驻留和采样 Guest 占用是不同口径。 |
+| 快照大小与配置 RAM 或上次快照不同 | 捕获使用稀疏内容、显式 Zero、dirty 记录和可合并历史。比较[捕获模式](#checkpoint-changes)及包含父层的可达制品图，不能只看新 S 文件大小。 |
 
 <a id="checkpoint-changes"></a>
 
@@ -136,7 +217,7 @@ Hole+Absent 继承父层，Hole+Released 或 Loaded 表示显式 Zero。Loaded �
 补零后又被 CH 最终打洞的页。这是捕获的逻辑状态；驻留 Data 是否实际输出，还取决于
 下述捕获模式及 dirty 选择。释放锁后流式读取固定布局；捕获成功或失败都不消费、
 重置 handler 状态。Zero 在本地合并、tarstream、Bundle/ingest、发布和恢复中保持
-不透明。不需要全 RAM 物化、新 ZIP 条目或累计 dirty 日志。参见[释放修复 #378](https://github.com/kuasar-sandbox/sandboxer/issues/378)。
+不透明。不需要全 RAM 物化、新 ZIP 条目或累计 dirty 日志。见[捕获布局实现](../pkg/uffd/capture_layout.go)。
 
 CH 具备累计日志时，默认 `merge_ref=true` 捕获相对实例固定运行基线 B 的变化，并吸收
 可合并本地历史。`merge_ref=false` 保留完整当前工作集和必要显式 Zero，把可合并本地历史

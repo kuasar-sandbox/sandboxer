@@ -6,6 +6,10 @@
 本页按 Runtime 对象的一生组织：准备输入、创建基础 runtime、启动工作负载、执行或捕获、关闭。
 操作与状态前提，以及 Guest、VMM、内存、磁盘和资源控制器之间的协调，均由本页定义。
 
+**Sandbox E** 保存用于冷启动的工作负载配置与磁盘图；**Snapshot S** 保存内存与 VMM
+执行状态，并引用对应的 Sandbox E。用 E 启动新进程，用 S 继续已捕获的进程；具体格式见
+[制品模型](artifacts_zh.md#artifact-model)。
+
 首次独立使用时，采用选定聚合发行版中匹配的 sandboxer、Runtime 和 Kernel，按
 [guest-runtime 指南](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/using-guest-runtime_zh.md)
 准备 flatten 后的工作负载镜像，再生成[配置](configuration_zh.md#render-config)。
@@ -17,7 +21,8 @@
 | 任务或边界 | 阅读入口 |
 | --- | --- |
 | 嵌入 `StartRuntime`、`Launch`、`Start`、`Restore` 与所有权 | [Runtime SDK](#runtime-sdk) |
-| 运行、exec、snapshot、在线 export | [运行](#run)、[exec](#exec)、[snapshot](#snapshot)、[export](#export) |
+| 选择 CLI 命令并理解结果 | [操作入口](#operations) |
+| 运行、exec、捕获、恢复或关机 | [运行](#run)、[exec](#exec)、[snapshot](#snapshot)、[export](#export)、[恢复](#restore)、[关机](#shutdown) |
 | 跨资源捕获与 Host 控制 socket | [捕获屏障](#capture-barrier)、[控制协议](#control-protocol) |
 | 离线组装、reset、检查与发布 | [制品](artifacts_zh.md) |
 | 磁盘 checkpoint list/delete/GC 与 `Disk` API | [块存储](block-storage_zh.md#checkpoints) |
@@ -26,6 +31,34 @@
 使用同一选定平台发行版附带的指南及匹配制品。Reader 拒绝旧 `snapshot.cfg` 磁盘图 schema；
 不提供双 reader、自动迁移或任意版本恢复保证。
 具体见[制品兼容性](artifacts_zh.md#compatibility)。
+
+<a id="operations"></a>
+
+## 操作入口
+
+根据已有状态选择命令，并阅读对应的权威契约：
+
+| 命令 | 输入与结果 | 权威章节 |
+| --- | --- | --- |
+| `--version` | 已安装程序 → 版本与 Git 身份 | `sandbox-ctl --version` |
+| `run`、`run --from`、`run --restore` | Host 配置、E 或 S → 一个前台 Runtime | [运行](#run)、[恢复](#restore) |
+| `exec` | 运行中的工作负载 → Guest 命令输出与退出码 | [Exec](#exec) |
+| `shutdown` | 精确的运行中 SandboxID + RunID → 完成 systemd 关机 | [关机](#shutdown) |
+| `snapshot` | 运行中的工作负载 → 本地 E + S | [Snapshot](#snapshot) |
+| `export` | 运行中或保留的已结束磁盘 → 本地 E 或单盘 DiskV1 | [Export](#export) |
+| `checkpoint create` | 启用 checkpoint 的 Runtime → 保留在本地的捕获 | [Checkpoint](block-storage_zh.md#checkpoints)、[内存保存](#checkpoint-memory-save) |
+| `checkpoint list/delete/gc` | 本地 checkpoint owner → 版本清单或清理 | [块存储](block-storage_zh.md#checkpoints) |
+| `disk list/bind` | 运行中磁盘表 / 声明的盘位 → 清单 / 已绑定磁盘 | [磁盘命令](configuration_zh.md#disk-commands) |
+| `publish --from` | Flatten 镜像 + 配置 → 可运行 E | [组装](artifacts_zh.md#assemble) |
+| `publish`、`upload-snapshot` | 冻结 E/S/Disk/checkpoint → 已发布引用 | [发布](artifacts_zh.md#publish) |
+| `reset` | 精确的保留运行代次 → 来自当前磁盘的冷启动 E | [离线 Reset](artifacts_zh.md#offline-reset) |
+| `usage` | 运行中或已保存的用量 → 无损 JSON | [资源](resources_zh.md#usage-cli) |
+| `config` | 编写模板或 YAML 覆盖层 → 规范化 YAML | [配置](configuration_zh.md#render-config) |
+| `info` | E 或 S → 解码后的制品配置 | [检查](artifacts_zh.md#inspect) |
+
+`upload-snapshot` 是 `publish` 的兼容别名。恢复使用 `run --restore`；没有独立的
+`restore`、`pause`、`resume` 或 `stats` 子命令。在线捕获默认退役源实例；需要继续源实例时选择
+`--resume`。内存 checkpoint 始终退役源实例。
 
 <a id="standalone-workflow"></a>
 
@@ -101,7 +134,7 @@ Snapshot 命令报告已提交的 `snapshotRef` 及其 `sandboxRef`；若输出�
 | --- | --- | --- |
 | 复用应用文件及配置，以新进程启动 | [在线 `export`](#export) 后用 E 执行 `run --from`；已有镜像时可[离线组装](artifacts_zh.md#assemble) | Init 和应用启动重新执行；内存及外部会话不保留。 |
 | 在另一个实例继续捕获的应用 | `snapshot --resume` 后以新 SandboxID 对 S 执行 `run --restore` | 源实例继续运行；目标需要捕获时的 Runtime 身份、兼容 VMM/设备输入及自己的 Host/网络绑定。 |
-| 在同一节点频繁保留捕获 | 启动时加 `--enable-checkpoint`，每次捕获显式加 `--checkpoint ID` | [Checkpoint 存储](block-storage_zh.md#checkpoints)保留本地磁盘版本；仅启用后端不会改变普通复制捕获。 |
+| 在同一节点频繁保留捕获 | 启动时加 `--enable-checkpoint`，随后使用 `checkpoint create --checkpoint ID` | [Checkpoint 存储](block-storage_zh.md#checkpoints)保留本地磁盘版本；仅启用后端不会改变普通复制捕获。 |
 | 将保留的捕获移到其他节点或共享存储 | [发布](artifacts_zh.md#publish)完整 S/E 图，使用返回引用 | 本地 checkpoint 或 holder 不是可移植备份；发布会物化选中的本地版本。保留的已发布父层仍需对应访问条件及密钥。 |
 
 捕获已经冻结受管进程、排空块 I/O，并同步受管 ext4 文件系统。无需在每次捕获前无条件增加 Guest
@@ -137,28 +170,6 @@ stateDiagram-v2
 `Stats` 可观测 ready base；`Exec`、`Snapshot`、`Export` 要求工作负载 running。`Restore` 直接重建已有
 应用并返回相同公开 owner 类型，不执行新冷 Launch。`Wait(ctx)` 只等待；`Close` 退役资源并 join 保留的
 退出结果。后文给出源、context、descriptor 和 callback 的详细所有权契约。
-
-<a id="operations"></a>
-
-## 操作入口
-
-命令按实际操作归属查阅：
-
-| 命令 | 权威章节 |
-| --- | --- |
-| `run` | [runtime](runtime_zh.md#run) |
-| `exec` | [runtime](runtime_zh.md#exec) |
-| `snapshot` | [runtime](runtime_zh.md#snapshot) |
-| `export (live)` | [runtime](runtime_zh.md#export) |
-| `publish --from` | [artifacts](artifacts_zh.md#assemble) |
-| `reset` | [artifacts](artifacts_zh.md#offline-reset) |
-| `checkpoint list/delete/gc` | [block-storage](block-storage_zh.md#checkpoints) |
-| `usage` | [resources](resources_zh.md#usage-cli) |
-| `config` | [configuration](configuration_zh.md#render-config) |
-| `info` | [artifacts](artifacts_zh.md#inspect) |
-| `publish / upload-snapshot` | [artifacts](artifacts_zh.md#publish) |
-
-`upload-snapshot` 是 `publish` 的兼容别名。恢复使用 `run --restore`；没有独立的 `restore`、`pause`、`resume` 或 `stats` 子命令。
 
 <a id="runtime-sdk"></a>
 
@@ -299,38 +310,8 @@ SIGTERM/SIGINT，并保留第二次 signal 立即升级的行为。CLI 也通过
 `stdio.Mode.WindowChanges` 提供 SIGWINCH；SDK 只消费该 channel，不注册 signal。
 清理会取消并等待空闲 input pump，不关闭继承的 stdin。桥接期间每个输入 FD 只有一个消费者。
 
-`Runtime.Shutdown(ctx)` 请求 Guest 正常关机并等待真实退出结果。受理后关闭新的工作负载
-操作准入，重复请求共享首次锁定的期限。调用方取消只结束自己的等待，不撤销已受理
-动作。ACK、EOF 均不代替实际 VMM Wait。冻结中或已提交的冻结捕获源拒绝正常关机，
-已有清理路径可直接销毁它，不隐式 thaw。
-
-systemd 环境的 Guest 会单独报告环境 PID 1 的实际 Wait 结果，与主进程退出事实分开。
-owner 在 ACK 前保存该终态，S 恢复也走同一路径。即使 CH 随后以 0 退出，环境故障仍
-保留为失败的 `ExitResult`。自然退出或正常 `Shutdown` 缺少终态报告时返回观测错误；
-发起关机本身不足以证明 manager 的结果。物理 `Close` 与已提交捕获源退役不要求
-Guest 继续执行或补发报告，也不能清除已经报告的故障。正常 PID namespace reboot
-可能在诊断事实中保留真实信号；成功与否依据已观察的环境终态，不伪造主进程退出码。
-
-G 采用 Guest 实际使用的宽限（正整数 wire 秒，否则 10 秒），F 为内部 5 秒：Guest
-阶段最多 G + F，随后 VMM 收敛至总计 G + 2F；调用方较短期限同时收紧两阶段。独立
-VMM timer 早于 memory.high 准备和 API 请求，第二次 signal 仍立即升级。强制退役
-返回错误；未被实际回收的进程不会报告为已释放。
-
-Guest 正常 `Shutdown` 仅针对运行中的 systemd 环境；direct 仍遵循原有
-StopUnit/物理回收路径。direct 对正常 Guest shutdown API 返回 unsupported，
-不会改变运行状态。本机 API `ctl.Shutdown(ctx, socket, ctl.ShutdownTarget{SandboxID, RunID})` 绑定精确
-执行代次。`Runtime.RunID()` 返回该值；CLI run 会记录它，省略 `--run-id` 时自动产生
-新值。单独设置此身份不会开启磁盘保留。例如：
-
-```bash
-sandbox-ctl shutdown --sandbox-id demo --run-id RUN_ID --path-id demo
-```
-
-`--timeout` 可进一步收紧预算。连接、写请求和读取 `shutdown_accepted` 合计共享
-5 秒；受理帧携带首次 owner 的本机单调时钟绝对截止时间，此后客户端仅等至它与
-调用方期限中较早者读取 `shutdown_done`。无响应或旧 owner 会有界返回 transport/
-unsupported 错误。受理帧丢失、连接断开不会撤销停止。owner 开始前已脱离最终回复
-连接的清理义务，所以快速退出不会提前关掉回复，也不会与关机等待互锁。
+对 systemd 环境执行 Guest 正常关机时，使用
+[`Runtime.Shutdown` 或 `sandbox-ctl shutdown`](#shutdown)；`Close` 仍负责物理清理。
 
 Live `Exec`、`Snapshot`、`Export`、`Stats` 直接调用 owner。Exec 返回调用方负责关闭的
 Guest MUX connection 及协商后的 stdio spec。Capture 复用既有 `ctl.Request` 选项和
@@ -440,6 +421,91 @@ root/data disk 的默认 writable diff 位于 PathID 派生的 BaseDir，但文�
 
 `run` 的 stdio、TTY、console、`--ready-fd`、connect forward 和资源参数在三种模式中保持相同 host 控制语义. Memory restore 不重新发送 cold launch spec.
 
+<a id="run-control"></a>
+
+### 进程所有权、终端 I/O 与就绪通知
+
+`run` 持续在前台拥有 VM，直到退出与清理完成。无人值守运行时由进程管理器托管。
+`--run-root` 默认为 `SANDBOX_RUN_ROOT` 或 `/run/sandbox`；`--base-root` 默认为
+`SANDBOX_BASE_ROOT` 或 `/var/lib/sandbox`。后续本地命令应使用同一个 run root 和 PathID。
+`--ch-binary` 显式选择 VMM；未指定时依次查找 `SANDBOX_CH_PATH`、sandbox-ctl 所在目录和 `PATH`。
+
+| 选项 | 效果 |
+| --- | --- |
+| `--tty` / `--tty=false` | 强制终端或管道模式。未指定时，stdin/stdout 都是终端且没有显式管道选项才自动选 TTY；强制 TTY 要求两者均为终端，并拒绝管道选项。 |
+| `--stdin`、`--stdin-from FILE` | 启用 Guest stdin；管道模式默认接 `/dev/null`。指定输入文件会启用 stdin。 |
+| `--stdout`、`--stderr` | 管道模式默认启用；显式 `false` 丢弃对应输出。 |
+| `--stdout-to TARGET`、`--stderr-to TARGET` | 将 Guest 输出写入文件或独立 journal 目标；不能同时禁用该输出。 |
+| `--console off\|default\|file=PATH\|journald=TAG` | Guest 内核控制台；默认写入 Host stderr。 |
+| `--log-to default\|journald=TAG` | 组件诊断；默认写入 Host stderr。结构化字段及失败行为见[输出目标](configuration_zh.md#journal-output-targets)。 |
+| `--ready-fd N` | 将继承且可写的 `N >= 3` 描述符交给 CLI 发送启动事件；发送 `ready`、交付失败或清理后关闭。 |
+| `--stats-interval DURATION`、`--stats-json FILE` | 按周期输出 lazy-I/O 诊断日志（默认 `30s`，零禁用），并可在退出时写出 backend/UFFD 报告。Usage 计量使用[独立的命令与启用策略](resources_zh.md#usage-cli)。 |
+| `--ping-fatal-threshold N` | 连续 N 次健康 ping 失败后结束 VM；默认零关闭此阈值。需要把无响应视为失败时，同时设置有界 `timeouts.ping`。 |
+
+显式参数优先于环境变量 `SANDBOX_STATS_INTERVAL` 和 `SANDBOX_PING_FATAL_THRESHOLD`；
+参数与环境变量都未设置时，才分别使用默认值 `30s` 和 `0`。
+
+脚本中使用 `--tty=false` 并显式选择输入输出。`exec` 使用相同的终端/管道选项；控制台和
+run 组件日志仍由 `run` 管理。显式 `--stdin=false` 与 `--stdin-from` 冲突，禁用某个输出也与
+该输出的目标设置冲突。
+
+就绪描述符依次输出 `control_ready\n`、`ready\n`、EOF。`control_ready` 表示 Host 控制 socket
+已可用；执行工作负载操作前等待 `ready`。在 `ready` 前 EOF 表示启动通知不完整。Ready 表示
+Runtime 启动屏障已通过，不证明应用健康；恢复时也不表示重新启动了进程。EOF 后拥有 VM 的
+`run` 进程仍持续运行。
+
+重复 `--connect LOCAL:TARGET` 可创建 Host 本地 Unix 监听入口，每条连接使 Guest 连接 TARGET。
+LOCAL 是未使用的 socket 路径，或已经监听并继承的 `fd=N`；TARGET 为 `host:port`、
+`/absolute/socket` 或 `@abstract`。`LOCAL::TARGET` 选择 Guest accept 模式。该通道使用
+vsock/MUX，不配置 TAP 路由，也不受 virtio-net QoS 控制；详见
+[Forward 会话语义](guest-abi_zh.md#forward-sessions)。
+
+消费 Live 引用时，使用 `run --enable-checkpoint` 并提供匹配、可重复的
+`--live-from [name=]uds:/path|tcp:host:port|fd:N`。接收方把所选内容保存到本地前，来源服务必须持续
+可用；具体步骤见 [Live 发布流程](artifacts_zh.md#live-publish)。
+
+<a id="shutdown"></a>
+
+## `sandbox-ctl shutdown`
+
+此操作使运行中的 systemd 环境正常关机，并等待 VM 退出。从对应 `run` 调用的日志获取精确
+RunID，也可在启动时用唯一的 `run --run-id` 指定。PathID 选择 socket；owner 同时检查 SandboxID
+和 RunID，旧 RunID 不能停止后继实例。成功退役后命令以 0 退出，不输出成功 payload；错误写入
+stderr，并返回非零退出码。
+
+`Runtime.Shutdown(ctx)` 请求 Guest 正常关机并等待真实退出结果。受理后关闭新的工作负载
+操作准入，重复请求共享首次锁定的期限。调用方取消只结束自己的等待，不撤销已受理
+动作。ACK、EOF 均不代替实际 VMM Wait。冻结中或已提交的冻结捕获源拒绝正常关机，
+已有清理路径可直接销毁它，不隐式 thaw。
+
+systemd 环境的 Guest 会单独报告环境 PID 1 的实际 Wait 结果，与主进程退出事实分开。
+owner 在 ACK 前保存该终态，S 恢复也走同一路径。即使 CH 随后以 0 退出，环境故障仍
+保留为失败的 `ExitResult`。自然退出或正常 `Shutdown` 缺少终态报告时返回观测错误；
+发起关机本身不足以证明 manager 的结果。物理 `Close` 与已提交捕获源退役不要求
+Guest 继续执行或补发报告，也不能清除已经报告的故障。正常 PID namespace reboot
+可能在诊断事实中保留真实信号；成功与否依据已观察的环境终态，不伪造主进程退出码。
+
+G 采用 Guest 实际使用的宽限（正整数 wire 秒，否则 10 秒），F 为内部 5 秒：Guest
+阶段最多 G + F，随后 VMM 收敛至总计 G + 2F；调用方较短期限同时收紧两阶段。独立
+VMM timer 早于 memory.high 准备和 API 请求，第二次 signal 仍立即升级。强制退役
+返回错误；未被实际回收的进程不会报告为已释放。
+
+Guest 正常 `Shutdown` 仅针对运行中的 systemd 环境；direct 仍遵循原有
+StopUnit/物理回收路径。direct 对正常 Guest shutdown API 返回 unsupported，
+不会改变运行状态。本机 API `ctl.Shutdown(ctx, socket, ctl.ShutdownTarget{SandboxID, RunID})` 绑定精确
+执行代次。`Runtime.RunID()` 返回该值；CLI run 会记录它，省略 `--run-id` 时自动产生
+新值。单独设置此身份不会开启磁盘保留。例如：
+
+```bash
+sandbox-ctl shutdown --sandbox-id demo --run-id RUN_ID --path-id demo
+```
+
+`--timeout` 使用 Go duration，例如 `--timeout 30s`；零使用 owner 的时限，正值只能缩短时限。连接、写请求和读取 `shutdown_accepted` 合计共享
+5 秒；受理帧携带首次 owner 的本机单调时钟绝对截止时间，此后客户端仅等至它与
+调用方期限中较早者读取 `shutdown_done`。无响应或旧 owner 会有界返回 transport/
+unsupported 错误。受理帧丢失、连接断开不会撤销停止。owner 开始前已脱离最终回复
+连接的清理义务，所以快速退出不会提前关掉回复，也不会与关机等待互锁。
+
 <a id="restore"></a>
 
 ## Memory restore 数据流
@@ -471,8 +537,7 @@ Cloud Hypervisor v51.1 会在 CLI 提交 `VmRestore` 前绑定 API socket，因�
 之前的正确性 barrier；只有该版本的结构化 VM-not-created 响应和 socket 尚未监听
 可视为 pending。`timeouts.api_ready` 覆盖整个 barrier，包括连接成功但响应阻塞；
 `timeouts.ch_api` 独立约束后续 resume 响应，`timeouts.restore` 独立约束 Guest
-restore ACK 与 MUX 建立。这完成 #72 的 restore-readiness 正确性部分；消除 resume
-往返仍是未来优化，并且需要兼容的 Cloud Hypervisor 版本。
+restore ACK 与 MUX 建立。因此，API socket 已连通仍不足以允许执行 `/vm.resume`。
 
 Restore不会:
 
@@ -543,7 +608,7 @@ printf '%s\n' v0.1.9 > "$fixture/version"
 用例仍需要 prepared workspace 中架构匹配的制品、image、KVM、TUN 和 userfaultfd。
 创建 fixture 不代表已执行或通过跨版本验证。
 
-从 S0 restore后:
+从 S0 恢复后：
 
 ```text
 C0 = E0 portable config
@@ -554,7 +619,7 @@ next snapshot:
   S1 = memory self + from_refs=[S0,...] + sandbox_ref=E1
 ```
 
-从 explicit cold或E cold start后,memory parent为空. `snapshot --resume`不偷偷把 S1设为当前 parent.
+显式冷启动或从 E 冷启动后，内存父层列表为空。`snapshot --resume` 不会把刚生成的 S1 改为当前内存父层。
 
 <a id="exec"></a>
 
@@ -563,6 +628,19 @@ next snapshot:
 ```bash
 sandbox-ctl exec --path-id a --run-root /run/sandbox/builds/build-01 -- /bin/sh -c 'id'
 ```
+
+`--cwd` 选择 Guest 工作目录；重复 `--env KEY=VALUE` 提供命令环境项；`--user` 选择 Guest
+用户名或 `uid[:gid]`。未指定 user 时使用 root，未指定 cwd 时使用 Guest 根目录。例如工作负载
+具有 `/bin/sh` 和用户 1000 时：
+
+```bash
+sandbox-ctl exec --path-id demo-1 --tty=false --user 1000:1000 \
+  --cwd /workspace --env MODE=check -- /bin/sh -c 'id; pwd'
+```
+
+Guest 命令放在 `--` 之后，其后的 flag 属于该命令。Exec 返回 Guest 退出码（被信号终止时为
+128 + 信号编号），同时遵循下文的输出/传输失败规则。[终端与流选项](#run-control)独立作用于
+本次 exec 会话。
 
 local exec 可只给 `--path-id`；若同时给
 `--sandbox-id build-01-phase-a --path-id a`，仍只拨号
@@ -591,10 +669,16 @@ Request gate 通过前不得拨号 backend 或触发 Sandbox lifecycle. 首帧�
 
 ## `sandbox-ctl snapshot`
 
-`snapshot` 只从运行中的沙箱捕获普通本地 E+S，必须提供 `--output`。默认 `--resume=false`、`--mode=local`、`--merge-ref=true`、`--drop-caches=false`、`--timeout=0`；显式 `--resume=true` 在读取冻结数据完成后恢复原运行。即使启用版本化后端，普通捕获也不创建 checkpoint 版本。
+`snapshot` 从运行中沙箱捕获普通本地 E+S，必须提供 `--output`。成功捕获默认**退役源 Runtime**；
+需要继续同一实例时设置 `--resume`，冻结来源读取结束后才恢复它。其他默认值为 `mode=local`、
+`merge-ref=true`、`drop-caches=false`、`timeout=0`。捕获超时使用整数秒，例如 `--timeout 30`；
+零表示客户端等待不设期限。即使使用 versioned 后端，普通捕获也不创建 checkpoint 版本。
+
+下面示例使用 Python 3 提取返回的 S 引用，再将捕获结果发布到配置的 Manifest Store：
 
 ```bash
-sandbox-ctl snapshot --path-id a --output /artifacts/capture --json
+sandbox-ctl snapshot --path-id a --output /artifacts/capture --json > capture-result.json
+SNAPSHOT_REF=$(python3 -c 'import json; print(json.load(open("capture-result.json"))["snapshotRef"])')
 sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.yaml --json "$SNAPSHOT_REF"
 ```
 
@@ -692,7 +776,11 @@ sandbox-ctl export --path-id a --disk work --output /artifacts/disk --json
 sandbox-ctl export --state-dir /var/lib/sandbox/a/checkpoint --run-id RUN_ID --output /artifacts/ended --json
 ```
 
-默认 `mode=local`、`resume=false`；普通输出必须指定目录，不创建命名版本。单盘 JSON 是完整 DiskV1，最多 1 MiB，通过结果文件定位返回，不放大普通控制帧。
+默认 `mode=local`、`resume=false`。在线 export 成功后默认**退役整个源 Runtime**，包括使用
+`--disk` 的单盘导出；需要继续源实例时设置 `--resume`。普通输出必须指定目录，不创建命名版本。
+整机 `--json` 返回 `sandboxRef` 与 `removedRefs`；单盘即使不加 `--json`，也输出完整 DiskV1 JSON，
+最多 1 MiB，通过结果文件定位返回，不放大普通控制帧。将结果传给其他命令前，参阅
+[输出结构与引用报告](artifacts_zh.md#publication-report)。捕获超时使用整数秒。
 
 ended export 只读打开精确的已结束运行，要求先释放 owner 锁；同时提供 `state-dir` 和 `run-id`，不接受在线定位、resume 或等待选项。它支持显式保留的普通与版本化 DIFF，不重启 VM、不调用 Reset，不创建版本，也不回退到模板或旧 checkpoint。完整 E 保留原盘表和空盘位；单盘仅读取所选盘及其依赖。
 
@@ -866,7 +954,8 @@ primary restart 前后比较初始事实；[restore 用例](../test/e2e/cases/sn
 新旧版本测试须记录实际 Host/init revision 和 Bundle 摘要；本地执行、正式受信 CI
 及已发布制品生效是不同证据。
 
-执行 `go test ./...` 和 `go test -race ./...`。
+普通测试使用 `go test ./... -skip=^TestRace`；并发测试通过
+[显式 race 用例选择器](../CONTRIBUTING.md#explicit-race-cases)执行已标记用例。
 [`runtime_sdk_test.go`](../pkg/sandbox/runtime_sdk_test.go) 使用真实子进程和 Unix socket
 验证资源所有权、base/launch 屏障、取消、并发 Close、保留的 Wait 结果、launch/stdio
 失败、后续 artifact read 及磁盘 payload 边界。
@@ -988,7 +1077,7 @@ raw kernel 完整哈希一次；runtime identity 取自目标 Bundle footer。�
 
 健康路径的 retry helper 不分配 timer, 不启动 goroutine. 失败的同步读取持有一个复用 timer 及原有请求/buffer. 单次退避有上限, 但操作可以无限期保持挂起. 连接额度包含空闲、借出和拨号中的连接; 有界维护 worker 不随停机时长增长. 验证覆盖健康路径分配/时延对比和故障期资源检查，不构成独立性能认证。
 
-后端 marker 契约仍由 [Accelerator 读取错误](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/artifacts_zh.md#读取错误随机访问与恢复) 维护；另见原始[提案与验收清单](https://github.com/kuasar-sandbox/sandboxer/issues/225)。
+后端 marker 契约仍由 [Accelerator 读取错误](https://github.com/kuasar-sandbox/accelerator/blob/main/docs/artifacts_zh.md#读取错误随机访问与恢复) 维护。
 
 <a id="outage-diagnosis"></a>
 

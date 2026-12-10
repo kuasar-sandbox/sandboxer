@@ -6,6 +6,24 @@
 线程 I/O 优先级，以及 runner/builder service 的宿主块 I/O 控制。它们作用于不同
 边界，不提供最低吞吐量或延迟保证。
 
+<a id="io-control-boundaries"></a>
+
+## 选择控制边界
+
+| 目标 | 控制项 | 计量对象 |
+| --- | --- | --- |
+| 限制 Guest 磁盘请求速率 | [`resources.diff_cow` 带宽/IOPS 字段](configuration_zh.md#diff-cow-policy) | Sandboxer 准入的逻辑读写请求；总限额与每盘限额同时生效。 |
+| 限制待刷写脏数据 | 同一策略中的 `max_dirty_size` 和 `max_dirty_size_per_disk` | 包括在途写回的脏缓存预留，属于内存额度。 |
+| 在竞争中优先处理 diffstore 物理读写 | [DIO 优先级](#dio-priority) | 临时线程 I/O 优先级，效果由活动块调度器决定。 |
+| 限制完整 runner/build 的宿主块流量 | [父 service I/O 限额](#service-policy) | 选定设备上归属该 service 及其后代的宿主块 I/O。 |
+
+Guest 请求限额不能覆盖全部宿主制品写入。例如，快照输出和发布会产生额外宿主 I/O。
+需要通过限额保护 backing device、覆盖全部归属工作时，应设置父 service 限额，
+并按下文验证进程和设备归属。缓存、请求合并和写回会改变 I/O 流，逻辑 IOPS 和
+宿主 IOPS 不能互相推算。
+
+<a id="dio-priority"></a>
+
 ## Diffstore DIO 优先级
 
 diffstore 的公共定位读写 helper 会在实际同步 I/O 期间尝试使用 best-effort class
@@ -37,10 +55,16 @@ cache fatal 条件。真实 I/O 错误继续按已有逻辑处理；部分完成
   后续文件系统异步写回通常不继承生成脏页线程的临时 ioprio。
 - 从已固定线程的 vhost worker 转交 I/O 有可测成本。cache hit 不进入该 syscall
   helper，但频繁的小 DIO 可能明显受影响。需要对目标设备和负载验收，不能预设
-  端到端性能一定提升；实测见下文。
+  端到端性能一定提升；使用下文的[可重复测量方法](#measure-overhead)。
+
+如果部署需要利用 BE 等级区分，应在宿主准备阶段选择并验证支持该能力的调度器，
+例如 BFQ。先确认内核支持，再用实际混合负载对比后推广。活动调度器忽略 BE 等级时，
+仅 `ioprio_set` 成功无法产生该优先级差异。
 
 作用域只覆盖 diffstore 公共 DIO read/write 路径，不永久提升整个 vhost worker，
 不额外为每盘固定一个长期 OS 线程，也不新增全局 I/O 队列。
+
+<a id="backing-device"></a>
 
 ## 确认宿主 backing device
 
@@ -54,6 +78,7 @@ stat -fc %T /sys/fs/cgroup
 cat /sys/fs/cgroup/cgroup.controllers
 ```
 
+Cgroup 文件系统应显示 `cgroup2fs`，相关层级需要提供 `io` controller。
 找到真正承载存储的设备。下面假设已经核实为 `/dev/nvme0n1`；部署时必须换成
 实际设备，不能照抄：
 
@@ -67,6 +92,8 @@ cat "/sys/class/block/$QOS_KNAME/queue/scheduler"
 `[bfq]` 才表示 BFQ 已激活。这里不切换共享设备的调度器。dm、RAID 等叠加存储
 必须核对完整设备映射；Guest 设备名或未经核实的文件系统设备反查结果不足以
 确定宿主调度、限额对象。
+
+<a id="service-policy"></a>
 
 ## 配置 runner/builder 父 service
 
@@ -139,6 +166,8 @@ systemd。示例会生成：
 `sandbox-ctl` 位于 `ctl`，VMM 启动于 `vmm`。父 service 是两者共同的边界；
 只限制 `vmm` 会漏掉 sandbox-ctl 中的 diffstore I/O。
 
+<a id="verify-enforcement"></a>
+
 ## 检查运行中的实例
 
 ```sh
@@ -156,6 +185,7 @@ systemctl show "$QOS_UNIT" \
   -p IOReadBandwidthMax -p IOWriteBandwidthMax \
   -p IOReadIOPSMax -p IOWriteIOPSMax
 QOS_CGROUP=$(systemctl show "$QOS_UNIT" -p ControlGroup --value)
+test -n "$QOS_CGROUP" && test "$QOS_CGROUP" != / || exit 1
 cat "/sys/fs/cgroup$QOS_CGROUP/io.max"
 cat "/sys/fs/cgroup$QOS_CGROUP/io.stat"
 cat "/sys/fs/cgroup$QOS_CGROUP/ctl/cgroup.procs"
@@ -172,43 +202,13 @@ cat "/sys/fs/cgroup$QOS_CGROUP/vmm/cgroup.procs"
 cgroup 同时写同一 inode 时，归属不一定准确。仅确认进程位于父 unit 内，不足以
 证明所有关联文件系统写回均准确归入该 unit。
 
-## 验证范围与实测
+<a id="measure-overhead"></a>
 
-2026-11-19 的原生验证使用 Linux 6.6、Go 1.26.4 和 x86-64 宿主。普通及 race
-测试均通过。测试真实设置 BE0，并注入恢复失败，确认对应线程从
-`/proc/self/task` 消失；设置失败保留真实 I/O 结果。RT 保留分支采用状态注入
-验证，没有把宿主线程实际提升为 RT。
+## 测量优先级开销与限额效果
 
-另外的 Go 1.26.4 线程停用回归分别强制 helper 在普通线程和初始线程执行，检查普通
-线程消失、初始线程保留但不被复用、32 个同时固定的探测线程保持原优先级，
-以及后续定位读取成功并交付完整数据。
-
-短时只读设备测试使用本任务创建的 64 MiB loop 设备、ext4 和 16 MiB 数据文件。
-只给该 loop 选择 BFQ，共享 backing device 保持原来的 `none`。loop 的 backing
-file 已缓存在内存中，因此以下数据属于快速虚拟设备测试，不是物理盘性能，也
-不是生产容量推荐。
-
-| 4 KiB 读取场景 | 裸调用，caller 已 pin | 优先级 helper，caller 已 pin |
-| --- | ---: | ---: |
-| `/dev/zero` syscall 开销 | 0.416–0.418 µs | 13.10–13.16 µs |
-| 自有 BFQ loop，无竞争读者 | 10.47–11.53 µs | 23.47–23.61 µs；首个样本 79.73 µs |
-| 自有 BFQ loop，BE4 后台读者 | 11.63–18.77 µs | 24.75–38.29 µs |
-
-该基准中，完整 DIO wrapper 的每次提升调用产生 224 字节、3 次分配。caller 已
-处于 BE0 时避免转交，空载 loop 测得 10.81–11.18 µs。结果表明 helper 成本不可
-忽略，**该快速 loop 负载没有获得端到端加速**。
-
-独立的固定线程 fio 对照中，BE4/BE4 约为 78.5k/78.5k IOPS，BE0/BE4 约为
-73.5k/16.1k。这验证了该自有 BFQ loop 能区分 BE 等级；它不是承诺的比例，也
-不能抵消上述实际 helper 成本。
-
-另一个独立 transient 父 service 在未改变调度器的 backing device 上设置
-`8:0 rbps=2097152`。其 `ctl`、`vmm` 子组内的 direct reader 在 5.007 秒内分别
-约为 1.047、1.060 MB/s，父 `io.stat` 记录两者合计 10,551,296 读字节。父层
-subtree 只启用 `cpu memory`，仍由父层自身的 IO 限额覆盖两支。测试后已删除
-transient service、卸载文件系统并解绑 loop。
-
-可在准备好的独立数据文件上复现只读 DIO benchmark：
+优先级提升可能增加线程交接和系统调用开销。应在选定宿主与存储上测量，不能假定
+BE0 一定提高吞吐量。可选的[直接读取 benchmark](../pkg/diffstore/internal/directio/priority_bench_linux_test.go)
+要求隔离的已存在文件，至少包含 4 KiB 数据，且所在文件系统支持 O_DIRECT：
 
 ```sh
 SANDBOXER_DIO_BENCH_FILE=/absolute/path/to/an/isolated/data-file \
@@ -216,8 +216,28 @@ SANDBOXER_DIO_BENCH_FILE=/absolute/path/to/an/isolated/data-file \
   -bench '^BenchmarkIOPriorityDirectRead$' -benchtime=1000x -count=3
 ```
 
-该 benchmark 不创建文件、不切换调度器、不清空宿主缓存。目标生产设备上的
-竞争效果与延迟仍需按实际部署条件验收。
+Benchmark 只读取，不创建测试文件、不切换调度器，也不清空宿主页缓存。
+各 case 分别测量以下路径：
+
+| Case | 用途 |
+| --- | --- |
+| `plain_pinned` | 已固定调用线程的直接读取，不经过优先级 helper。 |
+| `priority_pinned` | 已固定调用线程进入优先级 helper，包含需要时的线程交接。 |
+| `priority_unpinned` | 普通 goroutine 进入 helper。 |
+| `already_BE0_pinned` | 已经是 BE0 的固定调用线程，可避开临时提升所需的交接。 |
+
+记录内核、Go 版本、存储和文件系统、活动调度器、源提交、请求大小、竞争负载和缓存
+条件。分别比较空闲与竞争场景。Loop device 或已缓存文件的结果只描述该测试环境；
+部署吞吐量与延迟需要用实际目标设备和应用负载评估。
+
+验证父 service 限额时，在已知时间窗口内对比 `io.stat` 增量与有效 `io.max`，同时
+检查 `ctl` 和 `vmm` 进程归属。验证两者共同限额时，必须使用同一父组。`IOWeight`
+验证还需要相应 cgroup 层级上的竞争兄弟组，以及支持权重的调度器。短时突发或仅有
+Guest IOPS 都不足以确定宿主带宽限额已生效；保存测量结果时一并保留环境与负载输入。
+
+[优先级实现](../pkg/diffstore/internal/directio/priority_linux.go)及其
+[回归测试](../pkg/diffstore/internal/directio/priority_linux_test.go)定义优先级保留、
+有界诊断和恢复失败后的线程退役。这些正确性检查与设备性能测量相互独立。
 
 ## 参考
 
@@ -227,5 +247,7 @@ SANDBOXER_DIO_BENCH_FILE=/absolute/path/to/an/isolated/data-file \
 - [Linux v6.18 mq-deadline 实现](https://github.com/torvalds/linux/blob/v6.18/block/mq-deadline.c)
 - [Cgroup v2 IO 与 writeback](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - [systemd resource-control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
-- [Orchestrator 资源池字段](https://github.com/kuasar-sandbox/orchestrator/blob/1d82400e202d894390e409b385233a8f1b7937e7/config/resource_pools.go)
-- [Orchestrator unit 安装](https://github.com/kuasar-sandbox/orchestrator/blob/1d82400e202d894390e409b385233a8f1b7937e7/internal/orch/units.go)
+- [Orchestrator 资源池字段](https://github.com/kuasar-sandbox/orchestrator/blob/main/config/resource_pools.go)
+- [Orchestrator unit 安装](https://github.com/kuasar-sandbox/orchestrator/blob/main/internal/orch/units.go)
+
+[资源控制与用量](resources_zh.md) · [Diff-COW 配置](configuration_zh.md#diff-cow-policy) · [块存储](block-storage_zh.md)

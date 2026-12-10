@@ -30,6 +30,13 @@ and where the default `sandbox-ctl --ch-binary` lookup expects it.
 
 ## 2. Build
 
+Use a Linux build environment with `make`, Git, tar, curl, `sha256sum`, Cargo,
+rustc and the target C linker on `PATH`. A cross build also needs Rust support
+for the target and `aarch64-linux-gnu-gcc` or `x86_64-linux-gnu-gcc` as appropriate.
+The recipe uses the environment's compiler; rustup is not required. The project
+[Workbench](https://github.com/kuasar-sandbox/kuasar-sandbox/blob/main/workbench/README.md)
+provides the maintained build environment.
+
 Run the following commands from `sandboxer/native-deps`:
 
 ```bash
@@ -46,11 +53,28 @@ A fresh `make cloud-hypervisor` performs these steps:
 4. Build `cloud-hypervisor` with Cargo when the target or its material records are absent.
 5. Copy the artifact to this directory's `bin/<arch>/cloud-hypervisor`.
 
-An existing target with its build report and link map is skipped. Delete that
-output, or run `make clean`, before
-rerunning to force a rebuild. In particular, formatting a changed patch does not
-by itself invalidate the existing binary. `make clean` removes the native build
-output and `bin/`, but preserves the source patch workspace and tarball cache.
+The `make cloud-hypervisor` file target is skipped whenever its output binary
+already exists. `make ch-build` invokes the build stage directly; that stage
+reuses a binary only when its nonempty build report and link map also exist.
+Use `make ch-build` to repair missing material records from the matching source.
+After editing the active source tree and exporting its complete patch series,
+delete the output binary or run `make clean` before rebuilding. Formatting a
+changed patch does not itself invalidate an existing binary. `make clean` removes the selected native build
+output and all native `bin/` outputs, but preserves the patch source workspace
+and tarball cache. After a native-only build, run `make cloud-hypervisor` from
+the sandboxer root to update the copy beside `sandbox-ctl`.
+
+If you directly change or replace files in `deps/ch-patches/`, preserve local
+source work and select a fresh `CLOUD_HYPERVISOR_SRC` directory before applying
+and building that series. The apply stage recognizes an existing series by its
+commit count and subjects; it does not compare patch bodies. An unchanged count
+and subjects can therefore leave the old applied source in place. `make clean`
+alone cannot apply changed patch contents. Clean the build output and use the
+same new source selection for the subsequent build and packaging.
+
+<a id="release-materials"></a>
+
+### Packaging and build materials
 
 Build from the selected source with the component Makefile. `release.sh package`
 uses the matching binaries in `bin/<arch>`, or an explicit `RELEASE_BIN_DIR`;
@@ -143,14 +167,22 @@ isolation of untrusted CI candidates.
 ## 3. Patch development cycle
 
 ```bash
-make ch-fetch
+make ch-patches-apply
 cd build/src/cloud-hypervisor
-# Edit the source and record the changes with git commit.
+# Edit and commit changes in the owning functional patch.
 cd ../../..
 make ch-patches-format
 make clean
 make cloud-hypervisor
 ```
+
+Start from the complete applied series: `ch-patches-apply` fetches a fresh source
+tree when needed, then applies the maintained patches. `ch-fetch` alone only
+imports upstream. `ch-patches-format` replaces `deps/ch-patches/*.patch` with
+the complete committed `ch-patches-base..HEAD` series; uncommitted edits are not
+exported. Check `git status` in the source tree before formatting, and review
+the resulting patch diff before rebuilding. A source tree with unexported work
+must be preserved and reviewed when the apply stage refuses it.
 
 Conventions:
 
@@ -162,8 +194,11 @@ Conventions:
   includes its corrections and tests; future maintenance and retirement conditions
   are recorded in the CH owner document.
 - Patch files are stored in commit order in `deps/ch-patches/`.
-- For an upstream CH upgrade, update the pin, fetch/import the intended source,
-  reapply the patches, build, and run the sandboxer and platform E2E suites.
+- For an upstream CH upgrade, update the source pin and checksum and select a
+  fresh `CLOUD_HYPERVISOR_SRC` directory. Fetch/import that source, port the
+  complete patch series, build, and run the sandboxer and platform E2E suites.
+  Fetch skips an existing tree containing `ch-patches-base`; changing the pin
+  or running `make clean` does not replace that source tree.
 - `build/src/cloud-hypervisor` is the patch workspace. Do not remove it before
   exporting local patch work with `ch-patches-format`.
 

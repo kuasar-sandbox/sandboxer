@@ -14,6 +14,16 @@ Memory capacity, Budget, cgroup enforcement and balloon target policy belong to
 The Snapshot metadata schema and publication identity belong to
 [artifacts](artifacts.md#snapshot-format).
 
+## Choose the task
+
+| Task | Start here |
+| --- | --- |
+| Restore a running application | [Runtime restore](runtime.md#restore); Snapshot S contains memory and execution state, while its Sandbox E dependency describes the workload and disks. |
+| Set RAM capacity or the active memory allowance | [Resource terms and enforcement](resources.md#memory-terms); changing lazy-loading policy does not change these limits. |
+| Warm the newest saved memory before it is touched | [Memory prefetch](#prefetch), including its scope, configuration and log results. |
+| Explain page reads or a memory-related failure | [Fault path](#fault-path) and [diagnostics](#memory-diagnostics). |
+| Explain what a new snapshot saves | [Checkpoint changes](#checkpoint-changes) and the [Snapshot schema](artifacts.md#snapshot-format). |
+
 <a id="backing-memory"></a>
 
 ## Backing memory and ownership
@@ -100,7 +110,53 @@ The shared [source read recovery policy](runtime.md#read-recovery) retains the o
 
 ## Memory prefetch
 
+The default `off` keeps restore on demand. Enable prefetch when the newest saved
+layer represents a useful working set and warming it fits the deployment's I/O
+budget. Save the following fragment as `memory-prefetch.yaml`:
+
+```yaml
+restore:
+  prefetch: memory
+```
+
+Apply it after an existing destination Host configuration, then restore the
+snapshot using the merged result:
+
+```bash
+sandbox-ctl config --config restore-host.yaml:memory-prefetch.yaml \
+  --mode restore --check strict -o restore-prefetch.yaml
+sandbox-ctl run --restore /absolute/path/to/state.snapshot \
+  --config restore-prefetch.yaml --sandbox-id restored-1 --tty=false
+```
+
+The [restore workflow](runtime.md#restore) supplies the compatible runtime and
+Host bindings. The source checkout also includes an annotated
+[prefetch policy example](../examples/restore-prefetch-memory.yaml).
+
 `restore.prefetch: memory` is a host-only optimization. It warms the current S self's file page cache or Manifest chunks, excluding parent memory layers and disk streams. The call receives the opened root stream, so its scope may also include S's bounded ZIP metadata tail; it is not a memory-payload-only section. It changes neither sparse truth, fault ordering, C0, S, nor memory parents. The default is `off`. An invalid configured mode fails validation before side effects; lack of prefetch capability or a prefetch I/O failure is best-effort and does not fail restore. It is logged and restore continues on demand. The asynchronous task is canceled and joined before its streams close. See [prefetch.go](../pkg/restore/prefetch.go) and its call in [restore.go](../pkg/restore/restore.go).
+
+The `memory prefetch` log prefix reports the asynchronous task separately from
+restore readiness:
+
+| Log result | Meaning |
+| --- | --- |
+| `started` | Warmup has begun; the VM can still fault pages on demand. |
+| `advised` with `backend=file` | File warmup advice was submitted; it does not certify that every page is resident. |
+| `completed` with `backend=manifest` | The selected root stream's prefetch completed; parent memory and disks remain outside its scope. |
+| `skipped reason=no_capability` | The selected source has no prefetch implementation; restore continues on demand. |
+| `failed ... restore_continues=on_demand` or `canceled` | Warmup did not finish. Required runtime reads continue to follow their normal recovery and cancellation policy. |
+
+<a id="memory-diagnostics"></a>
+
+## Diagnose memory and restore behavior
+
+| Symptom | Check and interpretation |
+| --- | --- |
+| Startup fails when creating or registering userfaultfd | Inspect the first Host error, kernel features and the process's UFFD permissions. Use the matching patched VMM. The mandatory [backend guard](#uffd-registration) must succeed; disabling it is not a supported recovery path. |
+| Restore becomes ready but later work waits for memory | Lazy restore may read untouched parent data on the first access. Check source availability and [required-read recovery](runtime.md#read-recovery); successful prefetch of S does not warm its parents or all disks. |
+| Prefetch fails but restore succeeds | Warmup is best-effort. Use the log result above to distinguish a skipped/failed optimization from a required source-read failure. |
+| Guest memory usage differs from Host RSS or configured RAM | Compare the [resource definitions](resources.md#memory-terms) and [usage memory calculation](resources.md#memory-observations). Capacity, Budget, physical residency and sampled Guest occupancy measure different things. |
+| Snapshot size differs from configured RAM or the last snapshot | Capture uses sparse content, explicit Zero, dirty tracking and eligible history. Compare the [capture mode](#checkpoint-changes) and reachable artifact graph, including parents, rather than only the new S file. |
 
 <a id="checkpoint-changes"></a>
 
@@ -116,7 +172,7 @@ the capture mode and dirty selection described below. The immutable
 layout is streamed after releasing that lock; no handler state is consumed or
 reset on capture success/failure. Zero remains opaque through local merge,
 tarstream, Bundle/ingest, publication and restore. No full-RAM materialization,
-new ZIP entry or cumulative dirty log is required. See [release fix #378](https://github.com/kuasar-sandbox/sandboxer/issues/378).
+new ZIP entry or cumulative dirty log is required. See the [capture layout implementation](../pkg/uffd/capture_layout.go).
 
 With cumulative CH logging, default `merge_ref=true` captures changes since
 the instance's fixed runtime baseline B, then absorbs the eligible local history.
