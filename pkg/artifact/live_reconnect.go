@@ -56,7 +56,9 @@ func ReconnectLive(ctx context.Context, groups []LiveReconnectGroup) error {
 						o.mu.Unlock()
 						return err
 					}
-					ref.Source = request.Source
+					// Keep routing through the trusted binding when its dial address
+					// changes. Public aliases still assert their original endpoint.
+					ref.Source = "b" + id
 					refs = append(refs, ref.String())
 				}
 			}
@@ -90,7 +92,7 @@ func ReconnectLive(ctx context.Context, groups []LiveReconnectGroup) error {
 					}
 				}
 			}
-			if err := o.launch(ctx, live.Input{Source: request.Source, Endpoint: request.Endpoint}, refs, map[int]*os.File{request.Endpoint.FD: request.File}); err != nil {
+			if err := o.launch(ctx, live.Input{Source: "b" + id, Endpoint: request.Endpoint}, refs, map[int]*os.File{request.Endpoint.FD: request.File}); err != nil {
 				return err
 			}
 		}
