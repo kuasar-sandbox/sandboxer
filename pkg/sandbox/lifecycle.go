@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,6 +45,7 @@ import (
 
 // RunOptions controls a single sandbox-ctl run invocation.
 type RunOptions struct {
+	throttle                 *throttleDrain
 	RunID                    string // exact execution identity, independent of retained disks
 	runtime                  *Runtime
 	captureAttempt           *captureAttempt
@@ -676,74 +676,6 @@ func restoreVMMMemoryHigh(cgroupPath string, previous []byte) (bool, error) {
 	return true, nil
 }
 
-// memoryHighThrottleDrain covers Linux's maximum per-batch memory.high delay
-// (2 seconds) plus a small scheduling margin. Raising memory.high stops new
-// throttling, but it does not wake a task already sleeping in
-// mem_cgroup_handle_over_high. CH deliberately keeps its vCPU kick signal
-// blocked outside KVM_RUN, so snapshot and ordered shutdown must let that
-// existing sleep expire before starting CH's one-second acknowledgement
-// window. A zero memory.events.local high counter proves that this cgroup has
-// never entered the throttle; otherwise a below-watermark point sample alone
-// is insufficient and the path drains conservatively.
-const memoryHighThrottleDrain = 2100 * time.Millisecond
-
-func vmmMemoryHighThrottleDrainDelay(cgroupPath string, previous []byte) time.Duration {
-	if cgroupPath == "" || previous == nil {
-		return 0
-	}
-	high, err := strconv.ParseUint(strings.TrimSpace(string(previous)), 10, 64)
-	if err != nil {
-		return 0
-	}
-	currentRaw, err := os.ReadFile(filepath.Join(cgroupPath, "memory.current"))
-	if err != nil {
-		return memoryHighThrottleDrain
-	}
-	current, err := strconv.ParseUint(strings.TrimSpace(string(currentRaw)), 10, 64)
-	if err != nil {
-		return memoryHighThrottleDrain
-	}
-	if current > high {
-		return memoryHighThrottleDrain
-	}
-	eventsRaw, err := os.ReadFile(filepath.Join(cgroupPath, "memory.events.local"))
-	if err != nil {
-		return memoryHighThrottleDrain
-	}
-	fields := strings.Fields(string(eventsRaw))
-	for i := 0; i+1 < len(fields); i += 2 {
-		if fields[i] != "high" {
-			continue
-		}
-		highEvents, err := strconv.ParseUint(fields[i+1], 10, 64)
-		if err != nil || highEvents > 0 {
-			return memoryHighThrottleDrain
-		}
-		return 0
-	}
-	// Without an authoritative zero high-event count, a below-watermark
-	// sample cannot exclude a task that is still serving an earlier delay.
-	return memoryHighThrottleDrain
-}
-
-func waitVMMMemoryHighThrottleDrain(delay time.Duration, chExited <-chan struct{}) error {
-	if delay <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	if chExited == nil {
-		<-timer.C
-		return nil
-	}
-	select {
-	case <-timer.C:
-		return nil
-	case <-chExited:
-		return fmt.Errorf("Cloud Hypervisor exited while draining memory.high throttles")
-	}
-}
-
 // processSignaler is the subset of *os.Process needed by
 // waitForCHWithSignalEscalation, exposed for testability.
 type processSignaler interface {
@@ -751,6 +683,7 @@ type processSignaler interface {
 }
 
 type chShutdownOptions struct {
+	throttle *throttleDrain
 	deadline func() time.Time
 	frozen   func() bool
 }
@@ -792,8 +725,7 @@ func waitForCHWithSignalEscalation(
 	isFrozen := func() bool { return control.frozen != nil && control.frozen() }
 	var killTimer *time.Timer
 	var killCh <-chan time.Time
-	var drainTimer *time.Timer
-	var drainCh <-chan time.Time
+	var drainCh <-chan error
 	var memoryHighLockRetryTimer *time.Timer
 	var memoryHighLockRetryCh <-chan time.Time
 	var memoryHighLockRetryDeadline time.Time
@@ -871,11 +803,14 @@ func waitForCHWithSignalEscalation(
 				if previousHigh != nil && strings.TrimSpace(string(previousHigh)) != "max" {
 					logf("received %v, lifted VMM memory.high for ordered shutdown", sig)
 				}
-				if drainDelay := vmmMemoryHighThrottleDrainDelay(cgroupPath, previousHigh); drainDelay > 0 {
-					logf("received %v, waiting %s for existing VMM memory.high throttles to drain", sig, drainDelay)
+				if lock != nil && control.throttle != nil && !isFrozen() {
+					deadline := time.Now().Add(memoryHighThrottleDrain)
 					pendingShutdownSignal = sig
-					drainTimer = time.NewTimer(drainDelay)
-					drainCh = drainTimer.C
+					result := make(chan error, 1)
+					drainCh = result
+					go func() {
+						result <- control.throttle.wait(shutdownCtx, lock, nil, deadline, logf)
+					}()
 					return
 				}
 				useAPI = true
@@ -902,11 +837,6 @@ func waitForCHWithSignalEscalation(
 					memoryHighLockRetryTimer = nil
 				}
 				memoryHighLockRetryCh = nil
-				if drainTimer != nil {
-					drainTimer.Stop()
-					drainTimer = nil
-				}
-				drainCh = nil
 				if killTimer != nil {
 					killTimer.Stop()
 				}
@@ -916,9 +846,17 @@ func waitForCHWithSignalEscalation(
 			memoryHighLockRetryCh = nil
 			memoryHighLockRetryTimer = nil
 			attemptShutdownRequest(pendingShutdownSignal)
-		case <-drainCh:
+		case err := <-drainCh:
 			drainCh = nil
-			drainTimer = nil
+			if shutdownCtx.Err() != nil {
+				// Escalation has already been requested or is due.
+				continue
+			}
+			if err != nil {
+				logf("memory.high: %v, terminating CH", err)
+				_ = proc.Signal(syscall.SIGKILL)
+				continue
+			}
 			finishShutdownRequest(pendingShutdownSignal, true)
 		case err := <-apiResult:
 			apiResult = nil
@@ -936,10 +874,6 @@ func waitForCHWithSignalEscalation(
 				cancelShutdown()
 			}
 			apiResult = nil
-			if drainTimer != nil {
-				drainTimer.Stop()
-			}
-			drainCh = nil
 			if memoryHighLockRetryTimer != nil {
 				memoryHighLockRetryTimer.Stop()
 			}
@@ -953,8 +887,9 @@ func waitForCHWithSignalEscalation(
 			if memoryHighLockRetryTimer != nil {
 				memoryHighLockRetryTimer.Stop()
 			}
-			if drainTimer != nil {
-				drainTimer.Stop()
+			if drainCh != nil {
+				// Join after cancellation before closing the pinned directory.
+				<-drainCh
 			}
 			if killTimer != nil {
 				killTimer.Stop()
@@ -1095,6 +1030,7 @@ func (q *allQuiescer) Resume() {
 // that owns the bundle holds references; the snapshot path consumes
 // them when a request arrives.
 type SnapshotHandler struct {
+	throttle              *throttleDrain
 	runtime               *Runtime
 	CurrentRun            *artifact.CurrentRun
 	MemoryLayout          snapshot.MemoryLayout
@@ -1297,6 +1233,7 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 			return ctl.Response{}, errors.New("snapshot: Cloud Hypervisor process is not started")
 		}
 	}
+	opts.throttle = h.throttle
 	attempt.outcome = ctl.RuntimeUnchanged
 	resp, err = handleSnapshotRequest(ctx, req, opts, h.Memfd, h.Disks, h.Servers, h.CHSock, h.RunDir, cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
 
@@ -1342,6 +1279,7 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 			return ctl.Response{}, errors.New("export: Cloud Hypervisor process is not started")
 		}
 	}
+	opts.throttle = h.throttle
 	attempt.outcome = ctl.RuntimeUnchanged
 	return handleExportRequest(ctx, req, opts, h.Disks, h.Servers, h.CHSock, h.RunDir,
 		cgroupPath, chExited, chProcess, h.Pinger, h.Forwarder, h.Reattach, h.Memory, h.Logf)
@@ -1584,7 +1522,7 @@ func handleExportRequest(
 	if opts.usageSampler != nil {
 		opts.usageSampler.Pause()
 		defer func() {
-			if (err != nil && !isTerminalCaptureError(err)) || req.ResumeAfter {
+			if !isTerminalCaptureError(err) && (err != nil || req.ResumeAfter) {
 				opts.usageSampler.Resume()
 			}
 		}()
@@ -1618,10 +1556,8 @@ func handleExportRequest(
 			err = errors.Join(err, memoryHighLock.Close())
 		}
 	}()
-	if delay := vmmMemoryHighThrottleDrainDelay(cgroupPath, previousMemoryHigh); delay > 0 {
-		if err := waitVMMMemoryHighThrottleDrain(delay, chExited); err != nil {
-			return ctl.Response{}, fmt.Errorf("export: drain VMM memory.high throttles: %w", err)
-		}
+	if drainErr := opts.drainBeforeCapture(ctx, memoryHighLock, chExited, chProcess, forwarder, logf); drainErr != nil {
+		return ctl.Response{}, fmt.Errorf("export: drain VMM memory.high throttles: %w", drainErr)
 	}
 	recoveryTerminated := false
 	if forwarder != nil {
@@ -1996,7 +1932,7 @@ func handleSnapshotRequest(
 	if opts.usageSampler != nil {
 		opts.usageSampler.Pause()
 		defer func() {
-			if (err != nil && !isTerminalCaptureError(err)) || req.ResumeAfter {
+			if !isTerminalCaptureError(err) && (err != nil || req.ResumeAfter) {
 				opts.usageSampler.Resume()
 			}
 		}()
@@ -2078,13 +2014,9 @@ func handleSnapshotRequest(
 			}
 		}
 	}()
-	if drainDelay := vmmMemoryHighThrottleDrainDelay(cgroupPath, previousMemoryHigh); drainDelay > 0 {
-		logf("snapshot: waiting %s for existing VMM memory.high throttles to drain", drainDelay)
-		if drainErr := waitVMMMemoryHighThrottleDrain(drainDelay, chExited); drainErr != nil {
-			return ctl.Response{}, fmt.Errorf("snapshot: drain VMM memory.high throttles: %w", drainErr)
-		}
+	if drainErr := opts.drainBeforeCapture(ctx, memoryHighLock, chExited, chProcess, forwarder, logf); drainErr != nil {
+		return ctl.Response{}, fmt.Errorf("snapshot: drain VMM memory.high throttles: %w", drainErr)
 	}
-
 	dropCachesResult := proto.DropCachesUnknown
 	guestQuiesced := false
 

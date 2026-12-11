@@ -69,7 +69,9 @@ VMM cgroup 必须预先存在，并委派所需 controller。目录由 operator/
 
 ### Memory enforcement
 
-Static/dynamic cgroup模式在CH pause前lift可能竞争的`memory.high`,并等待已有high事件drain. Snapshot/export recovery恢复原值. VMM cgroup只承载CH进程,不把`sandbox-ctl`自身算入workload Budget.
+静态和动态 cgroup 模式下，内存快照、在线磁盘导出和 VMM 有序关机会临时将 VMM 的 `memory.high` 提升到 `max`，检查 Cloud Hypervisor 各线程的运行进展，包括设备线程和 API 线程。历史 high 事件不会触发固定等待。即使本组计数为零，线程仍可能在等待上级限流结束。无法确认进展时，为已有的节流睡眠预留最多 2.1 秒。上级持续施加的新限流仍可能延长操作耗时。捕获恢复时会还原先前的水位。
+
+只有受管 runner 通过目录 FD 传入专属 `vmm/` 叶组时，宿主机才会尝试主动唤醒。若发现 CH 线程正在 `mem_cgroup_handle_over_high` 中睡眠，宿主机可请求冻结该组并立即撤销一次，随后重新检查线程进展。runner 需要独占该组的冻结控制权，请勿同时使用其他冻结管理程序。共享组、已有冻结请求或受限的上级会阻止主动唤醒。尝试后仍无法确认解冻时，宿主机会终止该 VMM 并报告操作失败。捕获仍需获得独立的 Guest quiesce 确认。`sandbox-ctl` 始终运行在 VMM 组外。
 
 <a id="cpu-enforcement"></a>
 
