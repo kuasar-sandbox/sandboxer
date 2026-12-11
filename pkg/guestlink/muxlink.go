@@ -66,9 +66,9 @@ const (
 // A failed attach handshake is ambiguous: the guest may have accepted the
 // request and replaced its MUX before the acknowledgement was lost. Keep
 // retrying transient/ambiguous handshake failures with bounded exponential
-// backoff until the lifecycle owner cancels ctx or the 30-second recovery budget expires. The Guest orders lifecycle
-// requests at admission, so a delayed earlier attach cannot overtake a later
-// one. An explicit protocol rejection or a local bridge failure is not
+// backoff until the lifecycle owner cancels ctx or the 30-second recovery
+// budget expires. The Guest orders lifecycle requests at admission, so a delayed
+// earlier attach cannot overtake a later one. An explicit protocol rejection or a local bridge failure is not
 // transient and is returned immediately.
 //
 // Used after failed capture recovery and snapshot resume. The caller owns the

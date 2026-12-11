@@ -108,6 +108,9 @@ func TestMUXLinkReattachRetriesAmbiguousAckUntilRecovered(t *testing.T) {
 			return
 		}
 		attempt := requests.Add(1)
+		if request.Epoch != uint32(attempt) {
+			t.Errorf("attach epoch = %d, want attempt %d", request.Epoch, attempt)
+		}
 		if request.Type != proto.TypeAttach {
 			t.Errorf("request type = %q", request.Type)
 			return
