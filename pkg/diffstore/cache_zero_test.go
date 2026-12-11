@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
 )
 
 func requireActiveKinds(t *testing.T, cow *Disk, kinds []sparse.RunKind) {
@@ -308,7 +309,7 @@ func TestCheckpointCachedZeroSameKindBatchBounds(t *testing.T) {
 	close(batches) // Drain joined the beforeWrite callbacks for this owner.
 	large := false
 	for batch := range batches {
-		if batch[0] > maxWritebackMutations || batch[1] > maxWritebackPages {
+		if batch[0] > maxWritebackMutations || batch[1] > versioned.MaxBatchPages {
 			t.Fatalf("unbounded Data/Zero batch: %v", batch)
 		}
 		if batch[1] != 0 && batch[1] != batch[0] {

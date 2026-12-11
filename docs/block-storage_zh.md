@@ -404,8 +404,8 @@ WRITE_ZEROES 或按内容扫描的压缩。
 重新出现。Zero 没有 4 KiB payload。Data 转 Zero 时清零旧 buffer 并归还到有界 Data 池；
 后续部分写取得已清零 buffer，保留写入范围外为零，不读取旧后端、template 或 base。
 
-每盘 worker 每批只处理一种页：最多 256 个 Data 页进入 1 MiB 工作区，
-或最多 1024 个 Zero 页且不使用 payload 工作区。正常选批保留最老 eligible FIFO 锚点。
+每盘 worker 从队列中最早可回写的脏页开始，每次按逻辑邻接关系选择最多 256 个 Data 页，
+或批量处理最多 1024 个 Zero 页。v4 每个事务最多冻结 64 个 Data 页，Zero 不使用 payload 工作区。
 `Store.DiscardPages` 校验有界且不重复的块集合，合并相邻范围，连同 presence 和
 retirement 更新一起移除映射。在预分配或 Data/redo 写入前精确检查已有元数据页的
 redo 镜像数量，超限窗口重建为较小事务，保留原 1536 页预算。此机制约束批次大小，
@@ -413,10 +413,11 @@ redo 镜像数量，超限窗口重建为较小事务，保留原 1536 页预算
 
 只有 `Store.WritePagesForCache` 可以把耗尽的 Data 预留 ENOSPC/EDQUOT 暂缓为
 `SpacePressureError`：失败槽清理必须成功，失败事务尚未写 Data/redo，且 Store 仍
-健康；此前 64 页事务可能已经提交。Worker 保持原 Data 窗口冻结，捕获同盘当前 dirty
-Zero，以每批最多 1024 页完成这个有限集合，再对原 Data 窗口重试恰好一次。后到 Zero
-不能延长恢复；全程保留 active I/O 所有权及未完成的额度。Zero 失败、Data 重试失败
-或独立出现的 cache fatal 均进入既有 sticky failure。普通 `Store.WritePages` 保留
+健康。worker 只冻结失败事务的 Data 页，收集同盘当前已接受的脏 Zero 页，
+以每批最多 1024 页处理完该集合，然后只重试失败事务一次。已提交的页面可接受新写入，
+不会重放旧数据。后到的 Zero 不会延长恢复过程。worker 在恢复期间持有活动 I/O 的所有权，
+保留尚未提交的脏页额度。Zero 失败、Data 重试失败或独立出现的 cache fatal 均进入
+既有 sticky failure。普通 `Store.WritePages` 保留
 原校验、重复块行为及预留耗尽后的 sticky failure 契约。
 
 若任一额度阻止 cold/clean Zero 准入，且同盘没有已经计入额度、可以释放额度的 Zero，
@@ -648,13 +649,18 @@ goroutine 或无界 payload 队列。块条带锁序列化前台同块访问；w
 
 ### 回写与 FLUSH
 
-每个可写磁盘一个 worker，拥有独立 dirty FIFO、kick 和聚合窗口。正常选批以本盘最老
-eligible 脏页为锚点，热点覆盖不移到队尾。每批限于同种类：最多 256 个 Data 页（1 MiB）
-或 1024 个 Zero 页，不填 hole 或预分配间隙。固定 1 ms 聚合窗口让低速流量推进。
+每个可写磁盘有独立的回写 worker、脏页队列、唤醒机制和聚合窗口。worker 从本盘最早
+可回写的脏页开始选批，热点覆盖不移到队尾。每次选择最多 256 个 Data 页（1 MiB）
+或 1024 个 Zero 页，不填充空洞或预分配间隙。v3 一次冻结整批 Data。v4 保持选页顺序，
+每次只冻结当前事务的最多 64 个 Data 页，提交成功后立即归还这批脏页额度。后续页面留在
+脏队列中，仍可覆盖写。若 Discard 命中计划中尚未冻结的 Data 页，缓存会取消该页的原回写计划，
+并将替代它的 Zero 排到队尾。
+固定 1 ms 聚合窗口让低速流量持续推进。
 普通写入和单盘 Drain 只唤醒本盘；共享容量/脏额度压力、全量 Drain 及 fatal 关闭唤醒所有相关 worker。
-选中的页成为冻结 writeback，仍可读取，同页写等待。v3 将冻结 Data 页直接复制到
-每文件 aligned MAP_SHARED 写工作区，在该副本上加密。v4 先将每个物理连续区间复制到
-有界 heap 事务 buffer 并加密，再复制到共用 direct-I/O 池的 buffer 中执行 syscall。
+冻结页仍可读取，同页写入需要等待回写完成。v3 将冻结 Data 页直接复制到
+每文件 aligned MAP_SHARED 写工作区，在该副本上加密。v4 在物理连续区间仅含一个明文页时，
+将该页直接复制到共用 direct-I/O 池的缓冲区。对于多页连续区间或加密写入，v4 先在有界的
+堆缓冲区中组装数据，按需加密该副本，再复制到池内缓冲区执行系统调用。
 两者都不持有 cache/global 锁执行 I/O。Cache page payload 保持明文，不直接作为
 syscall buffer。前台读暂存与写暂存分开；v4 读写共用进程级 I/O 池。
 独立 worker 消除唯一 cache worker 带来的跨盘串行等待，不隔离共享缓存容量、v4 的四个
@@ -666,8 +672,8 @@ Worker 通过有界页索引收集同文件连续脏邻居，不要求到达顺�
 
 Zero 批次只写元数据，不复制或加密 payload；成功后归还总量和两级脏额度，不占 clean LRU。
 待回写 Zero 仍占额度、可能淘汰不相关 clean Data，并增加同页写等待。
-`WrittenBytes` 只计已完成的逻辑 Data，不计 Zero 或有界[空间压力恢复](#discard-and-reclamation)
-中重放的前缀。后端元数据工作仍在 Store 内串行，不相关 cache miss 仍可能等待。
+`WrittenBytes` 只计已完成的逻辑 Data，[空间压力恢复](#discard-and-reclamation)后重试成功的
+数据只计一次，Zero 不计入。后端元数据工作仍在 Store 内串行，不相关 cache miss 仍可能等待。
 缓存 ACK 不承诺宿主空间可立即复用。
 
 健康且合法的 guest **FLUSH 是 no-op**，不发起回写、不等待脏页、不调用 Drain、fsync 或
@@ -734,8 +740,16 @@ B+ 树映射到物理槽。4 KiB 索引页包含 16 字节页头和最多 255 �
 项中的整数使用 little-endian；数据槽与索引槽独立。header 绑定 DiffID、不可变 BaseID、
 逻辑容量和加密策略；control 页保存活动根、epoch、当前捕获标记、版本链、空闲/垃圾链
 。原 cursor 字段保留，纯 GC 扫描进度改为只保存在内存。版本记录保存 ID、根、epoch、前驱/后继及 visible/retained 状态；
-槽 descriptor 保存出生 epoch、种类和链指针。512 页有界元数据缓存不为全部版本
-建立全盘逻辑块映射。原始页和解码节点共用此预算，每个 owner/view 约 4 MiB。
+槽 descriptor 保存出生 epoch、种类和链指针。活动 Store 和导出视图各自维护有界元数据缓存，
+都不需要为所有版本建立全盘逻辑块映射。
+
+活动 Store 使用 512 项 LRU。B+ 树节点通过解码和校验后，缓存只保留解码后的条目，
+释放原始页。为减少离散访问的索引读取，另用一张表保存最多 384 个已淘汰的内部节点。
+命中时，节点按新读入的页面重新进入 LRU。映射到同一表项的节点会相互替换。
+两处合计最多保存 3.5 MiB 的原始页或节点条目，管理开销另计。
+每个导出视图只使用自己的 512 项 LRU，可同时保留原始页和解码后的条目，
+两者合计最多 4 MiB，管理开销另计。
+
 四个共享匿名 8 MiB direct-I/O 工作区将进程级对齐暂存空间固定为 32 MiB，
 不随版本数增加；共享映射可安全跨越并发 fork。XTS 使用 512 字节逻辑扇区编号，
 不随 COW 选择的物理槽改变。

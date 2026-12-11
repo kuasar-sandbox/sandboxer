@@ -533,9 +533,10 @@ Zero has no 4 KiB payload. Data-to-Zero clears and returns the old buffer to the
 bounded Data pool; a later partial write acquires a zeroed buffer and preserves
 zero outside the written span without reading the old backend, template or base.
 
-Each disk's worker batches one kind at a time: at most 256
-Data pages in the 1 MiB workspace, or 1024 Zero pages without a payload workspace.
-Normal selection retains the oldest eligible FIFO anchor. `Store.DiscardPages`
+Each disk's worker plans up to 256 Data pages in FIFO and neighbour order
+or batches up to 1024 Zero pages without a payload workspace. For v4 Data it
+freezes at most 64 pages per transaction. Selection starts from the oldest
+eligible page. `Store.DiscardPages`
 validates a bounded set of distinct blocks, combines adjacent ranges and removes
 their mappings with presence and retirement updates. Its exact existing-page
 redo-image count is checked before preallocation or data/redo writes; an oversized
@@ -546,14 +547,15 @@ range.
 Only `Store.WritePagesForCache` can defer exhausted Data-reservation
 ENOSPC/EDQUOT as `SpacePressureError`: failed-slot cleanup must have succeeded,
 the failing transaction must have written no Data/redo, and the Store must remain
-healthy. Earlier 64-page transactions may already have committed. The worker
-keeps the original Data window frozen, captures the same disk's currently dirty
-Zero pages, completes that finite cohort in batches of at most 1024, then retries
-the original Data window exactly once. New Zero arrivals cannot extend this
-recovery. Active-I/O ownership and unfinished quotas remain held throughout;
-Zero failure, retry failure or an independently fatal cache stops progress through
-the existing sticky-failure path. Ordinary `Store.WritePages` retains its original
-validation, duplicate-block behavior and sticky reservation-failure contract.
+healthy. The worker keeps only the failed Data transaction frozen. It captures
+the same disk's currently dirty Zero pages, completes that finite cohort in batches
+of at most 1024, then retries the failed transaction once. Previously committed
+pages can accept new writes and are never replayed. New Zero arrivals cannot
+extend this recovery. The worker retains ownership of active I/O and the dirty
+charges for outstanding pages. A Zero failure, retry failure or an independent
+cache failure stops progress through the existing sticky-failure path. Ordinary
+`Store.WritePages` retains its validation, duplicate-block behavior and sticky
+reservation-failure contract.
 
 When any quota blocks admission of a cold/clean Zero and no already charged
 Zero on that disk can release quota, DISCARD uses the synchronous single-page
@@ -865,17 +867,22 @@ not acquire these locks.
 
 Each writable disk has one worker with its own dirty FIFO, kick and aggregation
 window. It normally anchors each batch on that disk's oldest eligible dirty page.
-Hot overwrites do not move a page to the tail. Each worker batches one kind:
-up to 256 Data pages (1 MiB) or 1024 Zero pages, without filling holes or
-preallocating gaps. A fixed 1 ms
-aggregation window allows low-rate traffic to progress. Normal writes and a
-single-disk Drain wake only that disk; shared capacity/dirty pressure, a shared
-Drain and fatal shutdown wake all affected workers. Selected pages become frozen
-writeback: reads remain possible and same-page writes wait. v3 copies frozen Data pages
+Hot overwrites do not move a page to the tail. A worker selects up to 256 Data
+pages (1 MiB) or 1024 Zero pages without filling holes or preallocating gaps.
+v3 freezes the whole Data batch. v4 preserves the selected order and freezes at
+most 64 Data pages at a time. Each completed transaction releases its dirty
+charges immediately. Later pages remain writable on the FIFO. A discard removes
+the block from the pending Data plan and queues the replacement Zero at the tail.
+A fixed 1 ms aggregation window allows low-rate traffic to progress. Normal writes
+and a single-disk Drain wake only that disk. Shared capacity or dirty pressure,
+a shared Drain and fatal shutdown wake all affected workers. Frozen pages remain readable.
+Writes to those pages wait for completion. v3 copies frozen Data pages
 directly into its per-file aligned MAP_SHARED write workspace and encrypts that
-copy. v4 first copies/encrypts each contiguous physical run in a bounded heap
-transaction buffer, then copies it into a shared direct-I/O pool buffer for the
-syscall. Both perform I/O without cache or global locks. Cache page payloads stay
+copy. For a contiguous physical run of one unencrypted page, v4 copies the
+page directly into a shared direct-I/O pool buffer. For multi-page runs or
+encrypted writes, v4 assembles the run in a bounded heap buffer, encrypts that
+copy when configured, then copies it into the pool buffer for the syscall.
+Both perform I/O without cache or global locks. Cache page payloads stay
 plaintext and never become syscall buffers. Foreground read staging is separate
 from write staging; v4 reads and writes borrow from the same process-wide I/O pool.
 Independent workers remove the single cache worker's cross-disk serialization,
@@ -891,8 +898,8 @@ and Drain interrupt it. An already aggregated backlog proceeds without a new
 Zero batches write metadata without copying or encrypting payload, and successful
 Zero entries release total and both dirty reservations rather than occupying the
 clean LRU. Pending Zero still consumes quota, can evict unrelated clean Data and can increase
-same-page write waits. `WrittenBytes` counts completed logical Data only, excluding
-Zero and replayed prefixes during the bounded [space-pressure recovery](#discard-and-reclamation).
+same-page write waits. `WrittenBytes` counts completed logical Data once, including
+a successful [space-pressure retry](#discard-and-reclamation). Zero contributes no bytes.
 Backend metadata work remains serialized inside the Store, so unrelated cache
 misses can still wait. A cached ACK does not promise immediately reusable host
 space.
@@ -978,10 +985,19 @@ The header binds DiffID, immutable BaseID, logical capacity and encryption polic
 the control page names the active root, epoch, current-capture marker, checkpoint
 chain and free/garbage lists. The existing cursor field is reserved; pure GC progress is now in memory. Each checkpoint record stores
 its ID, root, epoch, predecessor/successor and visible/retained state. Slot
-descriptors record birth epoch, kind and chain linkage. The 512-page bounded
-metadata cache does not build an all-block in-memory map of every version.
-Raw and decoded pages share this budget (about 4 MiB per owner/view). Four shared
-anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
+descriptors record birth epoch, kind and chain linkage. Each active store and export view has
+its own bounded metadata cache. Neither builds a full block map for every version.
+
+The active store uses a 512-entry LRU. Once a B+ tree node has been decoded
+and validated, its entries replace the raw page in memory. A separate table
+holds up to 384 evicted internal nodes to reduce index reads for scattered
+accesses. A hit returns the node to the LRU in the same position as a fresh
+read. Entries that map to the same table slot can replace each other. The two
+structures hold at most 3.5 MiB of page or entry data per store, plus bookkeeping.
+An export view uses only its 512-entry LRU and can retain both representations
+of a node (up to 4 MiB of page and entry data per view).
+
+Four shared anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
 32 MiB, independently of checkpoint count; shared mappings remain safe across
 concurrent fork. XTS uses 512-byte logical sector numbers, regardless of the
 physical slot selected by COW.
