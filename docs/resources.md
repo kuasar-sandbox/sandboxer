@@ -76,7 +76,9 @@ swap was disabled. See [cgroup.go](../pkg/resctl/cgroup.go).
 
 ### Memory enforcement
 
-Static/dynamic cgroup modes lift a potentially competing `memory.high` before CH pause and wait for existing high events to drain. Snapshot/export recovery restores the previous value. The VMM cgroup contains CH, not sandbox-ctl itself; sandbox-ctl is not charged to that workload Budget.
+In static and dynamic cgroup modes, snapshot, online export and ordered VMM shutdown temporarily raise the VMM's `memory.high` to `max`. They check the progress of all Cloud Hypervisor threads, including device and API threads. A historical high event does not impose a fixed sleep. A zero local count cannot exclude a penalty incurred under an ancestor. When progress cannot be confirmed, allow up to 2.1 seconds for an existing penalty. New pressure in an ancestor can still delay the operation. Capture recovery restores the previous setting.
+
+Only a managed runner with a dedicated `vmm/` leaf and an inherited directory descriptor can request an early wake. If a CH thread is sleeping in `mem_cgroup_handle_over_high`, the host may briefly request a freeze and immediately withdraw it once, then recheck progress. This requires exclusive freezer control by the runner. Do not run another freezer manager on that leaf. A shared group, a pre-existing freeze or a restrictive ancestor prevents the wake attempt. If the host cannot verify thaw after the attempt, it terminates the VMM and fails the operation. The separate Guest quiesce acknowledgement remains mandatory for capture. `sandbox-ctl` runs outside the VMM group.
 
 <a id="cpu-enforcement"></a>
 
