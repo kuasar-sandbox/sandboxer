@@ -57,7 +57,20 @@ func ParseHostRetirement(raw string) (*HostRetirementPermit, error) {
 	return &p, nil
 }
 
+// These values describe one Runtime's readiness after a particular checkpoint
+// attempt. They never certify a committed artifact or released resources.
+const (
+	RuntimeUnchanged   = "unchanged"
+	RuntimeRecovered   = "recovered"
+	RuntimeRecovering  = "recovering"
+	RuntimeTerminating = "terminating"
+	RuntimeUnknown     = "unknown"
+)
+
 type CaptureStateQuery struct {
+	// CheckpointID selects a single operation on this exact running instance.
+	// This query takes precedence over capability and historical RAM queries.
+	CheckpointID string `json:"checkpoint_id,omitempty"`
 	// ForCapture asks for current-run capture capability. Historical holders
 	// never block capture. False reports whether any capture still retains RAM.
 	ForCapture                  bool   `json:"for_capture,omitempty"`
@@ -68,7 +81,10 @@ type CaptureStateQuery struct {
 }
 
 type CaptureState struct {
-	LifecycleVersion int `json:"lifecycle_version"`
+	// An operation query must echo all four IDs, even for RuntimeUnknown.
+	CheckpointID     string `json:"checkpoint_id,omitempty"`
+	RuntimeOutcome   string `json:"runtime_outcome,omitempty"`
+	LifecycleVersion int    `json:"lifecycle_version"`
 	// RetentionSupported is populated for capture-admission queries. Nil is
 	// an older peer with no capability answer, not evidence of a sync path.
 	RetentionSupported *bool  `json:"retention_supported,omitempty"`
@@ -80,7 +96,17 @@ type CaptureState struct {
 	Pending            bool   `json:"pending"`
 }
 
+func (q CaptureStateQuery) Validate() error {
+	if q.CheckpointID != "" && (q.SandboxID == "" || q.InstanceID == "" || q.RunID == "") {
+		return errors.New("checkpoint runtime query requires complete run identity")
+	}
+	return nil
+}
+
 func ReadCaptureState(ctx context.Context, socket string, q CaptureStateQuery) (CaptureState, error) {
+	if err := q.Validate(); err != nil {
+		return CaptureState{}, err
+	}
 	c, close, err := dialContext(ctx, socket)
 	if err != nil {
 		return CaptureState{}, err
@@ -105,6 +131,21 @@ func ReadCaptureState(ctx context.Context, socket string, q CaptureStateQuery) (
 	s := *r.CaptureState
 	if s.SandboxID != q.SandboxID || s.InstanceID != q.InstanceID || s.RunID != q.RunID {
 		return CaptureState{}, errors.New("capture state run identity mismatch")
+	}
+	if q.CheckpointID != "" {
+		if s.CheckpointID == "" && s.RuntimeOutcome == "" {
+			// Older servers ignore the operation selector and answer the
+			// ordinary capture state query.
+			return CaptureState{}, ErrCaptureStateUnsupported
+		}
+		if s.CheckpointID != q.CheckpointID {
+			return CaptureState{}, errors.New("capture state checkpoint identity mismatch")
+		}
+		switch s.RuntimeOutcome {
+		case RuntimeUnchanged, RuntimeRecovered, RuntimeRecovering, RuntimeTerminating, RuntimeUnknown:
+		default:
+			return CaptureState{}, errors.New("invalid capture runtime outcome")
+		}
 	}
 	return s, nil
 }

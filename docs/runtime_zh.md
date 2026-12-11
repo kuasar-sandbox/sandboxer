@@ -647,7 +647,7 @@ local exec 可只给 `--path-id`；若同时给
 `RunRoot/a/ctl.sock`，请求本身不增加 SandboxID 或一致性检查。未给 PathID 时
 继续使用 `RunRoot/SandboxID/ctl.sock`。
 
-`exec` 通过当前 ctl/MUX 创建 sibling process. Export/snapshot 的 quiesce gate 原子阻止新 exec/forward 进入不稳定窗口,并关闭、join 已放行的 exec/forward session;在飞 exec 被终止且不会在 `--resume` 后自动重跑. 应用 cgroup thaw 后，原 VM 上的参与者完成 resume，每个内存恢复实例中的参与者完成 restore。随后 Guest 重新开放 exec、forward、plugin 和应用重启，再向 Host 发送 ACK。详见 [Guest 生命周期约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#lifecycle-hooks)。 Host 在 ACK 与本端 MUX 建立后发布 ready,不会暴露仍处于 quiesce 的 exec gate. Guest mem_report 仅在 ACK 与 guest MUX 建立后恢复. Thaw 失败不发 ACK;ACK 失败不撤销已经完成的 thaw,仍由现有 host recovery/terminal-cleanup 路径负责. Guest `attach` 是幂等恢复操作;host 在 request/ACK 边界不明确时立即重试一次,且整个 dial/ACK 过程受 lifecycle context cancellation 控制.
+`exec` 通过当前 ctl/MUX 创建 sibling process. Export 和 snapshot 先停止接纳新的 exec 和转发会话。若排空 Pinger 或建立 Guest 管理连接失败，保留原有 MUX 和已接纳的会话，包括仍在握手的转发。Host 开始写入 quiesce 请求后，即使丢失回执也要清理会话并恢复原机。quiesce 会终止执行中的 exec，恢复后不会自动重跑。应用 cgroup thaw 后，原 VM 上的参与者完成 resume，每个内存恢复实例中的参与者完成 restore。随后 Guest 重新开放 exec、forward、plugin 和应用重启，再向 Host 发送 ACK。详见 [Guest 生命周期约定](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md#lifecycle-hooks)。 Host 在 ACK 与本端 MUX 建立后发布 ready,不会暴露仍处于 quiesce 的 exec gate. Guest mem_report 仅在 ACK 与 guest MUX 建立后恢复. Thaw 失败不发 ACK;ACK 失败不撤销已经完成的 thaw,仍由现有 host recovery/terminal-cleanup 路径负责. Guest `attach` 是幂等恢复操作;host 在 request/ACK 边界不明确时立即重试一次,且整个 dial/ACK 过程受 lifecycle context cancellation 控制.
 
 Guest 等 exec 输出到达真实 EOF 后才发送 `EXIT_STATUS`，不设置固定的退出后排空
 超时。若后代进程仍持有 stdout/stderr，直接子进程退出后 exec 仍会等待 EOF 或
@@ -875,6 +875,7 @@ usage_request    -> usage_response | error
 resource_stats_request -> resource_stats_response | error
 checkpoint_snapshot_request -> snapshot_done | error
 checkpoint_export_request   -> export_done | error
+capture_state_request       -> capture_state_response | error
 checkpoint_list_request_v2     -> checkpoint_list_chunk_v2* -> checkpoint_list_done_v2 | error
 checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 ```
@@ -889,6 +890,14 @@ checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 response 及输出字段；不能仅给普通捕获请求添加字段来判断能力。不支持的 owner 返回
 `code: "checkpoint_unsupported"`；客户端也识别旧服务端针对这两个捕获类型返回的
 unknown-type 错误。两种情况都不会静默退回磁盘复制捕获。
+
+托管捕获每次使用新的 `checkpoint_id`。在 `capture_state_query` 中携带该 ID
+及精确的 `sandbox_id`、`instance_id`、`run_id`，并核对响应中回显的四项身份。
+处理期间 `runtime_outcome` 为 `recovering`。清理完成且捕获门禁解除后，
+`unchanged` 表示请求在下发 quiesce 前失败，`recovered` 表示已重新连接并恢复。
+进入退出流程时返回 `terminating`。运行时仅在内存中保留最近一次操作的结果。
+`unknown`、身份不匹配或旧端缺少结果时，均无法确认原机已恢复。
+该查询跳过历史内存保存记录，不能据此判断 checkpoint 已提交或 RAM 已释放。
 
 List chunk 的 `checkpoints` 最多携带 128 个精确 `{diff_id,id}` 或 `{memory_id,id}` 引用；最终帧包含
 `checkpoint_count`，空列表的计数为零。未收到最终匹配计数就 EOF，属于列表不完整，

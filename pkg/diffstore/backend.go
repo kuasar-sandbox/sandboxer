@@ -18,7 +18,8 @@ type pageWrite struct {
 	Zero  bool // explicit logical Zero; ordinary all-zero Data remains Data
 }
 type batchPolicy struct {
-	materialPages int
+	materialPages      int
+	writebackDataPages int // maximum borrowed Data pages per cache write
 }
 
 // diffBackend owns physical storage only. It never owns/cache-mutates borrowed
@@ -75,7 +76,7 @@ func isWritebackSpacePressure(cow *Disk, err error) bool {
 func (d *diffFile) policy() batchPolicy {
 	// Reuse writeback batching for template materialization. Cap each staging
 	// and stripe-lock window at 256 KiB instead of publishing P per 4 KiB page.
-	return batchPolicy{materialPages: (256 << 10) / cowBlockSize}
+	return batchPolicy{materialPages: (256 << 10) / cowBlockSize, writebackDataPages: maxWritebackPages}
 }
 func (d *diffFile) markModified(ctx context.Context) error { return ctx.Err() }
 func (d *diffFile) err() error                             { return nil }
@@ -99,7 +100,7 @@ func (d *diffFile) payloadPresence(ctx context.Context, start uint64, dst []bool
 }
 func (d *checkpointDiff) name() string { return d.path }
 func (d *checkpointDiff) policy() batchPolicy {
-	return batchPolicy{materialPages: maxWritebackPages}
+	return batchPolicy{materialPages: maxWritebackPages, writebackDataPages: versioned.MaxBatchPages}
 }
 func (d *checkpointDiff) cleanupWriteFailure([]pageWrite) error { return nil }
 func (d *checkpointDiff) discard(ctx context.Context, off, n int64) error {

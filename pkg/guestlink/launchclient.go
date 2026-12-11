@@ -67,15 +67,34 @@ type responseEOFError struct{ error }
 
 func (e *responseEOFError) Unwrap() error { return e.error }
 
+// quiesceNotSentError is only produced before attempting the first byte of
+// the management frame. CONNECT itself belongs to the CH transport.
+type quiesceNotSentError struct{ error }
+
+func (e *quiesceNotSentError) Unwrap() error { return e.error }
+
+// QuiesceNotSent reports a definite pre-dispatch failure. Write errors,
+// rejection, timeout or EOF after the write may all require guest recovery.
+func QuiesceNotSent(err error) bool {
+	var before *quiesceNotSentError
+	return errors.As(err, &before)
+}
+
 func (c *HostClient) roundTripContext(ctx context.Context, req *proto.Message, deadline time.Duration, waitEOF bool) (*proto.Message, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	conn, err := c.DialRawContext(ctx, deadline)
 	if err != nil {
+		if req.Type == proto.TypeQuiesce {
+			return nil, &quiesceNotSentError{err}
+		}
 		return nil, err
 	}
 	defer conn.Close()
+	if req.Type == proto.TypeQuiesce && ctx.Err() != nil {
+		return nil, &quiesceNotSentError{ctx.Err()}
+	}
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	finish := func(err error) error {
 		_ = stopCancel()

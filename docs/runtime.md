@@ -751,7 +751,7 @@ apply independently to this exec session.
 
 Local exec may use only `--path-id`. Supplying both `--sandbox-id build-01-phase-a --path-id a` still dials only `RunRoot/a/ctl.sock`; the request gains neither a SandboxID nor a consistency check. Without PathID it continues to use `RunRoot/SandboxID/ctl.sock`.
 
-Exec creates a sibling process through the current ctl/MUX. The export/snapshot quiesce gate atomically prevents new exec/forward sessions from entering the unstable window, and closes and joins already admitted sessions. In-flight execs are terminated and do not automatically rerun after `--resume`. After thaw, enrolled applications finish their resume handlers on the source, or their restore handlers in each restored VM. The guest then reopens exec, forwarding, plugins, and app restart before acknowledging the host. See the [Guest lifecycle contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#lifecycle-hooks). The host can publish readiness after ACK and its MUX setup without exposing a still-quiescing exec gate. Guest memory reports resume only after ACK and guest MUX setup. Failed thaw sends no ACK; failed ACK does not undo an already completed thaw, and the existing host recovery/terminal-cleanup path remains responsible. Guest `attach` is an idempotent recovery operation. The host immediately retries once when the request/ACK boundary is ambiguous; lifecycle-context cancellation controls the entire dial/ACK sequence.
+Exec creates a sibling process through the current ctl/MUX. Export and snapshot first block new exec and forwarding sessions. A failure while draining the pinger or establishing the guest control channel leaves the existing MUX and admitted sessions intact, including forwards still handshaking. Once the host attempts to write quiesce, even a lost reply requires session cleanup and guest recovery. Quiesce terminates in-flight execs. They do not automatically rerun after `--resume`. After thaw, enrolled applications finish their resume handlers on the source, or their restore handlers in each restored VM. The guest then reopens exec, forwarding, plugins, and app restart before acknowledging the host. See the [Guest lifecycle contract](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md#lifecycle-hooks). The host can publish readiness after ACK and its MUX setup without exposing a still-quiescing exec gate. Guest memory reports resume only after ACK and guest MUX setup. Failed thaw sends no ACK; failed ACK does not undo an already completed thaw, and the existing host recovery/terminal-cleanup path remains responsible. Guest `attach` is an idempotent recovery operation. The host immediately retries once when the request/ACK boundary is ambiguous; lifecycle-context cancellation controls the entire dial/ACK sequence.
 
 Exec output reaches EOF before the guest sends `EXIT_STATUS`; there is no fixed
 post-exit drain timeout. A descendant that still owns stdout/stderr can keep exec
@@ -1029,6 +1029,7 @@ usage_request    -> usage_response | error
 resource_stats_request -> resource_stats_response | error
 checkpoint_snapshot_request -> snapshot_done | error
 checkpoint_export_request   -> export_done | error
+capture_state_request       -> capture_state_response | error
 checkpoint_list_request_v2     -> checkpoint_list_chunk_v2* -> checkpoint_list_done_v2 | error
 checkpoint_delete_request_v2   -> checkpoint_delete_done_v2 | error
 ```
@@ -1047,6 +1048,16 @@ they do not negotiate support by adding a field to an ordinary capture request.
 An unsupported owner reports `code: "checkpoint_unsupported"`; the client also
 recognizes an older server's unknown-type reply for these two capture types.
 Neither case silently falls back to a disk-copy capture.
+
+For a managed capture, add a fresh `checkpoint_id` to `capture_state_query`
+along with the exact `sandbox_id`, `instance_id`, and `run_id`. The owner echoes
+all four identifiers. The `runtime_outcome` is `recovering` while the handler
+runs. Once cleanup releases the capture gate, `unchanged` confirms the attempt
+stopped before quiesce dispatch and `recovered` confirms successful reattach.
+A retiring runtime reports `terminating`. Only the latest attempt is tracked
+in memory. Treat `unknown`, an identity mismatch, or a missing outcome on an
+older peer as inconclusive. This query skips historical memory saves and
+provides no checkpoint commit or RAM release guarantee.
 
 A list chunk contains at most 128 exact `{diff_id,id}` or `{memory_id,id}` references in
 `checkpoints`; the final frame carries `checkpoint_count`, including zero for an
