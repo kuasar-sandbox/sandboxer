@@ -698,8 +698,9 @@ goroutine 或无界 payload 队列。块条带锁序列化前台同块访问；w
 固定 1 ms 聚合窗口让低速流量持续推进。
 普通写入和单盘 Drain 只唤醒本盘；共享容量/脏额度压力、全量 Drain 及 fatal 关闭唤醒所有相关 worker。
 冻结页仍可读取，同页写入需要等待回写完成。v3 将冻结 Data 页直接复制到
-每文件 aligned MAP_SHARED 写工作区，在该副本上加密。v4 先将每个物理连续区间复制到
-有界 heap 事务 buffer 并加密，再复制到共用 direct-I/O 池的 buffer 中执行 syscall。
+每文件 aligned MAP_SHARED 写工作区，在该副本上加密。v4 在物理连续区间仅含一个明文页时，
+将该页直接复制到共用 direct-I/O 池的缓冲区。对于多页连续区间或加密写入，v4 先在有界的
+堆缓冲区中组装数据，按需加密该副本，再复制到池内缓冲区执行系统调用。
 两者都不持有 cache/global 锁执行 I/O。Cache page payload 保持明文，不直接作为
 syscall buffer。前台读暂存与写暂存分开；v4 读写共用进程级 I/O 池。
 独立 worker 消除唯一 cache worker 带来的跨盘串行等待，不隔离共享缓存容量、v4 的四个
