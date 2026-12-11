@@ -81,9 +81,9 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	recoveryCtx, cancel := context.WithTimeout(ctx, attachRecoveryTimeout)
+	callerCtx := ctx
+	recoveryCtx, cancel := context.WithTimeout(callerCtx, attachRecoveryTimeout)
 	defer cancel()
-	ctx = recoveryCtx
 	l.Teardown()
 
 	var attempt uint32
@@ -97,7 +97,7 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 		if err == nil {
 			ss := stdio.StreamSetFor(established)
 			sess := mux.NewSession(conn, ss, mux.Options{})
-			cleanup, bridgeErr := mode.Bridge(ctx, sess, ss)
+			cleanup, bridgeErr := mode.Bridge(callerCtx, sess, ss)
 			if bridgeErr != nil {
 				_ = sess.Close()
 				return fmt.Errorf("attach recovery bridge after %d attempts: %w", attempt, bridgeErr)
