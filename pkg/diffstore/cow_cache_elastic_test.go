@@ -3,6 +3,7 @@ package diffstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"testing"
@@ -299,5 +300,161 @@ func TestResizeRollbackReportsFatalOutsideLocks(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("fatal handler could not close cache after rollback")
+	}
+}
+
+func TestCacheAdmissionEvictionsAndUpperMissesByDisk(t *testing.T) {
+	cache, err := NewElasticCache(4*cowBlockSize, 0, 2*cowBlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	a := cachedCOW(t, cache, 4, nil, WithCheckpoint("a", ""))
+	b := cachedCOW(t, cache, 4, nil, WithCheckpoint("b", ""))
+	writePage(t, a, 0, 0x31)
+	writePage(t, a, 1, 0x32)
+	if err := a.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	writePage(t, b, 0, 0x42)
+	if err := b.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	counts := func(d *Disk, evictions, misses uint64) {
+		t.Helper()
+		s := d.BackendStats()
+		if s["diff_cache_admission_evicted_pages"] != evictions || s["diff_cache_upper_read_miss_pages"] != misses {
+			t.Fatalf("wanted %d replaced, %d missed: %+v", evictions, misses, s)
+		}
+	}
+	counts(a, 1, 0)
+	counts(b, 0, 0)
+	checkRead(t, a, 0, bytes.Repeat([]byte{0x31}, cowBlockSize))
+	counts(a, 2, 1)
+	if ok, err := cache.TryResizeCapacity(cowBlockSize); err != nil || !ok {
+		t.Fatalf("shrink: %t %v", ok, err)
+	}
+	counts(b, 0, 0)
+	checkRead(t, b, 0, []byte{0x42})
+	counts(b, 0, 1)
+}
+
+func TestCacheFullWriterWaitsForConfirmedGrowth(t *testing.T) {
+	const mib = 1 << 20
+	cache, err := NewElasticCache(4*mib, 0, cowBlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	d := cachedCOW(t, cache, 4, nil)
+	writePage(t, d, 0, 0x61)
+	if err := d.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the next physical preparation outside the I/O lock. Cancel the
+	// remaining grant after that step to exercise partial-prefix accounting.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	preparing, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	waiting := make(chan struct{}, 1)
+	cache.hooks.beforeGrowStep = func() { close(preparing); <-release }
+	cache.hooks.waiting = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	grown := make(chan error, 1)
+	go func() { _, err := cache.ApplyGrantedGrowth(ctx, 4*mib); grown <- err }()
+	select {
+	case <-preparing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("growth never reached physical preparation")
+	}
+	wrote := make(chan error, 1)
+	go func() { _, err := d.WriteAt(bytes.Repeat([]byte{0x62}, cowBlockSize), cowBlockSize); wrote <- err }()
+	select {
+	case <-waiting:
+	case <-wrote:
+		t.Fatal("new writer replaced the buffered page during growth")
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer failed to enter admission wait")
+	}
+	checkRead(t, d, 0, []byte{0x61})
+	cancel()
+	unblock()
+	if err := <-grown; !errors.Is(err, context.Canceled) {
+		t.Fatalf("partial grant returned %v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	s := cache.BudgetSnapshot()
+	if s.Capacity != mib+cowBlockSize || s.Resident != s.Capacity {
+		t.Fatalf("incorrect applied prefix: %+v", s)
+	}
+	stats := d.BackendStats()
+	if stats["diff_cache_admission_evicted_pages"] != uint64(0) {
+		t.Fatalf("confirmed growth evicted cached data: %+v", stats)
+	}
+	checkRead(t, d, 0, []byte{0x61})
+	checkRead(t, d, 1, []byte{0x62})
+}
+
+// A slow or silent node must not make every full-cache write pay a timer.
+// Only a successful physical grant rearms the shared handoff window.
+func TestElasticGrowthHandoffExpiresOncePerGrant(t *testing.T) {
+	cache, err := NewElasticCache(4*cowBlockSize, 0, cowBlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	wake := make(chan struct{}, 1)
+	cache.SetBudgetNotifier(wake, cowBlockSize)
+	cache.mu.Lock()
+	for i := 0; i < 2; i++ {
+		if !cache.waitForGrowthLocked() {
+			cache.mu.Unlock()
+			t.Fatal("writers did not share grant handoff")
+		}
+	}
+	changed := cache.changeLocked()
+	cache.mu.Unlock()
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Fatal("a stalled controller blocked writes")
+	}
+	cache.mu.Lock()
+	again := cache.waitForGrowthLocked()
+	cache.mu.Unlock()
+	if again {
+		t.Fatal("stalled controller rearmed handoff without a grant")
+	}
+	if ok, err := cache.ApplyGrantedGrowth(context.Background(), 2*cowBlockSize); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	cache.mu.Lock()
+	rearmed := cache.waitForGrowthLocked()
+	changed = cache.changeLocked()
+	cache.mu.Unlock()
+	if !rearmed {
+		t.Fatal("new grant did not rearm handoff")
+	}
+	cache.CancelGrowthWait()
+	select {
+	case <-changed:
+	default:
+		t.Fatal("denial did not wake waiters")
+	}
+	cache.mu.Lock()
+	denied := cache.waitForGrowthLocked()
+	cache.mu.Unlock()
+	if denied {
+		t.Fatal("cold writes waited again during denial")
 	}
 }
