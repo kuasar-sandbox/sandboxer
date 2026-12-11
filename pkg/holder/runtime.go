@@ -330,6 +330,28 @@ func (o *object) retry(err error) bool {
 		return true
 	}
 }
+
+// deletionWon recognizes only cancellation caused by this object's durable
+// deletion intent. A source error cannot authorize deletion or hide a different
+// permanent failure, even if it also wraps a deletion sentinel.
+func (o *object) deletionWon(err error) bool {
+	if !errors.Is(err, ErrDeleting) && !errors.Is(err, ErrDeleted) && !(errors.Is(err, context.Canceled) && o.ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, ErrProtocol) || errors.Is(err, ErrConflict) || errors.Is(err, ErrStale) || errors.Is(err, ErrIntegrity) || o.task.Permanent != nil && o.task.Permanent(err) {
+		return false
+	}
+	record, readErr := o.runtime.Store.Read(o.task.Record.ID)
+	return readErr == nil && record.Owner == o.runtime.Owner && record.Deleting
+}
+
+func (o *object) retryWork(err error) bool {
+	// Re-enter the main loop so it joins the source and finishes deletion.
+	// initialize must still stop on these errors; it cannot finish deletion
+	// while the worker is waiting for its completion signal.
+	return o.deletionWon(err) || o.retry(err)
+}
+
 func (o *object) work() {
 	defer close(o.finished)
 	defer func() {
@@ -356,7 +378,7 @@ func (o *object) work() {
 	for {
 		record, err := o.runtime.Store.Read(o.task.Record.ID)
 		if err != nil {
-			if o.retry(err) {
+			if o.retryWork(err) {
 				continue
 			}
 			o.err = err
@@ -379,20 +401,30 @@ func (o *object) work() {
 			o.changeOnce.Do(func() { close(o.changed) })
 			return
 		}
-		if o.ctx.Err() != nil {
-			o.err = o.ctx.Err()
+		if err := o.ctx.Err(); err != nil {
+			// Delete may commit after the record read above and before cancel.
+			if o.deletionWon(err) {
+				continue
+			}
+			o.err = err
 			return
 		}
 		if complete == nil {
 			source, _, err := o.ensure(o.ctx)
 			if err != nil {
-				if !o.retry(err) {
+				if !o.retryWork(err) {
 					o.err = err
 					return
 				}
 				o.mu.Lock()
-				if o.source == nil {
-					o.opening = nil
+				if o.source == nil && o.opening != nil {
+					// ensure can return cancellation before initialize ends.
+					// Preserve that signal until the source has actually closed.
+					select {
+					case <-o.opening:
+						o.opening = nil
+					default:
+					}
 				}
 				o.mu.Unlock()
 				continue
@@ -418,7 +450,7 @@ func (o *object) work() {
 					local.Close()
 					local = nil
 				}
-				if o.retry(err) {
+				if o.retryWork(err) {
 					continue
 				}
 				o.err = err
@@ -435,7 +467,7 @@ func (o *object) work() {
 			candidate.Provider = &Provider{Ref: complete.Ref}
 			local, err = o.task.Local(o.ctx, candidate)
 			if err != nil {
-				if o.retry(err) {
+				if o.retryWork(err) {
 					continue
 				}
 				o.err = err
@@ -452,7 +484,7 @@ func (o *object) work() {
 			if errors.Is(err, ErrDeleting) || errors.Is(err, ErrDeleted) {
 				continue
 			}
-			if o.retry(err) {
+			if o.retryWork(err) {
 				continue
 			}
 			o.err = err
