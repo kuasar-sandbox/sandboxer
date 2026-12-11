@@ -268,6 +268,8 @@ func liveExport(pathID, outDir string, upload bool, mode string, modeSet, resume
 	if len(checkpointIDs) > 0 && checkpointIDs[0] != "" {
 		req.Type = ctl.TypeCheckpointExportRequest
 		req.CheckpointID = checkpointIDs[0]
+	} else if !upload {
+		req.CaptureAttemptID = os.Getenv(ctl.CaptureAttemptEnvironment)
 	}
 	if modeSet {
 		req.Mode = mode

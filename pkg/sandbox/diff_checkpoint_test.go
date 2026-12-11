@@ -138,7 +138,23 @@ func TestCheckpointDiskPlanFixesEveryPathAndRefusesTakeover(t *testing.T) {
 func TestExplicitCheckpointOutputAndUnsupportedArePreflight(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "checkpoint")
 	opts := RunOptions{EnableCheckpoint: true, checkpointDir: dir}
-	disks := []SnapDiskRef{{DiffID: "disk", Checkpoint: func(context.Context, string) error { t.Fatal("preflight registered a version"); return nil }}}
+	disks := []SnapDiskRef{{
+		DiffID:           "disk",
+		Checkpoint:       func(context.Context, string) error { t.Fatal("preflight registered a version"); return nil },
+		DeleteCheckpoint: func(context.Context, string) error { t.Fatal("preflight deleted a version"); return nil },
+		WaitMaterialized: func(context.Context) error { t.Fatal("preflight waited for a version"); return nil },
+	}}
+	for _, missing := range []string{"delete", "materialization"} {
+		d := disks[0]
+		if missing == "delete" {
+			d.DeleteCheckpoint = nil
+		} else {
+			d.WaitMaterialized = nil
+		}
+		if _, err := prepareNamedCapture(ctl.Request{CheckpointID: "safe"}, opts, []SnapDiskRef{d}); !errors.Is(err, ctl.ErrCheckpointUnsupported) {
+			t.Fatalf("missing %s: %v", missing, err)
+		}
+	}
 	req, err := prepareNamedCapture(ctl.Request{CheckpointID: "safe"}, opts, disks)
 	if err != nil || req.OutDir != dir {
 		t.Fatalf("derived output %q: %v", req.OutDir, err)

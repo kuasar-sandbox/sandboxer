@@ -49,6 +49,7 @@ type Request struct {
 	UsageLimit                  int                   `json:"usage_limit,omitempty"`
 	Type                        string                `json:"type"`
 	CheckpointID                string                `json:"checkpoint_id,omitempty"`
+	CaptureAttemptID            string                `json:"capture_attempt_id,omitempty"` // local copy correlation only
 	CheckpointOwner             string                `json:"checkpoint_owner,omitempty"`
 	CheckpointSources           *CheckpointSources    `json:"checkpoint_sources,omitempty"`
 	CheckpointRefs              []DiffCheckpointRef   `json:"checkpoint_refs,omitempty"`
@@ -77,6 +78,9 @@ type Request struct {
 type Response struct {
 	Shutdown                    *ShutdownTarget `json:"shutdown,omitempty"`
 	ShutdownDeadlineMonotonicNS int64           `json:"shutdown_deadline_monotonic_ns,omitempty,string"`
+	// NoCheckpointFallback keeps a late backend error from authorizing a
+	// second capture. Only the server's response adapter consumes this flag.
+	NoCheckpointFallback bool `json:"-"`
 	// BeforeWrite is used only by committed frozen-memory captures. The server
 	// detaches this connection from Runtime shutdown before invoking it; SDK
 	// callers first leave their operation wait group. It waits for retirement,

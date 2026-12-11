@@ -141,7 +141,9 @@ func prepareNamedCapture(req ctl.Request, opts RunOptions, disks []SnapDiskRef) 
 		if d.Slot && d.SnapshotView == nil {
 			continue
 		}
-		if d.DiffID == "" || d.Checkpoint == nil {
+		// Mirror snapshot.validateCheckpointCapture before guest dispatch.
+		// Exit 78 allows an orchestrator to issue a separate copy request.
+		if d.DiffID == "" || d.Checkpoint == nil || d.DeleteCheckpoint == nil || d.WaitMaterialized == nil {
 			return req, ctl.ErrCheckpointUnsupported
 		}
 	}

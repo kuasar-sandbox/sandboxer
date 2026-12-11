@@ -115,7 +115,7 @@ func TestPublishCheckpointCleanupFailureReturns79WithUsableJSONArtifact(t *testi
 
 func TestCheckpointCaptureExitCodes(t *testing.T) {
 	for _, command := range []string{"snapshot", "export"} {
-		for _, failure := range []string{"unsupported", "older-runtime", "io"} {
+		for _, failure := range []string{"unsupported", "older-runtime", "io", "copy-io", "legacy-copy-io"} {
 			t.Run(command+"/"+failure, func(t *testing.T) {
 				directory, err := os.MkdirTemp("", "checkpoint-cli-")
 				if err != nil {
@@ -131,6 +131,13 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer listener.Close()
+				attemptID := "copy"
+				if failure == "legacy-copy-io" {
+					attemptID = ""
+				}
+				t.Setenv(ctl.CaptureAttemptEnvironment, attemptID)
+				t.Setenv(ctl.HostRetirementEnvironment, "")
+				var req ctl.Request
 				done := make(chan error, 1)
 				go func() {
 					conn, err := listener.Accept()
@@ -139,7 +146,6 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 						return
 					}
 					defer conn.Close()
-					var req ctl.Request
 					if err := ctl.ReadMessage(conn, &req); err != nil {
 						done <- err
 						return
@@ -153,8 +159,14 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 					}
 					done <- ctl.WriteMessage(conn, resp)
 				}()
+				copyCapture := strings.HasSuffix(failure, "copy-io")
+				args := []string{"--sandbox-id", "sid", "--run-root", directory, "--json"}
+				if copyCapture {
+					args = append(args, "--output", directory)
+				} else {
+					args = append(args, "--checkpoint", "cp")
+				}
 				rc, stdout, stderr := captureInfoOutput(t, func() int {
-					args := []string{"--sandbox-id", "sid", "--run-root", directory, "--checkpoint", "cp", "--json"}
 					if command == "snapshot" {
 						return snapshotCmd(args)
 					}
@@ -163,8 +175,15 @@ func TestCheckpointCaptureExitCodes(t *testing.T) {
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
+				if copyCapture {
+					if req.CheckpointID != "" || req.CaptureAttemptID != attemptID || req.Type != command+"_request" || req.OutDir != directory {
+						t.Fatalf("local copy request: %+v", req)
+					}
+				} else if req.CheckpointID != "cp" || req.CaptureAttemptID != "" || req.Type != "checkpoint_"+command+"_request" {
+					t.Fatalf("named capture request: %+v", req)
+				}
 				want := 78
-				if failure == "io" {
+				if failure == "io" || copyCapture {
 					want = 1
 				}
 				if rc != want || stdout != "" || stderr == "" {
