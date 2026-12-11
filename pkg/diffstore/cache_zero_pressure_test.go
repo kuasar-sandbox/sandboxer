@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -45,11 +46,21 @@ func backendHasPayload(ctx context.Context, d diffBackend, block uint64) (bool, 
 }
 
 func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
+	for _, pressure := range []error{unix.ENOSPC, unix.EDQUOT} {
+		t.Run(pressure.Error(), func(t *testing.T) {
+			testCachedZeroPressureDuringSecondBatch(t, pressure)
+		})
+	}
+}
+
+func testCachedZeroPressureDuringSecondBatch(t *testing.T, pressure error) {
+	const batch = versioned.MaxBatchPages
 	const dataPages = maxWritebackPages
 	const zeroPages = 2*maxWritebackMutations + 7
 	const total = dataPages + zeroPages
-	selectGate := newWorkerGate()
+	selectGate, secondGate := newWorkerGate(), newWorkerGate()
 	defer selectGate.open()
+	defer secondGate.open()
 	var pause atomic.Bool
 	cache := testCache(t, total, total, cacheHooks{beforeSelect: func() {
 		if pause.Load() {
@@ -65,38 +76,33 @@ func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := cow.diff
-	var dataAttempts, zeroBatches, zeroCount atomic.Int32
+	var starts []uint64
+	var zeroBatches, zeroCount int
 	cow.diff = &cachePressureBackend{diffBackend: base, write: func(ctx context.Context, pages []pageWrite) error {
 		if pages[0].Zero {
-			zeroBatches.Add(1)
-			zeroCount.Add(int32(len(pages)))
+			zeroBatches++
+			zeroCount += len(pages)
 			return base.writePages(ctx, pages)
 		}
-		attempt := dataAttempts.Add(1)
-		if len(pages) != dataPages {
-			return fmt.Errorf("Data batch size %d, want %d", len(pages), dataPages)
-		}
-		if attempt == 1 {
-			// A real first transaction may commit before the next reservation
-			// fails. The retry must keep and replay the entire frozen buffer set.
-			if err := base.writePages(ctx, pages[:64]); err != nil {
-				return err
+		starts = append(starts, pages[0].Block)
+		switch len(starts) {
+		case 2:
+			secondGate.wait()
+			return &versioned.SpacePressureError{Err: pressure}
+		case 3:
+			if zeroCount != zeroPages+1 {
+				return fmt.Errorf("retry after only %d of %d accepted Zero pages", zeroCount, zeroPages+1)
 			}
-			return cachePressureError()
-		}
-		have, err := backendHasPayload(ctx, base, total-1)
-		if err != nil {
-			return err
-		}
-		if have {
-			return cachePressureError()
+			if have, err := backendHasPayload(ctx, base, total-1); err != nil || have {
+				return fmt.Errorf("retry before tail Zero committed: have=%t err=%v", have, err)
+			}
 		}
 		return base.writePages(ctx, pages)
 	}}
 	before := cache.Stats().WrittenBytes
 	pause.Store(true)
 	// Old Hole-Zero reservations become the oldest Data without moving FIFO
-	// age. The sole reclaimable Data sits after more than two Zero windows.
+	// age. The preexisting payload sits after more than two Zero windows.
 	if err := cow.Discard(0, dataPages*cowBlockSize); err != nil {
 		t.Fatal(err)
 	}
@@ -109,17 +115,44 @@ func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
 	}
 	checkBudget(t, cache, total, total, 0)
 	selectGate.open()
+	awaitSignal(t, secondGate.entered)
+	checkBudget(t, cache, total, total-batch, batch)
+	// Mutate the released prefix before the second reservation fails. Repair
+	// must include this new Zero and must never replay the old prefix.
+	rewritten := bytes.Repeat([]byte{0x61}, cowBlockSize)
+	done := make(chan error, 1)
+	go func() {
+		_, err := cow.WriteAt(rewritten, 0)
+		if err == nil {
+			err = cow.Discard(cowBlockSize, cowBlockSize)
+		}
+		done <- err
+	}()
+	if err := awaitError(t, done); err != nil {
+		t.Fatal(err)
+	}
+	secondGate.open()
 	if err := cow.Drain(context.Background()); err != nil {
 		t.Fatal("accepted tail Zero could not repair Data reservation pressure", err)
 	}
-	if dataAttempts.Load() != 2 || zeroBatches.Load() != 3 || zeroCount.Load() != zeroPages {
-		t.Fatalf("Data attempts=%d Zero batches/pages=%d/%d", dataAttempts.Load(), zeroBatches.Load(), zeroCount.Load())
+	if want := []uint64{0, batch, batch, 2 * batch, 3 * batch, 0}; !slices.Equal(starts, want) {
+		t.Fatalf("Data attempts started at %v, want %v", starts, want)
 	}
-	if cache.Stats().WrittenBytes-before != dataPages*cowBlockSize {
-		t.Fatal("replayed Data prefix or Zero was counted as extra logical payload")
+	if zeroBatches != 3 || zeroCount != zeroPages+1 {
+		t.Fatalf("Zero batches/pages=%d/%d", zeroBatches, zeroCount)
 	}
+	if got := cache.Stats().WrittenBytes - before; got != (dataPages+1)*cowBlockSize {
+		t.Fatalf("written bytes including one new overwrite: %d", got)
+	}
+	checkBudget(t, cache, dataPages-1, 0, 0)
 	want := make([]byte, total*cowBlockSize)
 	copy(want, bytes.Repeat([]byte{0x53}, dataPages*cowBlockSize))
+	copy(want, rewritten)
+	clear(want[cowBlockSize : 2*cowBlockSize])
+	got := make([]byte, len(want))
+	if _, err := base.ReadAt(got, 0); err != nil || !bytes.Equal(got, want) {
+		t.Fatal("pressure retry corrupted backend data", err)
+	}
 	checkRead(t, cow, 0, want)
 	payload := make([]bool, total)
 	for start := 0; start < len(payload); start += versioned.MaxPresencePages {
@@ -129,7 +162,7 @@ func TestCheckpointCachedZeroPressureDrainsEntireAcceptedCohort(t *testing.T) {
 		}
 	}
 	for block, have := range payload {
-		if have != (block < dataPages) {
+		if have != (block < dataPages && block != 1) {
 			t.Fatalf("page %d payload=%t after finite pressure repair", block, have)
 		}
 	}
