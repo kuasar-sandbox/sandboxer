@@ -89,11 +89,11 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 	var attempt uint32
 	backoff := attachRetryInitial
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := recoveryCtx.Err(); err != nil {
 			return fmt.Errorf("attach recovery canceled after %d attempts: %w", attempt, err)
 		}
 		attempt++
-		conn, established, err := OpenMUXViaAttachContext(ctx, client, attempt, proto.DeadlineAttach)
+		conn, established, err := OpenMUXViaAttachContext(recoveryCtx, client, attempt, proto.DeadlineAttach)
 		if err == nil {
 			ss := stdio.StreamSetFor(established)
 			sess := mux.NewSession(conn, ss, mux.Options{})
@@ -106,8 +106,8 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 			return nil
 		}
 
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("attach recovery canceled after %d attempts: %w", attempt, ctxErr)
+		if recoveryErr := recoveryCtx.Err(); recoveryErr != nil {
+			return fmt.Errorf("attach recovery canceled after %d attempts: %w", attempt, recoveryErr)
 		}
 		var rejection *protoMismatchErr
 		if errors.As(err, &rejection) {
@@ -120,14 +120,14 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 		timer := time.NewTimer(backoff)
 		select {
 		case <-timer.C:
-		case <-ctx.Done():
+		case <-recoveryCtx.Done():
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
 				default:
 				}
 			}
-			return fmt.Errorf("attach recovery canceled after %d attempts: %w", attempt, ctx.Err())
+			return fmt.Errorf("attach recovery canceled after %d attempts: %w", attempt, recoveryCtx.Err())
 		}
 		backoff *= 2
 		if backoff > attachRetryMaximum {
