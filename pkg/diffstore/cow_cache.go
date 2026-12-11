@@ -40,6 +40,7 @@ type cachePage struct {
 	state               cacheState
 	chargedDirty, fresh bool
 	zero                bool // a DISCARD mutation, independent of cache state
+	planned             bool // dirty Data queued for a later transaction of this worker
 	prev, next          *cachePage
 	lastTouch           int64
 	expired             bool
@@ -643,6 +644,7 @@ func (c *Cache) releaseLocked(p *cachePage) {
 	}
 	c.releaseDataLocked(p)
 	p.key = cacheKey{}
+	p.planned = false
 	p.chargedDirty = false
 	p.fresh = false
 	p.zero = false
@@ -938,6 +940,14 @@ func (c *Cache) stageZero(ctx context.Context, cow *Disk, block int64) error {
 	if !p.zero {
 		c.chargedZeros[cow]++
 	}
+	// A discarded candidate forfeits its turn in the current Data plan.
+	// Start the replacement at the tail so repeated kind changes at the
+	// oldest block cannot keep reselecting its neighbours ahead of other work.
+	if p.planned {
+		c.workers[cow].dirty.remove(p)
+		p.planned = false
+		alreadyDirty = false
+	}
 	p.zero, p.fresh, p.state = true, false, cacheDirty
 	if !alreadyDirty {
 		c.workers[cow].dirty.push(p)
@@ -961,6 +971,8 @@ func (c *Cache) run(w *cacheWorker) {
 	}()
 	batch := make([]*cachePage, 0, maxWritebackMutations)
 	var records [maxWritebackMutations]pageWrite
+	var order [maxWritebackPages]int64
+	var pending []int64
 	aggregated := false
 	for {
 		c.mu.Lock()
@@ -996,48 +1008,26 @@ func (c *Cache) run(w *cacheWorker) {
 		w.urgent = false
 		batch = batch[:0]
 		if anchor := c.oldestEligibleLocked(w); anchor != nil {
-			// Keep the oldest anchor, then fill its same-DIFF, same-kind batch
-			// with neighboring runs before unrelated logical pages. The
-			// bounded candidate list preserves batching for dispersed
-			// writes while retaining physical coalescing for mapped pages.
-			var candidates [maxWritebackMutations]*cachePage
-			count := 0
-			limit := maxWritebackPages
-			if anchor.zero {
-				limit = maxWritebackMutations
-			}
-			for p := anchor; p != nil && count < limit; p = p.next {
-				if p.zero == anchor.zero {
-					candidates[count] = p
-					count++
-				}
-			}
-			// Data retains its existing 256-page workspace and transaction path.
-			// Zero uses only metadata and can fill a larger bounded batch.
-			for _, candidate := range candidates[:count] {
-				if len(batch) == limit {
-					break
-				}
-				if candidate.state != cacheDirty {
+			// Finish the finite plan before considering newly dirtied pages.
+			// Only block numbers survive I/O. A discard or release invalidates
+			// the marker even if the same key is reused before we get here.
+			freeze := w.cow.diff.policy().writebackDataPages
+			for len(pending) > 0 && len(batch) < freeze {
+				block := pending[0]
+				pending = pending[1:]
+				p := c.pages[cacheKey{w.cow, block}]
+				if p == nil || !p.planned {
 					continue
 				}
-				first := candidate
-				for n := 1; n < limit-len(batch) && first.key.block > 0; n++ {
-					p := c.pages[cacheKey{anchor.key.cow, first.key.block - 1}]
-					if p == nil || p.state != cacheDirty || p.zero != anchor.zero {
-						break
-					}
-					first = p
-				}
-				for block := first.key.block; len(batch) < limit; block++ {
-					p := c.pages[cacheKey{anchor.key.cow, block}]
-					if p == nil || p.state != cacheDirty || p.zero != anchor.zero {
-						break
-					}
+				p.planned = false
+				if p.state == cacheDirty && !p.zero {
 					w.dirty.remove(p)
 					p.state = cacheWriteback
 					batch = append(batch, p)
 				}
+			}
+			if len(batch) == 0 {
+				batch, pending = c.selectWritebackLocked(w, anchor, batch, order[:0], freeze)
 			}
 		}
 		if len(batch) == 0 {
@@ -1063,8 +1053,8 @@ func (c *Cache) run(w *cacheWorker) {
 			// remains healthy. Keep this Data batch frozen while completing
 			// one finite cohort of already accepted same-owner Zero mutations.
 			if err = c.repairSpacePressure(cow); err == nil {
-				// Successful prefix transactions may be replayed using these
-				// immutable Data buffers. A second pressure failure is fatal.
+				// Retry only this immutable transaction. Earlier pages may
+				// already have new writes. A second pressure failure is fatal.
 				err = c.writeFrozen(cow, batch, pages)
 			}
 		}
@@ -1104,6 +1094,59 @@ func (c *Cache) run(w *cacheWorker) {
 		clear(pages)
 		clear(batch)
 	}
+}
+
+func (c *Cache) selectWritebackLocked(w *cacheWorker, anchor *cachePage, batch []*cachePage, pending []int64, freeze int) ([]*cachePage, []int64) {
+	// Keep the oldest anchor, then fill its same-DIFF, same-kind batch
+	// with neighboring runs before unrelated logical pages. The
+	// bounded candidate list preserves batching for dispersed
+	// writes while retaining physical coalescing for mapped pages.
+	var candidates [maxWritebackMutations]*cachePage
+	count := 0
+	limit := maxWritebackPages
+	if anchor.zero {
+		limit = maxWritebackMutations
+		freeze = limit
+	}
+	for p := anchor; p != nil && count < limit; p = p.next {
+		if p.zero == anchor.zero {
+			candidates[count] = p
+			count++
+		}
+	}
+	// Preserve the full selection order for physical allocation. Only
+	// the first transaction leaves the dirty queue and lends buffers.
+	for _, candidate := range candidates[:count] {
+		if len(batch)+len(pending) == limit {
+			break
+		}
+		if candidate.state != cacheDirty || candidate.planned {
+			continue
+		}
+		first := candidate
+		for n := 1; n < limit-len(batch)-len(pending) && first.key.block > 0; n++ {
+			p := c.pages[cacheKey{anchor.key.cow, first.key.block - 1}]
+			if p == nil || p.state != cacheDirty || p.zero != anchor.zero || p.planned {
+				break
+			}
+			first = p
+		}
+		for block := first.key.block; len(batch)+len(pending) < limit; block++ {
+			p := c.pages[cacheKey{anchor.key.cow, block}]
+			if p == nil || p.state != cacheDirty || p.zero != anchor.zero || p.planned {
+				break
+			}
+			if len(batch) == freeze {
+				p.planned = true
+				pending = append(pending, block)
+				continue
+			}
+			w.dirty.remove(p)
+			p.state = cacheWriteback
+			batch = append(batch, p)
+		}
+	}
+	return batch, pending
 }
 
 func (c *Cache) writeFrozen(cow *Disk, batch []*cachePage, pages []pageWrite) error {
