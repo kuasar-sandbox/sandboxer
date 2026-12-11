@@ -134,6 +134,8 @@ func snapshotCmd(args []string) int {
 	if *checkpoint != "" {
 		req.Type = ctl.TypeCheckpointSnapshotRequest
 		req.CheckpointID = *checkpoint
+	} else if !*upload {
+		req.CaptureAttemptID = os.Getenv(ctl.CaptureAttemptEnvironment)
 	}
 	if modeSet {
 		req.Mode = *mode

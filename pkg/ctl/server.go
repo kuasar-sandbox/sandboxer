@@ -31,10 +31,13 @@ type Server struct {
 	// SnapshotAdmissionHandler performs cancellable waiting before capture
 	// starts. Once admitted, SnapshotHandler still finishes on disconnect.
 	SnapshotAdmissionHandler func(context.Context, Request) error
-	SnapshotHandler          func(req Request) (Response, error)
-	ExportHandler            func(req Request) (Response, error)
-	UsageHandler             func(req Request) (Response, error)
-	ResourceStatsHandler     func(req Request) (Response, error)
+	// SnapshotRejected runs after a definitive admission failure, including
+	// cancellation at the pre-dispatch boundary, before replying to the client.
+	SnapshotRejected     func(Request)
+	SnapshotHandler      func(req Request) (Response, error)
+	ExportHandler        func(req Request) (Response, error)
+	UsageHandler         func(req Request) (Response, error)
+	ResourceStatsHandler func(req Request) (Response, error)
 
 	// ExecHandler services an exec_request. It takes ownership of conn
 	// (including its lifetime): it writes the ctl exec_ack / error
@@ -291,6 +294,9 @@ func (s *Server) handle(conn *net.UnixConn) {
 			return
 		}
 		if err := s.admitSnapshot(conn, req); err != nil {
+			if s.SnapshotRejected != nil {
+				s.SnapshotRejected(req)
+			}
 			if req.HostRetirement != nil {
 				err = errors.Join(ErrCaptureRejected, err)
 			}
@@ -300,7 +306,7 @@ func (s *Server) handle(conn *net.UnixConn) {
 		resp, err := s.SnapshotHandler(req)
 		if err != nil {
 			// A post-commit cleanup error still owns terminal teardown.
-			resp = Response{Type: TypeError, Code: captureErrorCode(err), Msg: err.Error(), AfterWrite: resp.AfterWrite, BeforeWrite: resp.BeforeWrite}
+			resp = resp.captureFailure(err)
 		} else {
 			resp.Type = TypeSnapshotDone
 		}
@@ -329,7 +335,7 @@ func (s *Server) handle(conn *net.UnixConn) {
 		resp, err := s.ExportHandler(req)
 		if err != nil {
 			// A post-commit cleanup error still owns terminal teardown.
-			resp = Response{Type: TypeError, Code: captureErrorCode(err), Msg: err.Error(), AfterWrite: resp.AfterWrite}
+			resp = resp.captureFailure(err)
 		} else {
 			resp.Type = TypeExportDone
 		}
@@ -353,6 +359,19 @@ func (s *Server) handle(conn *net.UnixConn) {
 // A client that stops reading must not retain a committed, paused VM forever.
 const captureResponseWriteTimeout = 5 * time.Second
 
+func (r Response) captureFailure(err error) Response {
+	resp := Response{Type: TypeError, Code: captureErrorCode(err), Msg: err.Error(), AfterWrite: r.AfterWrite, BeforeWrite: r.BeforeWrite}
+	// A callback can wrap ErrCheckpointUnsupported even after quiesce or
+	// commit. Exit 78 is reserved for a definitive pre-dispatch rejection.
+	if r.NoCheckpointFallback || r.BeforeWrite != nil || r.AfterWrite != nil {
+		if errors.Is(CaptureError(resp), ErrCheckpointUnsupported) {
+			resp.Code = ""
+			resp.Msg = "capture failed after dispatch: " + resp.Msg
+		}
+	}
+	return resp
+}
+
 func writeCaptureResponse(conn net.Conn, resp Response) error {
 	return writeCaptureResponseWith(conn, resp, func(w io.Writer, r Response) error { return WriteMessage(w, r) })
 }
@@ -360,9 +379,11 @@ func writeCaptureResponse(conn net.Conn, resp Response) error {
 func writeCaptureResponseWith(conn net.Conn, resp Response, write func(io.Writer, Response) error) error {
 	if resp.BeforeWrite != nil {
 		if err := resp.BeforeWrite(); err != nil {
+			// Retirement is already committed. Never expose a callback's
+			// error as an old server's unrecognized capture request.
 			resp.Type = TypeError
 			resp.Code = ""
-			resp.Msg = err.Error()
+			resp.Msg = resp.captureFailure(err).Msg
 		}
 		if err := conn.SetWriteDeadline(time.Now().Add(captureResponseWriteTimeout)); err != nil {
 			return err

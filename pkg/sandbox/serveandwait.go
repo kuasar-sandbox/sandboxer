@@ -842,6 +842,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	ctlSrv := &ctl.Server{
 		CaptureStateHandler:      snapHandler.captureState,
 		SnapshotAdmissionHandler: snapHandler.snapshotAdmission(backendCtx),
+		SnapshotRejected:         snapHandler.rejectedCheckpoint,
 		CheckpointListHandler: func(req ctl.Request) ([]ctl.DiffCheckpointRef, error) {
 			if p.owner != nil {
 				if err := p.owner.requireRunning(); err != nil {
@@ -1370,6 +1371,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// SIGTERM CH so cmd.Wait returns; waitForCHWithSignalEscalation then
 	// escalates to SIGKILL after chShutdownGrace if CH doesn't drain.
 	pinger.SetOnFatal(func(err error) {
+		snapHandler.capture.mu.Lock()
+		snapHandler.capture.fatalPing = true
+		snapHandler.capture.mu.Unlock()
 		logf("pinger fatal threshold (%d) hit: %v — SIGTERMing CH pid=%d",
 			pinger.Cfg.FatalThreshold, err, chPid)
 		if p.owner != nil {
