@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -105,9 +106,16 @@ func TestLiveBindReceivesDescriptorsBeforeRejectingJSON(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn.SetDeadline(time.Now().Add(3 * time.Second))
-		before, _ := os.ReadDir("/proc/self/fd")
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		file := liveBindSocket(t)
+		originalPath := filepath.Join("/proc/self/fd", strconv.Itoa(int(file.Fd())))
+		socket, err := os.Readlink(originalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := WriteMessage(conn, Request{Type: TypeDiskBindLive, BodyBytes: len(body), FDCount: 1}); err != nil {
 			t.Fatal(err)
 		}
@@ -126,11 +134,38 @@ func TestLiveBindReceivesDescriptorsBeforeRejectingJSON(t *testing.T) {
 		if _, err := diskResponse(conn, TypeDiskBindDone); !errors.Is(err, ErrDiskInvalid) {
 			t.Fatal(err)
 		}
-		conn.Close()
-		after, _ := os.ReadDir("/proc/self/fd")
-		// Two original socketpair descriptors were added; both ctl ends closed.
-		if len(after) > len(before)+1 {
-			t.Fatalf("rejected transfer leaked FDs: before=%d after=%d", len(before), len(after))
+		// The error reply follows received-file cleanup, but the control
+		// connection can still be awaiting its deferred Close. Count references
+		// to the transferred socket, independently of that transport lifetime.
+		if got, err := os.Readlink(originalPath); err != nil || got != socket {
+			t.Fatalf("borrowed original changed: got=%q want=%q error=%v", got, socket, err)
+		}
+		descriptors, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		references := 0
+		for _, descriptor := range descriptors {
+			target, err := os.Readlink(filepath.Join("/proc/self/fd", descriptor.Name()))
+			if errors.Is(err, os.ErrNotExist) {
+				continue // The directory reader or another connection has closed.
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if target == socket {
+				references++
+			}
+		}
+		if references != 1 {
+			t.Fatalf("rejected transfer retained %d socket references; want only the borrowed original", references)
+		}
+		var trailing [1]byte
+		if n, err := conn.Read(trailing[:]); n != 0 || err != io.EOF {
+			t.Fatalf("rejected control connection did not close: bytes=%d error=%v", n, err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

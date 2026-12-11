@@ -97,7 +97,7 @@ func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
 	}
 	h := &SnapshotHandler{Cfg: cfg, PortableConfig: portable, Disks: make([]SnapDiskRef, count+1), Storage: storage}
 	r := &Runtime{state: runtimeRunning, lifeCtx: ctx, sandboxID: "receiver", baseDir: filepath.Dir(dir), diskStorage: storage, diskCache: cache, diskBackends: set, diskSnapshot: h, checkpointOwner: owner,
-		spec: RuntimeSpec{EnableCheckpoint: true, CheckpointMode: "local", RunID: ctl.NewBindAttemptID(), RuntimeRoot: runRoot, checkpointPlan: &CheckpointDiskPlan{Directory: dir, Disks: make([]CheckpointDiskBinding, count+1)}}}
+		spec: RuntimeSpec{HolderExecutable: testHolderBinary, EnableCheckpoint: true, CheckpointMode: "local", RunID: ctl.NewBindAttemptID(), RuntimeRoot: runRoot, checkpointPlan: &CheckpointDiskPlan{Directory: dir, Disks: make([]CheckpointDiskBinding, count+1)}}}
 	for i := range count {
 		h.Servers = append(h.Servers, vhost.NewServer("", set.DeviceBackends()[i], func(string, ...any) {}))
 		h.Disks[i+1] = SnapDiskRef{Slot: true}
@@ -107,6 +107,24 @@ func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
 		r.closeBoundDisks()
 		for _, o := range r.liveBindOwners {
 			o.Close()
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for {
+			err := storage.CleanupHolderTasks(cleanupCtx, artifact.Checkpoint{Directory: dir, SandboxID: r.sandboxID, Retain: []artifact.CheckpointSource{}})
+			if errors.Is(err, artifact.ErrCheckpointMemoryReadersBusy) && cleanupCtx.Err() == nil {
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			if err != nil {
+				t.Error("holder cleanup:", err)
+			}
+			break
+		}
+		for _, o := range r.liveBindOwners {
+			if err := o.Wait(cleanupCtx); err != nil {
+				t.Log("holder ended:", err)
+			}
 		}
 	})
 	return r

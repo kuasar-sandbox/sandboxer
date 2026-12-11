@@ -78,16 +78,14 @@ const (
 // populated. Length-prefix-JSON wire format matches the launch protocol
 // in pkg/proto for consistency.
 type Message struct {
-	Type  string `json:"type"`
-	Token string `json:"token,omitempty"`
-
-	// Checkpoint memory retention uses the existing resource session. The
-	// capture record, not a connection's lifetime, proves physical release.
-	RetainedAccount *RetainedAccount  `json:"retained_account,omitempty"`
-	Retention       *CaptureRetention `json:"retention,omitempty"`
-	Retained        *RetainedMemory   `json:"retained,omitempty"`
-	LeaseCandidate  string            `json:"lease_candidate,omitempty"`
-	HandoffID       string            `json:"handoff_id,omitempty"`
+	Type           string         `json:"type"`
+	ClientID       string         `json:"client_id,omitempty"`
+	SourceClientID string         `json:"source_client_id,omitempty"`
+	TargetClientID string         `json:"target_client_id,omitempty"`
+	Role           string         `json:"role,omitempty"`
+	Revision       uint64         `json:"revision,omitempty"`
+	Account        *ClientAccount `json:"account,omitempty"`
+	Token          string         `json:"token,omitempty"`
 
 	// Admit (sandbox-ctl → controller). Wire names are retained at this
 	// reservation boundary: FloorMemoryBytes is settled headroom,
@@ -218,6 +216,10 @@ type ResourcesView struct {
 // current node reservation, EffectiveStartupBytes is the exact initial Budget,
 // and CurrentRSS is the host VMM cgroup memory.current diagnostic.
 type ReservationView struct {
+	ClientID              string        `json:"client_id,omitempty"`
+	Role                  string        `json:"role,omitempty"`
+	Phase                 string        `json:"phase,omitempty"`
+	Pool                  string        `json:"pool,omitempty"`
 	SandboxID             string        `json:"sandbox_id"`
 	PeerPID               int           `json:"peer_pid,omitempty"`
 	CgroupPath            string        `json:"cgroup_path,omitempty"`
@@ -232,6 +234,15 @@ type ReservationView struct {
 	Provisional           bool          `json:"provisional"`
 	RecoverySource        string        `json:"recovery_source"`
 	StartupExpired        bool          `json:"startup_expired,omitempty"`
+}
+
+// Key is the unique instance cursor. SID is accepted only for read-only
+// administrative responses from drained, pre-instance controllers.
+func (v ReservationView) Key() string {
+	if v.ClientID != "" {
+		return v.ClientID
+	}
+	return v.SandboxID
 }
 
 // WriteMessage writes one message in length-prefix-JSON wire format:

@@ -12,6 +12,8 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
@@ -192,8 +194,27 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 		return nil, err
 	}
 	opts.LocalDirectory = directory
-	if _, err := owners.pin(directory); err != nil {
-		return nil, err
+	unified := descriptor.Version == memorycheckpoint.ObjectVersion
+	if unified {
+		store, err := holder.NewStore(directory)
+		if err != nil {
+			return nil, err
+		}
+		guard, _, err := store.Protect(descriptor.MemoryID)
+		if err != nil {
+			return nil, err
+		}
+		owners.closers = append(owners.closers, guard)
+		resolved, err := memorycheckpoint.ResolveDescriptor(directory, *descriptor)
+		if err != nil {
+			return nil, err
+		}
+		descriptor = &resolved
+	}
+	if !unified {
+		if _, err := owners.pin(directory); err != nil {
+			return nil, err
+		}
 	}
 	var metadata *snapshotfile.Metadata
 	if execution {
@@ -208,11 +229,12 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	if err != nil {
 		return nil, err
 	}
+	metadata.LocalCheckpoint = descriptor
 	cfg, err := canonicalMemoryConfig(metadata.SnapshotConfig)
 	if err != nil {
 		return nil, err
 	}
-	openFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+	openCarrier := func(ctx context.Context, raw string, objectCarrier bool) (fetch.Stream, error) {
 		ref, err := manifest.ParseRef(raw)
 		if err != nil || ref.Scheme != manifest.RefSchemeFile || ref.Digest == "" {
 			return nil, errors.New("memory checkpoint requires a content-identified local file ref")
@@ -222,6 +244,12 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 			return nil, err
 		}
 		return s.openFile(ctx, path, ref, opts.RefLocations, false, func(physical string) (*checkpointFilePool, error) {
+			// The object reader guard pins this object's local map/payload
+			// across reopen and RPC-to-file switching. It does not protect
+			// arbitrary external parents, which keep the directory-pin policy.
+			if unified && objectCarrier && filepath.Dir(physical) == directory {
+				return owners.pool, nil
+			}
 			pinned, err := owners.pin(filepath.Dir(physical))
 			if err != nil || !pinned {
 				return nil, err
@@ -229,13 +257,35 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 			return owners.pool, nil
 		})
 	}
-	backing, err := memorycheckpoint.OpenTop(ctx, *descriptor, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openFile, SkipDirectoryPin: true})
+	openFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+		return openCarrier(ctx, raw, false)
+	}
+	openObjectFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
+		return openCarrier(ctx, raw, true)
+	}
+	var backing io.Closer
+	var backingReader io.ReaderAt
+	var backingMap *memory.CaptureView
+	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openObjectFile, SkipDirectoryPin: true}
+	if unified {
+		opened, openErr := memorycheckpoint.OpenObject(ctx, *descriptor, options)
+		err = openErr
+		if err == nil {
+			backing, backingReader, backingMap = opened, opened.Reader, opened.Map
+		}
+	} else {
+		opened, openErr := memorycheckpoint.OpenTop(ctx, *descriptor, options)
+		err = openErr
+		if err == nil {
+			backing, backingReader, backingMap = opened, opened.Reader, opened.Map
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	backingOwner := len(owners.closers)
 	owners.closers = append(owners.closers, backing)
-	topSource, dirty, err := snapshot.CaptureMemory(backing.Reader, backing.Map, descriptor.WorkingSet)
+	topSource, dirty, err := snapshot.CaptureMemory(backingReader, backingMap, descriptor.WorkingSet)
 	if err != nil {
 		return nil, err
 	}

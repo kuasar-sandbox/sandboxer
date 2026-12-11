@@ -1,11 +1,9 @@
 package artifact
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,43 +143,36 @@ func TestCheckpointPoolHolderSwitchDuringGraphConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	holder, err := memorycheckpoint.PrepareHolder(fixture.directory, t.TempDir(),
-		memorycheckpoint.CaptureRecord{Version: memorycheckpoint.Version, Producer: memorycheckpoint.RunIdentity{SandboxID: "switch"},
-			CheckpointID: "live", MemoryID: "live-memory", Epoch: 1}, fd, localMemorySize, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = owner.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Second)
-		defer cleanupCancel()
-		_ = holder.Wait(cleanupCtx)
-	}()
-	record := holder.Record()
-	if err := record.Update(func(r *memorycheckpoint.CaptureRecord) {
-		r.Committed, r.RuntimeRetired = true, true
-		r.SnapshotRef, r.SandboxRef = fixture.ref, fixture.eRef
-	}); err != nil {
-		t.Fatal(err)
-	}
-	saved, err := memorycheckpoint.ReadRecord(fixture.directory, fixture.descriptor.CheckpointID, fixture.descriptor.MemoryID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	entered := make(chan struct{})
 	begin := make(chan struct{})
 	descriptor := fixture.descriptor
 	descriptor.CheckpointID, descriptor.MemoryID, descriptor.Parents = "live", "live-memory", nil
-	top, err := memorycheckpoint.OpenTop(ctx, descriptor, memorycheckpoint.OpenOptions{Directory: fixture.directory, SkipDirectoryPin: true,
+	saveGate := make(chan struct{})
+	holder := startMemoryHolderFixture(t, fixture.storage, fixture.directory, descriptor, fd, fixture.ref, fixture.eRef, saveGate)
+	defer func() {
+		owner.Close()
+		select {
+		case <-saveGate:
+		default:
+			close(saveGate)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := holder.Wait(cleanupCtx); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	top, err := memorycheckpoint.OpenObject(ctx, descriptor, memorycheckpoint.OpenOptions{Directory: fixture.directory, SkipDirectoryPin: true,
 		OpenFile: func(callCtx context.Context, raw string) (fetch.Stream, error) {
-			if raw == saved.PayloadRef {
+			if raw != descriptor.MapRef {
 				close(entered)
 				select {
 				case <-begin:
 				case <-callCtx.Done():
 					return nil, callCtx.Err()
 				}
-				// A real watcher callback registers source directories while
+				// A real SDK completion callback registers source directories while
 				// the construction side below opens independent parent frames.
 				for _, directory := range switched {
 					if _, err := owner.pin(directory); err != nil {
@@ -213,18 +204,8 @@ func TestCheckpointPoolHolderSwitchDuringGraphConstruction(t *testing.T) {
 	if err := mem.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := holder.Start(func(_ context.Context, frozen io.ReaderAt) (string, error) {
-		actual := make([]byte, localMemorySize)
-		if _, err := frozen.ReadAt(actual, 0); err != nil {
-			return "", err
-		}
-		if !bytes.Equal(actual, checkpointPageBytes("bcxxxx")) {
-			return "", errors.New("frozen bytes changed")
-		}
-		return saved.PayloadRef, nil
-	}, nil); err != nil {
-		t.Fatal(err)
-	}
+	close(saveGate)
+
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -251,8 +232,8 @@ func TestCheckpointPoolHolderSwitchDuringGraphConstruction(t *testing.T) {
 	if err := holder.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !record.Read().RAMReleased {
-		t.Fatal("watcher did not release RAM")
+	if record, err := holder.Store.Read(descriptor.MemoryID); err != nil || !record.Complete {
+		t.Fatalf("local completion: %+v %v", record, err)
 	}
 	if _, err := top.Reader.ReadAt(b, 0); err != nil || b[0] != 'b' {
 		t.Fatalf("file read = %q, %v", b, err)

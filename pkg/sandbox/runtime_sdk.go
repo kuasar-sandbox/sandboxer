@@ -52,11 +52,13 @@ type RuntimeDiskSpec struct {
 
 // RuntimeSpec fixes the base VM shape. It contains no workload or credentials.
 type RuntimeSpec struct {
+	HolderExecutable                string // executable used by detached holder launchers
 	RunID                           string // exact execution generation; empty generates a fresh identity
 	EnableCheckpoint                bool
 	CheckpointMode                  string // local|bundle for newly saved checkpoint data
 	LiveFrom                        []live.Input
 	LiveFiles                       map[int]*os.File
+	LiveRefs                        []string // Complete inventory from the same Live publication.
 	CurrentRun                      *artifact.CurrentRun
 	preparedHost                    *preparedHostIdentity
 	acceptCompletedRun              bool // standalone Run only; never a running SDK Launch
@@ -354,6 +356,7 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		return nil, errors.New("Live sources require enable-checkpoint")
 	}
 	spec.LiveFrom = append([]live.Input(nil), spec.LiveFrom...)
+	spec.LiveRefs = append([]string(nil), spec.LiveRefs...)
 	if spec.LiveFiles != nil {
 		files := make(map[int]*os.File, len(spec.LiveFiles))
 		for fd, file := range spec.LiveFiles {
@@ -492,14 +495,8 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 	if allocBytes < capBytes || initial < capBytes {
 		r.balloon = resctl.NewBalloonController(chSock, capBytes, cfg.CHApiDeadline(), r.logf)
 	}
-	// Account responsibility follows SID even when this run disables future
-	// checkpoints or restores a portable source unrelated to existing holders.
-	hookOptions := resctl.ControllerHookOptions{SocketPath: cfg.Resources.Control.Controller, SandboxID: sid, Context: engineCtx, Logf: r.logf, CheckpointAccount: true}
-	hookOptions.Retained, err = PreviousCaptureRetention(filepath.Join(r.baseDir, "checkpoint"), sid)
-	if err != nil {
-		return nil, err
-	}
-
+	// Each runtime admits a new CID; older holders keep their own accounts.
+	hookOptions := resctl.ControllerHookOptions{SocketPath: cfg.Resources.Control.Controller, SandboxID: sid, Context: engineCtx, Logf: r.logf}
 	hooks, err := resctl.NewControllerHooks(hookOptions, cfg)
 	if err != nil {
 		return nil, err
@@ -735,7 +732,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if r.storage.LiveOwner() != nil {
 			return fail(errors.New("Live sources already have a receiving owner"))
 		}
-		owner, err := r.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(r.baseDir, "checkpoint"), Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: r.spec.EnableCheckpoint, Inputs: r.spec.LiveFrom, Files: r.spec.LiveFiles})
+		owner, err := r.storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(r.baseDir, "checkpoint"), Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: r.spec.EnableCheckpoint, Inputs: r.spec.LiveFrom, Files: r.spec.LiveFiles, Refs: r.spec.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(cfg), Executable: r.spec.HolderExecutable})
 		if err != nil {
 			return fail(err)
 		}
@@ -1459,6 +1456,14 @@ func (r *Runtime) cleanup() {
 func (r *Runtime) cleanupResources() (retErr error) {
 	r.workMu.Lock()
 	defer r.workMu.Unlock()
+	r.mu.Lock()
+	committed := r.memorySave
+	r.mu.Unlock()
+	if committed != nil && committed.ownershipDone != nil {
+		// Startup retries still need the source, storage and exact Runtime
+		// account. Cleanup may proceed only after the Holder owns the source.
+		<-committed.ownershipDone
+	}
 	retErr = errors.Join(retErr, r.checkpointMaintenance.Close())
 	if r.stopSignals != nil {
 		r.stopSignals()
@@ -1515,12 +1520,40 @@ func (r *Runtime) cleanupResources() (retErr error) {
 	if failedLive && r.liveOwner != nil {
 		retErr = errors.Join(retErr, r.liveOwner.Close())
 	}
-	if r.hooks != nil {
-		r.hooks.Release("runtime-close")
+
+	r.mu.Lock()
+	save := r.memorySave
+	r.mu.Unlock()
+	releasePhysical := func() error {
+		var err error
+		if save != nil {
+			if save.chExited != nil {
+				<-save.chExited
+			}
+			if save.physicalCleanup != nil {
+				err = save.physicalCleanup()
+			}
+			// Independent Holder ownership was established before cleanup.
+			// Close the launcher copy before releasing this exact R.
+			err = errors.Join(err, closeFrozenSource(save.file))
+		}
+		if err != nil {
+			return err
+		}
+		if r.hooks != nil {
+			r.hooks.Release("runtime physical cleanup")
+		}
+		if r.cgroup != nil {
+			_ = r.cgroup.Cleanup()
+		}
+		return nil
 	}
-	if r.cgroup != nil {
-		_ = r.cgroup.Cleanup()
+	if save != nil {
+		go func() { save.cleanupErr = releasePhysical(); close(save.cleanupDone) }()
+	} else {
+		retErr = errors.Join(retErr, releasePhysical())
 	}
+
 	if r.tapFile != nil {
 		_ = r.tapFile.Close()
 	}

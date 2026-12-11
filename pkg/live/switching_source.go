@@ -39,12 +39,27 @@ func NewSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 	if stream == nil || metadata.Validate() != nil || stream.Size() != metadata.Size {
 		return nil, errors.New("live: invalid switching source")
 	}
+	return newSwitchingSource(metadata, stream)
+}
+
+// NewSwitchingStream shares the same backend lifetime and immutable layout
+// machinery with local content providers that do not have a Live reference.
+// Their caller validates the content identity before constructing this stream.
+func NewSwitchingStream(size, payload uint64, stream fetch.Stream) (*SwitchingSource, error) {
+	if stream == nil || payload > size || stream.Size() != size {
+		return nil, errors.New("live: invalid switching stream")
+	}
+	return newSwitchingSource(Metadata{Size: size, PayloadSize: payload}, stream)
+}
+
+func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSource, error) {
 	s := &SwitchingSource{metadata: metadata, active: &sourceBackend{stream: stream, drained: make(chan struct{})}, refs: 1, closedSignal: make(chan struct{})}
 	if remote, ok := stream.(interface {
 		Metadata() Metadata
 		verifiedLayout() []layoutRun
 	}); ok {
-		if metadata != remote.Metadata() {
+		verified := remote.Metadata()
+		if metadata.Ref != "" && metadata != verified || metadata.Size != verified.Size || metadata.PayloadSize != verified.PayloadSize {
 			return nil, errors.New("live: switching source metadata changed")
 		}
 		// The transport already validated and owns this immutable layout.

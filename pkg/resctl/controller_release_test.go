@@ -30,7 +30,7 @@ func TestControllerHooksReleaseAfterCancellation(t *testing.T) {
 					<-allowReply
 					return &resource.Message{Type: resource.TypeBudgetResponse, NewAllocatable: 128 << 20}, false
 				case resource.TypeRelease:
-					if req.Token != "owned-session" {
+					if req.Token != "owned-session" && req.Token != req.ClientID+"-reconnected" {
 						t.Errorf("wrong cleanup token: %q", req.Token)
 					}
 					releases.Add(1)
@@ -88,7 +88,7 @@ func TestControllerHooksReleaseAfterCancellation(t *testing.T) {
 			if h.client.Connected() {
 				t.Fatal("transport still connected")
 			}
-			t.Log("cancellation closes the in-flight RPC, but bounded cleanup releases the exact original token")
+			t.Log("cancellation closes the in-flight RPC; cleanup restores and releases the exact CID")
 		})
 	}
 }
@@ -157,7 +157,7 @@ func TestControllerHooksReleaseDrainsStateSyncTokenRotation(t *testing.T) {
 			default:
 			}
 			// The lease must remain published throughout bounded cleanup.
-			if _, err := os.Stat(resource.LeasePath(server.sock, "sandbox-1")); err != nil {
+			if _, err := os.Stat(resource.InstanceLeasePath(server.sock, h.ClientID())); err != nil {
 				t.Fatal(err)
 			}
 			syncGate <- struct{}{}
@@ -169,7 +169,7 @@ func TestControllerHooksReleaseDrainsStateSyncTokenRotation(t *testing.T) {
 			if released.Load() != 1 {
 				t.Fatalf("Release count=%d", released.Load())
 			}
-			if _, err := os.Stat(resource.LeasePath(server.sock, "sandbox-1")); !os.IsNotExist(err) {
+			if _, err := os.Stat(resource.InstanceLeasePath(server.sock, h.ClientID())); !os.IsNotExist(err) {
 				t.Fatalf("lease retained after cleanup: %v", err)
 			}
 		})
@@ -223,8 +223,8 @@ func TestControllerHooksCanceledParentCannotStartQueuedStateSync(t *testing.T) {
 			syncs.Add(1)
 			return &resource.Message{Type: resource.TypeAck, Token: "unexpected-token", NewAllocatable: 128 << 20}, false
 		case resource.TypeRelease:
-			if req.Token != "original-token" {
-				t.Errorf("cleanup changed token after parent cancellation: %q", req.Token)
+			if req.Token != req.ClientID+"-reconnected" {
+				t.Errorf("cleanup did not authenticate the exact CID after cancellation: %q", req.Token)
 			}
 			releases.Add(1)
 			return &resource.Message{Type: resource.TypeAck}, false

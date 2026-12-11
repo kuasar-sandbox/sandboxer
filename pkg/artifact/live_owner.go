@@ -8,40 +8,29 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
-
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
-	"github.com/kuasar-sandbox/sandboxer/internal/writebudget"
-	"github.com/kuasar-sandbox/sandboxer/pkg/live"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
-	"golang.org/x/sys/unix"
 )
 
-// LiveOptions describes one receiving owner. Directory is private checkpoint
-// storage belonging to Owner, never an ordinary run directory or a shared cache.
-// Files are borrowed; all socket copies are acquired before any protocol bytes.
+// LiveOptions supplies launcher inputs. Refs is the complete same-publication
+// inventory when any input is an already-connected FD. Files remain borrowed.
 type LiveOptions struct {
-	Directory        string
-	Owner            string
-	Mode             string
-	EnableCheckpoint bool
-	Inputs           []live.Input
-	Files            map[int]*os.File
-	// ReceiveConcurrency defaults to two. Foreground registration/read never
-	// enters this queue. DiskBytes bounds encoded bytes in concurrent uncommitted carriers;
-	// zero uses the filesystem's available-space budget.
-	ReceiveConcurrency int
-	DiskBytes          uint64
+	Directory, Owner, Mode, Executable string
+	EnableCheckpoint                   bool
+	Inputs                             []live.Input
+	Files                              map[int]*os.File
+	Refs                               []string
+	RequiredRefs                       []string // Already-known roots/disks that must be in the FD inventory.
 }
-
 type liveBinding struct {
 	ID    string `json:"id"`
 	Scope string `json:"scope,omitempty"`
@@ -60,6 +49,7 @@ type liveEntryRecord struct {
 	CompletedAt int64         `json:"completed_at,omitempty"`
 	Bytes       uint64        `json:"bytes,omitempty"`
 	Attempts    int           `json:"attempts,omitempty"`
+	Legacy      bool          `json:"-"`
 	Released    bool          `json:"released,omitempty"`
 }
 
@@ -74,237 +64,389 @@ type liveOwnerRecord struct {
 	Holder     *memorycheckpoint.LiveHolderIdentity `json:"holder,omitempty"`
 }
 
-type liveEntry struct {
-	ready    chan struct{}
-	source   *live.SwitchingSource
-	err      error
-	done     chan struct{}
-	local    bool          // owner.mu; set only after SwitchLocal
-	started  bool          // owner.mu; metadata opening has one owner
-	demand   chan struct{} // non-nil for declared cold layers; closed under owner.mu on demand
-	demanded bool
-	bytes    atomic.Uint64
-}
-
-// LiveOwner owns one graph's sessions and receiving tasks independently of VM
-// readers. Opening metadata only borrows an existing task. A foreground open
-// never waits for a download worker or an older reader to drain.
+// LiveOwner is a resolver/launcher handle, not a receiving worker or a source
+// owner. Closing it never terminates a ready holder or removes a retained task.
 type LiveOwner struct {
-	ctx             context.Context
-	cancel          context.CancelFunc
-	storage         *ProcessStorage
-	key             [32]byte
-	directory       string
-	mode            string
-	lock            *os.File
-	sources         *live.SourceSet
-	mu              sync.Mutex
-	metadataMu      sync.Mutex // file I/O only; never held by foreground readers
-	metadataVersion uint64     // mu
-	metadataSaved   uint64     // metadataMu
-	record          liveOwnerRecord
-	entries         map[string]*liveEntry
-	groups          map[string]*live.Group
-	workers         chan struct{}
-	metadataWorkers chan struct{}
-	diskBudget      uint64
-	diskReserved    uint64 // liveReceiving.mu
-	jobs            sync.WaitGroup
-	closed          bool
-	closing         bool
-	holderUsers     int
-	holderIdle      chan struct{}
-	once            sync.Once
-	readOnly        bool
-	sealed          bool
-	sealDone        chan struct{}
-	sealErr         error
-	holder          *memorycheckpoint.LiveHolder
-	server          *live.Server
-	gcPin           *os.File
-	jobCtx          context.Context
-	jobCancel       context.CancelFunc
-	upstreamOnce    sync.Once
+	mu                                sync.Mutex
+	launchMu                          sync.Mutex
+	storage                           *ProcessStorage
+	key                               [32]byte
+	directory, mode, executable       string
+	record                            liveOwnerRecord // routing snapshot only; never written back
+	inputs                            map[string]live.Input
+	processes                         []*holder.Process
+	closed, closing, readOnly, sealed bool
+	users                             int
 }
 
 func liveRandomID() string {
-	var value [16]byte
-	rand.Read(value[:])
-	return hex.EncodeToString(value[:])
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
 }
-
-// NewLiveOwner creates one independent receiver. Closing parent storage cannot
-// close its key, codecs or manifest clients. Its metadata uses ordinary write /
-// close / rename semantics; none of these records is a durability barrier.
+func liveObjectKey(binding string, ref manifest.Ref) string {
+	sum := sha256.Sum256([]byte(binding + "\x00" + ref.Path))
+	return hex.EncodeToString(sum[:])
+}
 func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ *LiveOwner, retErr error) {
 	if !opts.EnableCheckpoint || !filepath.IsAbs(opts.Directory) || opts.Owner == "" {
-		return nil, errors.New("Live reception requires enable-checkpoint and an owned absolute checkpoint directory")
+		return nil, errors.New("Live launch requires enable-checkpoint and an owned absolute directory")
 	}
 	if opts.Mode == "" {
 		opts.Mode = "local"
 	}
 	if opts.Mode != "local" && opts.Mode != "bundle" {
-		return nil, errors.New("invalid Live checkpoint mode")
+		return nil, holder.ErrProtocol
 	}
-	if opts.ReceiveConcurrency == 0 {
-		opts.ReceiveConcurrency = 2
+	if err := s.ValidateHolderStorage(); err != nil {
+		return nil, err
 	}
-	if opts.ReceiveConcurrency < 1 {
-		return nil, errors.New("Live receive concurrency must be positive")
+	// Validate the complete FD inventory before copying handles or consuming
+	// authentication, OPEN or any other upstream bytes.
+	if err := validateRequiredLiveRefs(opts.Inputs, opts.Refs, opts.RequiredRefs); err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	var fdFiles []*os.File
+	for _, input := range opts.Inputs {
+		if names[input.Source] {
+			return nil, holder.ErrConflict
+		}
+		names[input.Source] = true
+		if input.Endpoint.Network == "fd" {
+			fdFiles = append(fdFiles, opts.Files[input.Endpoint.FD])
+			count := 0
+			for _, raw := range opts.Refs {
+				ref, err := manifest.ParseRef(raw)
+				if err != nil || ref.Scheme != manifest.RefSchemeLive {
+					return nil, holder.ErrProtocol
+				}
+				if ref.Source == input.Source {
+					count++
+				}
+			}
+			if count == 0 {
+				return nil, errors.New("Live fd input requires the complete publication liveRefs before launch; prestart sandbox-ctl holder")
+			}
+		}
+	}
+	if err := live.ValidateFDs(fdFiles); err != nil {
+		return nil, err
+	}
+	for _, raw := range opts.Refs {
+		ref, err := manifest.ParseRef(raw)
+		if err != nil || ref.Scheme != manifest.RefSchemeLive || !names[ref.Source] {
+			return nil, holder.ErrProtocol
+		}
 	}
 	if s == nil || s.CustomerKeyFunc() == nil {
-		return nil, errors.New("Live reception requires customer key")
+		return nil, errors.New("Live launch requires customer key")
 	}
 	key, err := s.CustomerKeyFunc()()
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key[:])
-	if err := os.MkdirAll(opts.Directory, 0700); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(opts.Directory)
+	store, err := holder.NewStore(opts.Directory)
 	if err != nil {
 		return nil, err
 	}
-	directory, err := os.Open(opts.Directory)
+	if _, err = store.Sandbox(opts.Owner); err != nil {
+		return nil, err
+	}
+	executable, err := HolderExecutable(opts.Executable)
 	if err != nil {
 		return nil, err
 	}
-	var st unix.Stat_t
-	err = unix.Fstat(int(directory.Fd()), &st)
-	directory.Close()
+	o := &LiveOwner{directory: filepath.Join(opts.Directory, ".holder"), mode: opts.Mode, key: key, inputs: map[string]live.Input{}, executable: executable}
+	o.storage, err = NewProcessStorageWithLocalAccess(s.ManifestConfig(), func() ([32]byte, error) { return o.key, nil }, s.LocalCodec(), s.LocalRequired())
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || st.Uid != uint32(os.Geteuid()) || st.Mode&0022 != 0 {
-		return nil, errors.New("Live reception directory must be owned by this user and not writable by others")
-	}
-	private := filepath.Join(opts.Directory, ".live")
-	if err := os.MkdirAll(private, 0700); err != nil {
-		return nil, err
-	}
-	privateInfo, err := os.Lstat(private)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Lstat(private, &st); err != nil {
-		return nil, err
-	}
-	if !privateInfo.IsDir() || privateInfo.Mode()&0077 != 0 || st.Uid != uint32(os.Geteuid()) {
-		return nil, errors.New("Live private directory must be a private real directory")
-	}
-	fd, err := unix.Open(filepath.Join(private, "owner.lock"), unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
-	if err != nil {
-		return nil, err
-	}
-	lock := os.NewFile(uintptr(fd), "live-owner")
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("Live receiving owner already active: %w", err)
-	}
-	life, cancel := context.WithCancel(ctx)
-	o := &LiveOwner{ctx: life, cancel: cancel, directory: private, mode: opts.Mode, lock: lock, key: key, entries: map[string]*liveEntry{}, groups: map[string]*live.Group{}, workers: make(chan struct{}, opts.ReceiveConcurrency), metadataWorkers: make(chan struct{}, 4), diskBudget: opts.DiskBytes}
-	o.jobCtx, o.jobCancel = context.WithCancel(life)
 	defer func() {
 		if retErr != nil {
 			o.Close()
 		}
 	}()
-	o.storage, err = NewProcessStorageWithLocalAccess(s.ManifestConfig(), func() ([32]byte, error) { return o.key, nil }, s.LocalCodec(), s.LocalRequired())
-	if err != nil {
-		return nil, err
-	}
-	o.gcPin, err = memorycheckpoint.PinDirectory(opts.Directory)
-	if err != nil {
-		return nil, err
-	}
-	o.record = liveOwnerRecord{Version: 1, Owner: opts.Owner, Generation: liveRandomID(), KeyID: liveKeyID(key), Aliases: map[string]string{}, Bindings: map[string]*liveBinding{}, Entries: map[string]*liveEntryRecord{}}
-	saved, err := readLiveOwnerRecord(opts.Directory)
-	if err == nil {
-		o.record = saved
-		if o.record.Version != 1 || o.record.Owner != opts.Owner || o.record.KeyID != liveKeyID(key) || o.record.Aliases == nil || o.record.Bindings == nil || o.record.Entries == nil {
-			return nil, errors.New("Live checkpoint owner or key identity mismatch")
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
 	for _, input := range opts.Inputs {
-		name := input.Source
-		if name == "" {
-			continue
+		endpoint := input.Endpoint.String()
+		if input.Endpoint.Network == "fd" {
+			endpoint = "fd"
 		}
-		collision := s.liveBorrowed[name] != nil
-		if s.liveOwner != nil {
-			if id, known := s.liveOwner.BindingID(name); known && name == "b"+id {
-				collision = true
-			}
-		}
-		if s.liveImports != nil {
-			s.liveImports.mu.Lock()
-			_, known := s.liveImports.index[name]
-			s.liveImports.mu.Unlock()
-			collision = collision || known
-		}
-		if collision {
-			return nil, fmt.Errorf("Live source %q conflicts with a retained private binding", name)
-		}
-	}
-	o.sources, err = live.NewSourceSet(life, key, opts.Inputs, opts.Files)
-	if err != nil {
-		return nil, err
-	}
-	newGroups := map[*live.Group]string{}
-	for _, input := range opts.Inputs {
-		group, err := o.sources.Group(input.Source)
+		binding, err := store.Binding(input.Source, endpoint, liveKeyID(key), true)
 		if err != nil {
 			return nil, err
 		}
-		id := o.record.Aliases[input.Source]
-		if id == "" {
-			id = newGroups[group]
-			if id == "" {
-				id = liveRandomID()
-				newGroups[group] = id
-				o.record.Bindings[id] = &liveBinding{ID: id}
-			}
-			o.record.Aliases[input.Source] = id
+		o.inputs[binding.ID] = input
+	}
+	if err = o.refresh(); err != nil {
+		if !os.IsNotExist(err) || len(opts.Inputs) != 0 {
+			return nil, err
 		}
-		binding := o.record.Bindings[id]
-		if binding == nil || binding.ID != id {
-			return nil, errors.New("Live alias has no binding")
-		}
-		if binding.Scope != "" {
-			value, err := hex.DecodeString(binding.Scope)
-			if err != nil || len(value) != 32 {
-				return nil, errors.New("invalid Live saved scope")
+		o.record = liveOwnerRecord{Version: 2, KeyID: liveKeyID(key), Aliases: map[string]string{}, Bindings: map[string]*liveBinding{}, Entries: map[string]*liveEntryRecord{}}
+	}
+	for _, input := range opts.Inputs {
+		var refs []string
+		for _, raw := range opts.Refs {
+			ref, _ := manifest.ParseRef(raw)
+			if ref.Source == input.Source {
+				refs = append(refs, raw)
 			}
-			var scope [32]byte
-			copy(scope[:], value)
-			if err := group.ExpectScope(scope); err != nil {
+		}
+		if len(refs) != 0 {
+			if err = o.launch(ctx, input, refs, opts.Files); err != nil {
 				return nil, err
 			}
 		}
-		o.groups[id] = group
-		privateName := "b" + id
-		if existing := o.record.Aliases[privateName]; existing != "" && existing != id {
-			return nil, errors.New("Live private binding alias conflicts with configured source")
-		}
-		o.record.Aliases[privateName] = id
 	}
 	return o, nil
 }
-
-func liveObjectKey(binding string, ref manifest.Ref) string {
-	sum := sha256.Sum256([]byte(binding + "\x00" + ref.Path))
-	return hex.EncodeToString(sum[:])
+func (o *LiveOwner) refresh() error {
+	record, err := readLiveOwnerRecord(filepath.Dir(o.directory))
+	if err != nil {
+		if os.IsNotExist(err) {
+			o.mu.Lock()
+			empty := o.record.Version == 2 && o.record.Generation == ""
+			o.mu.Unlock()
+			if empty {
+				return nil
+			}
+		}
+		return err
+	}
+	if record.KeyID != liveKeyID(o.key) {
+		return holder.ErrConflict
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return os.ErrClosed
+	}
+	if o.record.Generation != "" && o.record.Generation != record.Generation {
+		return holder.ErrStale
+	}
+	o.record = record
+	return nil
 }
 
-// Open resolves identity first. It never searches another alias, enumerates
-// files, or starts a new download to repair insufficient completion evidence.
+// launch reuses each valid object before acquiring a new fixed batch. A
+// competing writer may win after this snapshot; that loser consumed no source
+// bytes and must re-read the whole requested inventory before another attempt.
+func (o *LiveOwner) launch(ctx context.Context, input live.Input, refs []string, files map[int]*os.File) error {
+	for {
+		missing, err := o.missingRefs(ctx, input, refs)
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			return o.refresh()
+		}
+		err = o.launchBatch(ctx, input, missing, files)
+		if !errors.Is(err, holder.ErrInUse) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+func (o *LiveOwner) missingRefs(ctx context.Context, input live.Input, refs []string) ([]string, error) {
+	store, err := holder.NewStore(filepath.Dir(o.directory))
+	if err != nil {
+		return nil, err
+	}
+	endpoint := input.Endpoint.String()
+	if input.Endpoint.Network == "fd" {
+		endpoint = "fd"
+	}
+	binding, err := store.Binding(input.Source, endpoint, liveKeyID(o.key), false)
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, raw := range refs {
+		ref, err := manifest.ParseRef(raw)
+		if err != nil {
+			return nil, err
+		}
+		r, err := store.Read(liveObjectKey(binding.ID, ref))
+		if os.IsNotExist(err) {
+			missing = append(missing, raw)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if r.Deleted {
+			return nil, holder.ErrDeleted
+		}
+		if r.Deleting {
+			return nil, holder.ErrDeleting
+		}
+		if binding.Scope == "" && r.Origin.Scope != "" {
+			binding, err = store.Binding(input.Source, endpoint, liveKeyID(o.key), false)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if r.Origin.Kind != "live" || r.Origin.Binding != binding.ID ||
+			r.Origin.Ref != ref.Service().String() ||
+			r.Origin.Scope != "" && r.Origin.Scope != binding.Scope {
+			return nil, holder.ErrConflict
+		}
+		if r.Complete {
+			local, err := o.storage.HolderLocal(store.Directory)(ctx, r)
+			if err != nil {
+				return nil, err
+			}
+			if err = local.Close(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if r.Provider != nil && r.Provider.Peer != nil {
+			alive, err := r.Provider.Peer.Alive()
+			if err != nil {
+				return nil, err
+			}
+			if alive {
+				continue
+			}
+		}
+		missing = append(missing, raw)
+	}
+	return missing, nil
+}
+func (o *LiveOwner) launchBatch(ctx context.Context, input live.Input, refs []string, files map[int]*os.File) error {
+	args := []string{"--checkpoint-dir", filepath.Dir(o.directory), "--checkpoint-mode", o.mode, "--json", "--automatic"}
+	var inherited []*os.File
+	endpoint := input.Endpoint.String()
+	if input.Endpoint.Network == "fd" {
+		file := files[input.Endpoint.FD]
+		if file == nil {
+			return errors.New("Live fd capability missing")
+		}
+		inherited = []*os.File{file}
+		endpoint = "fd:3"
+	}
+	if input.Source != "" {
+		endpoint = input.Source + "=" + endpoint
+	}
+	args = append(args, "--live-from", endpoint)
+	for _, raw := range refs {
+		args = append(args, "--live-ref", raw)
+	}
+	// The child has a separate process-local socket registry. Reserve the
+	// connected capability here as well, before any child can use the stream.
+	reservations, err := live.AcquireFDs(inherited)
+	if err != nil {
+		return err
+	}
+	release := func() {
+		for _, conn := range reservations {
+			_ = conn.Close()
+		}
+	}
+	process, err := o.storage.StartHolder(o.executable, args, inherited, os.Stderr)
+	if err != nil {
+		release()
+		return err
+	}
+	if len(reservations) != 0 {
+		// Ready errors and closing the SDK handle do not prove child death.
+		// Release only after the reaper confirms the exact process has exited.
+		go func() { <-process.Done(); release() }()
+	}
+	o.mu.Lock()
+	o.processes = append(o.processes, process)
+	o.mu.Unlock()
+	ready, err := process.WaitReady(ctx)
+	if err != nil {
+		// A competing fixed batch consumes no source bytes. Re-read its committed
+		// providers; do not copy the FD into a second attempt or replace an owner.
+		if ctx.Err() == nil {
+			if o.recoverLaunch(ctx, input.Source, refs, process.PID()) == nil {
+				return nil
+			}
+			wait, cancel := context.WithTimeout(ctx, time.Second)
+			exitErr := process.WaitExit(wait)
+			cancel()
+			if exit, ok := exitErr.(interface{ ExitCode() int }); ok && exit.ExitCode() == 3 {
+				return holder.ErrInUse
+			}
+		}
+		return err
+	}
+	if ready.Directory != filepath.Dir(o.directory) {
+		return holder.ErrConflict
+	}
+	return o.refresh()
+}
+func (o *LiveOwner) ensure(ctx context.Context, ref manifest.Ref, name string) (string, error) {
+	o.launchMu.Lock()
+	defer o.launchMu.Unlock()
+	if err := o.refresh(); err != nil {
+		return "", err
+	}
+	o.mu.Lock()
+	id := o.record.Aliases[name]
+	input, hasInput := o.inputs[id]
+	readOnly, closed := o.readOnly, o.closed
+	o.mu.Unlock()
+	if closed {
+		return "", os.ErrClosed
+	}
+	if id == "" {
+		return "", holder.ErrUnavailable
+	}
+	store, err := holder.NewStore(filepath.Dir(o.directory))
+	if err != nil {
+		return "", err
+	}
+	key := liveObjectKey(id, ref)
+	r, err := store.Read(key)
+	if err == nil {
+		if r.Deleted {
+			return "", holder.ErrDeleted
+		}
+		if r.Deleting {
+			return "", holder.ErrDeleting
+		}
+		if r.Origin.Ref != ref.Service().String() {
+			return "", holder.ErrConflict
+		}
+		if r.Complete {
+			return key, nil
+		}
+		if r.Provider != nil && r.Provider.Peer != nil {
+			alive, probeErr := r.Provider.Peer.Alive()
+			if probeErr != nil {
+				return "", probeErr
+			}
+			if alive {
+				return key, nil
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if readOnly || !hasInput || input.Endpoint.Network == "fd" {
+		return "", holder.ErrUnavailable
+	}
+	ref.Source = input.Source
+	if err = o.launch(ctx, input, []string{ref.String()}, nil); err != nil {
+		return "", err
+	}
+	return key, nil
+}
 func (o *LiveOwner) Open(ctx context.Context, ref manifest.Ref, inherited string) (fetch.Stream, string, error) {
+
 	if ref.Scheme != manifest.RefSchemeLive {
-		return nil, "", errors.New("Live owner requires live ref")
+		return nil, "", holder.ErrProtocol
 	}
 	name := inherited
 	if ref.Source != "" {
@@ -315,461 +457,107 @@ func (o *LiveOwner) Open(ctx context.Context, ref manifest.Ref, inherited string
 		o.mu.Unlock()
 		return nil, "", os.ErrClosed
 	}
-	id := o.record.Aliases[name]
-	if id == "" {
-		o.mu.Unlock()
-		return nil, "", fmt.Errorf("Live source %q: no exact binding", name)
-	}
-	key := liveObjectKey(id, ref)
-	entry := o.entries[key]
-	if o.readOnly && entry == nil {
-		o.mu.Unlock()
-		latest, err := readLiveOwnerRecord(filepath.Dir(o.directory))
-		o.mu.Lock()
+	o.users++
+	entry := o.record.Entries[liveObjectKey(o.record.Aliases[name], ref)]
+	legacy := o.record.Version == 1 || entry != nil && entry.Legacy
+	o.mu.Unlock()
+	success := false
+	defer func() {
+		if !success {
+			o.releaseReader()
+		}
+	}()
+	if legacy {
+		stream, scope, err := o.openLegacy(ctx, ref, name)
 		if err != nil {
-			o.mu.Unlock()
 			return nil, "", err
 		}
-		if o.closed || o.closing {
-			o.mu.Unlock()
-			return nil, "", os.ErrClosed
-		}
-		entry = o.entries[key]
-		if latest.Generation != o.record.Generation || latest.Owner != o.record.Owner || latest.KeyID != o.record.KeyID || latest.Aliases[name] != id || latest.Bindings[id] == nil || (o.record.Bindings[id].Scope != "" && *latest.Bindings[id] != *o.record.Bindings[id]) {
-			o.mu.Unlock()
-			return nil, "", errors.New("Live checkpoint identity changed before open")
-		}
-		prior, next := o.record.Entries[key], latest.Entries[key]
-		o.record.Bindings[id] = latest.Bindings[id]
-		if prior != nil && next != nil && next.Input == prior.Input && (prior.Metadata == (live.Metadata{}) || next.Metadata == prior.Metadata) {
-			o.record.Entries[key] = next
-		}
+		success = true
+		m := stream.(*liveHolderSource).metadata
+		return &liveHolderSource{Stream: &liveReader{Stream: stream, release: o.releaseReader}, metadata: m}, scope, nil
 	}
-	if saved := o.record.Entries[key]; saved != nil {
-		if saved.Released {
-			o.mu.Unlock()
-			return nil, "", errors.New("Live object dependency was released")
-		}
-		if saved.Binding != id {
-			o.mu.Unlock()
-			return nil, "", errors.New("Live object binding mismatch")
-		}
-		if saved.Received != nil {
-			if err := VerifyLiveReuse(*saved.Received, ref, o.key); err != nil {
-				o.mu.Unlock()
-				return nil, "", err
-			}
-		} else if saved.Input != ref.Service().String() {
-			o.mu.Unlock()
-			return nil, "", fmt.Errorf("Live object %s: pending binding has incompatible integrity constraint", ref.Service().String())
-		}
-	}
-	if entry == nil {
-		if o.closing {
-			o.mu.Unlock()
-			return nil, "", os.ErrClosed
-		}
-		if (o.sealed || o.sealDone != nil) && o.record.Entries[key] == nil {
-			o.mu.Unlock()
-			return nil, "", errors.New("Live object is outside the sealed receiving closure")
-		}
-		entry = &liveEntry{ready: make(chan struct{}), done: make(chan struct{})}
-		o.entries[key] = entry
-	}
-	if entry.demand != nil && !entry.demanded {
-		entry.demanded = true
-		close(entry.demand)
-	}
-	if !entry.started {
-		entry.started = true
-		o.jobs.Add(1)
-		go o.openEntry(key, id, name, ref.Service(), entry)
-	}
-	o.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return nil, "", ctx.Err()
-	case <-entry.ready:
-	}
-	if entry.err != nil {
-		return nil, "", entry.err
-	}
-	stream, err := entry.source.Borrow()
-	return stream, name, err
-}
 
-func (o *LiveOwner) openEntry(key, id, name string, ref manifest.Ref, entry *liveEntry) {
-	defer o.jobs.Done()
-	defer close(entry.done)
-	var stream fetch.Stream
-	var metadata live.Metadata
+	id, err := o.ensure(ctx, ref, name)
+	if err != nil {
+		return nil, "", err
+	}
+	store, err := holder.NewStore(filepath.Dir(o.directory))
+	if err != nil {
+		return nil, "", err
+	}
+	source, err := holder.Open(ctx, store, id, o.storage.HolderLocal(filepath.Dir(o.directory)))
+	if err != nil {
+		return nil, "", err
+	}
+	record, err := store.Read(id)
+	if err != nil || record.Metadata == nil {
+		source.Close()
+		return nil, "", errors.Join(holder.ErrConflict, err)
+	}
+	m := *record.Metadata
+	if err = o.refresh(); err != nil {
+		source.Close()
+		return nil, "", err
+	}
+	success = true
+	return &liveHolderSource{Stream: &liveReader{Stream: source, release: o.releaseReader}, metadata: live.Metadata{Ref: ref.Service().String(), Role: m.Role, Entry: m.Entry, Size: m.Size, PayloadSize: m.PayloadSize}}, name, nil
+}
+func (o *LiveOwner) Declare(ref manifest.Ref, inherited string) error {
+	name := inherited
+	if ref.Source != "" {
+		name = ref.Source
+	}
 	o.mu.Lock()
-	saved := o.record.Entries[key]
-	group := o.groups[id]
+	entry := o.record.Entries[liveObjectKey(o.record.Aliases[name], ref)]
+	legacy := o.record.Version == 1 || entry != nil && entry.Legacy
 	o.mu.Unlock()
-	if saved != nil && saved.Received != nil {
-		localRef, err := manifest.ParseRef(saved.Received.LocalRef)
-		if err == nil {
-			path := localRef.Path
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(o.directory, path)
-			}
-			var opened *OpenedFile
-			opened, err = o.storage.OpenFile(o.ctx, path, localRef)
-			if err == nil {
-				stream = opened
-				err = validateLiveLocalMetadata(o.ctx, saved.Metadata, stream)
-			}
-		}
+	if legacy {
+		stream, _, err := o.openLegacy(context.Background(), ref, name)
 		if err != nil {
-			if stream != nil {
-				stream.Close()
-			}
-			entry.err = fmt.Errorf("Live object %s: completed binding cannot be opened: %w", ref.String(), err)
-			close(entry.ready)
-			return
+			return err
 		}
-		metadata = saved.Metadata
-	} else {
-		if group == nil {
-			entry.err = fmt.Errorf("Live source %q: incomplete object requires its matching live-from or holder", name)
-			close(entry.ready)
-			return
-		}
-		wireRef := ref.String()
-		if o.readOnly {
-			if saved == nil || saved.HolderRef == "" {
-				entry.err = errors.New("Live pending binding has no verified holder object")
-				close(entry.ready)
-				return
-			}
-			wireRef = saved.HolderRef
-		}
-		remote, err := openLiveEntry(o.jobCtx, group, wireRef, entry.demand)
-		if err != nil {
-			entry.err = err
-			close(entry.ready)
-			return
-		}
-		stream, metadata = remote, remote.Metadata()
-		if o.readOnly {
-			latest, refreshErr := readLiveOwnerRecord(filepath.Dir(o.directory))
-			if refreshErr == nil {
-				o.mu.Lock()
-				prior := o.record.Bindings[id]
-				next := latest.Bindings[id]
-				if latest.Generation != o.record.Generation || latest.KeyID != o.record.KeyID || latest.Owner != o.record.Owner || next == nil || (prior.Scope != "" && prior.Scope != next.Scope) {
-					refreshErr = errors.New("Live holder binding changed while opening a cold layer")
-				} else {
-					o.record.Bindings[id] = next
-				}
-				o.mu.Unlock()
-			}
-			if refreshErr != nil {
-				stream.Close()
-				entry.err = refreshErr
-				close(entry.ready)
-				return
-			}
-			metadata.Ref = ref.String()
-			if saved.Metadata.Ref != "" && saved.Metadata != metadata {
-				stream.Close()
-				entry.err = errors.New("Live holder object metadata mismatch")
-				close(entry.ready)
-				return
-			}
-			stream = &liveHolderSource{Stream: stream, metadata: metadata}
-		}
-		scope, ok := group.Scope()
-		if !ok {
-			stream.Close()
-			entry.err = errors.New("Live source has no authenticated scope")
-			close(entry.ready)
-			return
-		}
-		o.mu.Lock()
-		binding := o.record.Bindings[id]
-		scopeText := hex.EncodeToString(scope[:])
-		if !o.readOnly && binding.Scope != "" && binding.Scope != scopeText {
-			err = live.ErrScopeChanged
-		} else if !o.readOnly {
-			binding.Scope = scopeText
-		}
-		if saved != nil && saved.Metadata.Ref != "" && saved.Metadata != metadata {
-			err = errors.New("Live saved object metadata changed")
-		}
-		if err == nil && !o.readOnly {
-			if saved == nil {
-				saved = &liveEntryRecord{Binding: id, Input: ref.String(), Source: name, QueuedAt: time.Now().UnixNano()}
-			}
-			saved.Metadata = metadata
-			o.record.Entries[key] = saved
-			err = o.saveLocked()
-		}
-		o.mu.Unlock()
-		if err != nil {
-			stream.Close()
-			entry.err = err
-			close(entry.ready)
-			return
-		}
+		return stream.Close()
 	}
-	stable, err := live.NewSwitchingSource(metadata, stream)
-	if err != nil {
-		stream.Close()
-		entry.err = err
-		close(entry.ready)
-		return
-	}
-	entry.source = stable
-	close(entry.ready)
-	if saved.Received != nil || o.readOnly {
-		if saved.Received != nil {
-			o.mu.Lock()
-			entry.local = true
-			o.mu.Unlock()
-		}
-		return
-	}
-	o.receiveEntry(key, entry, saved)
+	_, err := o.ensure(context.Background(), ref, name)
+	return err
 }
-
-func (o *LiveOwner) receiveEntry(key string, entry *liveEntry, saved *liveEntryRecord) {
-	metadata, stable := saved.Metadata, entry.source
-	select {
-	case o.workers <- struct{}{}:
-	case <-o.jobCtx.Done():
-		return
+func (o *LiveOwner) Seal(ctx context.Context, _ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	defer func() { <-o.workers }()
-	select {
-	case liveReceiving.workers <- struct{}{}:
-	case <-o.jobCtx.Done():
-		return
-	}
-	defer func() { <-liveReceiving.workers }()
-	// The ordinary sink owns its one staging carrier. A failed receiving task
-	// leaves the verified network reader available to foreground users.
-	var received LiveReceived
-	var local fetch.Stream
-	var err error
-	for attempt, delay := range []time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond} {
-		if delay != 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-o.jobCtx.Done():
-				timer.Stop()
-				err = o.jobCtx.Err()
-			case <-timer.C:
-			}
-			if o.jobCtx.Err() != nil {
-				break
-			}
-		}
-		o.mu.Lock()
-		saved.Attempts++
-		if saved.StartedAt == 0 {
-			saved.StartedAt = time.Now().UnixNano()
-		}
-		o.mu.Unlock()
-		var budget *liveDiskReservation
-		budget, err = o.beginReceiveDisk()
-		if err == nil {
-			ctx := writebudget.WithReservation(o.jobCtx, func(n int) (func(int), error) { return budget.reserve(o.jobCtx, n) })
-			received, local, err = o.storage.ReceiveLive(ctx, o.directory, key, o.mode, metadata, &liveCountingSource{Source: stable, bytes: &entry.bytes})
-			budget.release()
-		}
-		if err == nil || received.LocalRef != "" || !errors.Is(err, unix.ENOSPC) || attempt == 2 {
-			break
-		}
-	}
-	if err == nil {
-		o.mu.Lock()
-		saved.Received = &received
-		saved.CompletedAt, saved.Bytes, saved.Error = time.Now().UnixNano(), entry.bytes.Load(), ""
-		err = o.saveLocked()
-		if err != nil {
-			saved.Received = nil
-		}
-		o.mu.Unlock()
-		if err == nil {
-			err = stable.SwitchLocal(local)
-		}
-		if err != nil {
-			local.Close()
-		}
-		if err == nil {
-			o.mu.Lock()
-			entry.local = true
-			saved.Error = ""
-			o.mu.Unlock()
-			o.maybeCloseUpstream()
-		}
-	}
-	if err != nil {
-		o.mu.Lock()
-		saved.Error = err.Error()
-		saved.Bytes = entry.bytes.Load()
-		_ = o.saveLocked()
-		o.mu.Unlock()
-	}
+	return o.refresh()
 }
-
-// saveLocked snapshots under mu, then releases it for ordinary file I/O. A newer
-// snapshot includes earlier mutations; versioning prevents an older waiter from
-// overwriting it. The caller owns mu again on return. No Sync is introduced.
-func (o *LiveOwner) saveLocked() (retErr error) {
-	data, err := json.Marshal(&o.record)
-	if err != nil {
-		return err
-	}
-	o.metadataVersion++
-	version := o.metadataVersion
-	o.mu.Unlock()
-	defer o.mu.Lock()
-	o.metadataMu.Lock()
-	defer o.metadataMu.Unlock()
-	if version <= o.metadataSaved {
-		return nil
-	}
-	file, err := os.CreateTemp(o.directory, ".binding-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(data)
-	if err = errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), filepath.Join(o.directory, "bindings.json")); err != nil {
-		return err
-	}
-	o.metadataSaved = version
-	return nil
-}
-
-// Wait receives the graph already enumerated by the owner. Callers must finish
-// dependency enumeration before waiting. Errors remain specific to their layer.
 func (o *LiveOwner) Wait(ctx context.Context) error {
 	o.mu.Lock()
-	type waitingEntry struct {
-		entry *liveEntry
-		done  <-chan struct{}
-	}
-	entries := make([]waitingEntry, 0, len(o.entries))
-	for _, e := range o.entries {
-		entries = append(entries, waitingEntry{e, e.done})
-	}
+	processes := append([]*holder.Process(nil), o.processes...)
 	o.mu.Unlock()
-	for _, e := range entries {
+	var err error
+	for _, p := range processes {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-e.done:
-		}
-		if e.entry.err != nil {
-			return e.entry.err
-		}
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	var err error
-	for _, e := range o.record.Entries {
-		if e.Error != "" {
-			err = errors.Join(err, fmt.Errorf("Live object %s: %s", e.Input, e.Error))
+			return errors.Join(err, ctx.Err())
+		case <-p.Done():
+			err = errors.Join(err, p.ExitError())
 		}
 	}
 	return err
 }
-
 func (o *LiveOwner) Close() error {
-	if o == nil {
+
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
 		return nil
 	}
-	var err error
-	o.once.Do(func() {
-		o.mu.Lock()
-		o.closing = true
-		idle := o.holderIdle
-		sealed := o.sealDone
-		o.mu.Unlock()
-		if sealed != nil {
-			<-sealed
-		}
-		if idle != nil {
-			<-idle
-		}
-		o.mu.Lock()
-		o.closed = true
-		o.mu.Unlock()
-		if o.jobCancel != nil {
-			o.jobCancel()
-		}
-		o.jobs.Wait()
-		for _, e := range o.entries {
-			if e.source != nil {
-				e.source.Close()
-				e.source.WaitClosed()
-			}
-		}
-		if o.holder != nil {
-			err = errors.Join(err, o.holder.Close())
-		}
-		o.closeUpstream()
-		o.cancel()
-		if o.storage != nil {
-			err = errors.Join(err, o.storage.Close())
-		}
-		if o.lock != nil {
-			err = errors.Join(err, o.lock.Close())
-		}
-		if o.gcPin != nil {
-			err = errors.Join(err, o.gcPin.Close())
-		}
-		clear(o.key[:])
-	})
-	return err
-}
-
-func (o *LiveOwner) closeUpstream() {
-	o.upstreamOnce.Do(func() {
-		if o.sources != nil {
-			o.sources.Close()
-		} else {
-			seen := map[*live.Group]bool{}
-			for _, g := range o.groups {
-				if !seen[g] {
-					seen[g] = true
-					g.Close()
-				}
-			}
-		}
-	})
-}
-
-func (o *LiveOwner) maybeCloseUpstream() {
-	o.mu.Lock()
-	if !o.sealed || o.readOnly || o.closed {
-		o.mu.Unlock()
-		return
-	}
-	var sources []*live.SwitchingSource
-	for _, e := range o.entries {
-		if !e.local {
-			o.mu.Unlock()
-			return
-		}
-		sources = append(sources, e.source)
-	}
+	o.closed = true
+	empty := o.users == 0
 	o.mu.Unlock()
-	go func() {
-		for _, source := range sources {
-			source.WaitRemoteDrained()
-		}
-		o.closeUpstream()
-	}()
-}
+	if empty {
+		return o.storage.Close()
+	}
+	return nil
 
+}
 func strictLiveJSON(raw []byte, value any) error {
 	if !utf8.Valid(raw) {
 		return errors.New("Live binding JSON is not UTF-8")
@@ -823,3 +611,89 @@ func strictLiveJSON(raw []byte, value any) error {
 }
 
 var _ io.Closer = (*LiveOwner)(nil)
+
+func (o *LiveOwner) releaseReader() {
+	o.mu.Lock()
+	o.users--
+	finish := o.closed && o.users == 0
+	o.mu.Unlock()
+	if finish {
+		o.storage.Close()
+	}
+}
+
+type liveReader struct {
+	fetch.Stream
+	once    sync.Once
+	release func()
+}
+
+func (r *liveReader) Close() error {
+	var err error
+	r.once.Do(func() { err = r.Stream.Close(); r.release() })
+	return err
+}
+func (o *LiveOwner) openLegacy(ctx context.Context, ref manifest.Ref, name string) (fetch.Stream, string, error) {
+	record, err := readLegacyLiveOwnerRecord(filepath.Dir(o.directory))
+	if err != nil {
+		return nil, "", err
+	}
+	id := record.Aliases[name]
+	if id == "" && len(name) > 1 && name[0] == 'b' && record.Bindings[name[1:]] != nil {
+		id = name[1:]
+	}
+	entry := record.Entries[liveObjectKey(id, ref)]
+	if id == "" || entry == nil || entry.Released {
+		return nil, "", holder.ErrUnavailable
+	}
+	if entry.Received == nil {
+		return nil, "", errors.New("legacy active Live holder requires node drain before upgrade")
+	}
+	if err = VerifyLiveReuse(*entry.Received, ref, o.key); err != nil {
+		return nil, "", err
+	}
+	local, err := manifest.ParseRef(entry.Received.LocalRef)
+	if err != nil {
+		return nil, "", err
+	}
+	path, err := manifest.RefLocations(nil).ResolveFile(local, filepath.Join(filepath.Dir(o.directory), ".live"))
+	if err != nil {
+		return nil, "", err
+	}
+	pin, err := memorycheckpoint.PinExistingDirectory(filepath.Dir(o.directory))
+	if err != nil {
+		return nil, "", err
+	}
+	stream, err := o.storage.OpenFileWithLocations(ctx, path, local, nil)
+	if err != nil {
+		pin.Close()
+		return nil, "", err
+	}
+	return &liveHolderSource{Stream: &liveReader{Stream: stream, release: func() { pin.Close() }}, metadata: entry.Metadata}, name, nil
+}
+
+func (o *LiveOwner) recoverLaunch(ctx context.Context, alias string, refs []string, pid int) error {
+	if err := o.refresh(); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	binding := o.record.Aliases[alias]
+	o.mu.Unlock()
+	if binding == "" {
+		return holder.ErrUnavailable
+	}
+	store, err := holder.NewStore(filepath.Dir(o.directory))
+	if err != nil {
+		return err
+	}
+	for _, raw := range refs {
+		ref, err := manifest.ParseRef(raw)
+		if err != nil {
+			return err
+		}
+		if _, err = holder.RecoverReady(ctx, store, []string{liveObjectKey(binding, ref)}, pid); err != nil {
+			return err
+		}
+	}
+	return nil
+}

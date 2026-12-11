@@ -354,7 +354,7 @@ func runCmd(args []string) int {
 	ctx, stopRunSignals := sandbox.RunSignalContext(context.Background(), runSignals)
 	defer stopRunSignals()
 	var liveOwner *artifact.LiveOwner
-	if len(liveInputs) > 0 {
+	if len(liveInputs) > 0 || strings.HasPrefix(*fromRef, "live://") || strings.HasPrefix(restoreR, "live://") {
 		if *sandboxID == "" {
 			*sandboxID = "sb-" + sandboxfile.NewFrozenGeneration()
 		}
@@ -442,12 +442,6 @@ func runCmd(args []string) int {
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)
 		return 1
-	}
-	if liveOwner != nil {
-		if err := liveOwner.Wait(context.Background()); err != nil {
-			fmt.Fprintln(diagnostics, err)
-			return 1
-		}
 	}
 	return exit
 }

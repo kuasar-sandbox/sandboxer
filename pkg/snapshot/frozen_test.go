@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
 func TestValidateFrozenMemoryPayloadAcceptsSparseSource(t *testing.T) {
@@ -80,35 +81,12 @@ func TestFrozenCaptureNeverResumesAfterCommit(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(dir, "run"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			holder, err := memorycheckpoint.PrepareHolder(recordDir, filepath.Join(dir, "run"), memorycheckpoint.CaptureRecord{
-				Version: memorycheckpoint.Version, Producer: memorycheckpoint.RunIdentity{SandboxID: "frozen"},
-				CheckpointID: "cp", MemoryID: "memory", Epoch: 1,
-			}, fd, 4096, t.Logf)
+			defer fd.Close()
+			owner, err := resource.NewClientID()
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() {
-				if !holder.Record().Read().Committed {
-					_ = holder.Abort()
-					return
-				}
-				if err := holder.Record().Update(func(r *memorycheckpoint.CaptureRecord) { r.RuntimeRetired = true }); err != nil {
-					t.Fatal(err)
-				}
-				if err := holder.Start(func(context.Context, io.ReaderAt) (string, error) { return "payload", nil }, nil); err != nil {
-					t.Fatal(err)
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := holder.Wait(ctx); err != nil {
-					t.Fatal(err)
-				}
-				// Reopen from disk after the response path and holder have finished.
-				durable, err := memorycheckpoint.ReadRecord(recordDir, "cp", "memory")
-				if err != nil || durable.SnapshotRef != sink.snapshotRef+"@runtime:captured-v1.bundle:digest:"+strings.Repeat("b", 64) {
-					t.Fatalf("durable capture runtime lost: %+v: %v", durable, err)
-				}
-			}()
+			descriptor := memorycheckpoint.Descriptor{Version: memorycheckpoint.Version, MemoryID: "memory", CheckpointID: "cp", Size: 4096, MapRef: "file://capture.map@digest:" + strings.Repeat("a", 64)}
 			committed := false
 			_, err = Take(Sources{Context: context.Background(), SandboxID: "frozen", APISock: sock, StagingDir: dir, MemfdFD: 0, MemfdSize: 4096, CHApiDeadline: time.Second, PortableConfig: portable, Quiescer: q,
 				Diffs: []DiskDiff{{SnapshotView: func() (io.ReadSeeker, []sparse.Extent, error) { return bytes.NewReader(make([]byte, 4096)), nil, nil }}},
@@ -126,9 +104,7 @@ func TestFrozenCaptureNeverResumesAfterCommit(t *testing.T) {
 					if err != nil || ref.Runtime != (manifest.RuntimeIdentity{Basename: "captured-v1.bundle", Digest: strings.Repeat("b", 64)}) {
 						t.Fatalf("holder received incomplete runtime: %s: %v", out.SnapshotRef, err)
 					}
-					if err := holder.Record().Update(func(r *memorycheckpoint.CaptureRecord) {
-						r.SnapshotRef, r.SandboxRef, r.Committed = out.SnapshotRef, out.SandboxRef, true
-					}); err != nil {
+					if err := memorycheckpoint.CommitObject(recordDir, owner, descriptor, fd, out.SnapshotRef, out.SandboxRef); err != nil {
 						return err
 					}
 					committed = true
@@ -141,6 +117,11 @@ func TestFrozenCaptureNeverResumesAfterCommit(t *testing.T) {
 			if failure != "none" && !errors.Is(err, ErrFrozenMemoryCommitted) || failure == "none" && err != nil {
 				t.Fatalf("capture error=%v", err)
 			}
+			durable, _, readErr := memorycheckpoint.ReadObject(recordDir, "memory")
+			if readErr != nil || durable.SnapshotRef != sink.snapshotRef+"@runtime:captured-v1.bundle:digest:"+strings.Repeat("b", 64) {
+				t.Fatalf("durable captured runtime lost: %+v %v", durable, readErr)
+			}
+
 			if !committed || resumes.Load() != 0 || q.resume.Load() != 0 || !q.frozen.Load() {
 				t.Fatalf("committed=%v resumes=%d backend=%d frozen=%v", committed, resumes.Load(), q.resume.Load(), q.frozen.Load())
 			}

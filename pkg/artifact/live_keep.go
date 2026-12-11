@@ -25,12 +25,16 @@ func (k *checkpointKeep) retainLive(ref manifest.Ref, scope publishScope) (strin
 		owner = borrowed
 	}
 	if owner != nil {
+		if err := owner.refresh(); err != nil {
+			return "", err
+		}
 		owner.mu.Lock()
 		id = owner.record.Aliases[name]
 		if id != "" {
 			directory = filepath.Dir(owner.directory)
 			key := liveObjectKey(id, ref)
 			record.KeyID = owner.record.KeyID
+			record.Version = owner.record.Version
 			record.Entries = map[string]*liveEntryRecord{}
 			if entry := owner.record.Entries[key]; entry != nil {
 				copy := *entry
@@ -102,7 +106,11 @@ func (k *checkpointKeep) retainLive(ref manifest.Ref, scope publishScope) (strin
 		}
 		path := local.Path
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(directory, ".live", path)
+			if record.Version == 1 || entry.Legacy {
+				path = filepath.Join(directory, ".live", path)
+			} else {
+				path = filepath.Join(directory, path)
+			}
 		}
 		info, err := os.Lstat(path)
 		if err != nil {

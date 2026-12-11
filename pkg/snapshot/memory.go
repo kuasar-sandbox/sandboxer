@@ -120,7 +120,15 @@ func CaptureMemory(reader io.ReaderAt, v *memory.CaptureView, workingSet bool) (
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		n, err := reader.ReadAt(b, int64(off))
+		var n int
+		var err error
+		if contextual, ok := reader.(interface {
+			ReadAtContext(context.Context, []byte, int64) (int, error)
+		}); ok {
+			n, err = contextual.ReadAtContext(ctx, b, int64(off))
+		} else {
+			n, err = reader.ReadAt(b, int64(off))
+		}
 		if n == len(b) && err == io.EOF {
 			err = nil
 		}

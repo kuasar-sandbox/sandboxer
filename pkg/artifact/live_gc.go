@@ -57,8 +57,8 @@ func (s *ProcessStorage) cleanupLiveCheckpoint(ctx context.Context, directory, o
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		record, err := readLiveOwnerRecord(dir)
-		if os.IsNotExist(err) && dir == directory {
+		record, err := readLegacyLiveOwnerRecord(dir)
+		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
@@ -110,7 +110,7 @@ func (s *ProcessStorage) cleanupLiveCheckpoint(ctx context.Context, directory, o
 		// Re-read after excluding all owners/readers. Validate every recorded
 		// carrier before changing any record or removing any name.
 		previous := record
-		record, err = readLiveOwnerRecord(dir)
+		record, err = readLegacyLiveOwnerRecord(dir)
 		if err != nil {
 			return err
 		}

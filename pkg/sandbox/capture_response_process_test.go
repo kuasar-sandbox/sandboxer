@@ -15,12 +15,10 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
-	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
 // The child uses the executable's actual WaitRun/WaitMemorySave boundary and
-// exits immediately when it returns. Its real holder finishes before a final
+// exits immediately when it returns. Its own physical cleanup finishes before a final
 // ctl response is allowed to write, making the former exit race deterministic.
 func TestWaitRunJoinsFrozenCaptureResponse(t *testing.T) {
 	for _, mode := range []string{"success", "committed-error", "disconnected"} {
@@ -115,20 +113,9 @@ func TestFrozenCaptureResponseProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	m, err := memory.Create("capture-response", 4096)
-	if err != nil {
-		fail(err)
-	}
-	fd, err := memorycheckpoint.ReadOnlyMemfd(m.FD())
-	if err != nil {
-		fail(err)
-	}
-	holder := prepareMemorySaveHolder(t, directory, fd)
-	record := holder.Record()
-	if err := m.Close(); err != nil {
-		fail(err)
-	}
-	r := &Runtime{state: runtimeRunning, exitDone: make(chan struct{}), memorySave: &checkpointMemorySave{holder: holder}}
+
+	cleanupDone := make(chan struct{})
+	r := &Runtime{state: runtimeRunning, exitDone: make(chan struct{}), memorySave: &checkpointMemorySave{cleanupDone: cleanupDone}}
 	life, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	server := &ctl.Server{Path: filepath.Join(directory, "ctl.sock")}
@@ -138,20 +125,12 @@ func TestFrozenCaptureResponseProcess(t *testing.T) {
 			if err := <-served; err != nil {
 				fail(err)
 			}
-			if err := record.Update(func(v *memorycheckpoint.CaptureRecord) { v.RuntimeRetired = true }); err != nil {
-				fail(err)
-			}
-			if err := holder.Start(func(context.Context, io.ReaderAt) (string, error) { return "payload", nil }, nil); err != nil {
-				fail(err)
-			}
 			r.mu.Lock()
 			r.state = runtimeClosed
 			r.exit = ExitResult{Code: 0}
 			r.mu.Unlock()
 			close(r.exitDone)
-			if err := holder.Wait(context.Background()); err != nil {
-				fail(err)
-			}
+			close(cleanupDone)
 			// A cancelled SDK join must return without discarding the process's
 			// still-pending response obligation. WaitRun uses its own live join.
 			cancelled, stop := context.WithCancel(context.Background())

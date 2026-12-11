@@ -8,28 +8,14 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 )
 
-// WaitLiveReceive follows retained Live responsibility beyond Runtime.Wait's
-// VM exit. Readers may continue through the holder while this wait is pending.
+// WaitLiveReceive releases runtime resolver handles. Independent holder
+// processes retain and finish content after this runtime exits.
 func (r *Runtime) WaitLiveReceive(ctx context.Context) error {
 	r.mu.Lock()
 	owner, owned := r.liveOwner, r.ownLiveOwner
 	bound := slices.Clone(r.liveBindOwners)
 	r.mu.Unlock()
 	var err error
-	if owner != nil {
-		err = owner.Wait(ctx)
-		if ctx.Err() != nil {
-			return err
-		}
-	}
-	for _, owner := range bound {
-		err = errors.Join(err, owner.Wait(ctx))
-		if ctx.Err() != nil {
-			return err
-		}
-	}
-	// A later bound disk may borrow an earlier receiver. Finish all transfers
-	// before releasing owners, then release in reverse dependency order.
 	for i := len(bound) - 1; i >= 0; i-- {
 		err = errors.Join(err, bound[i].Close())
 	}

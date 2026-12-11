@@ -95,7 +95,7 @@ Runtime 文件名没有 `.bundle` 后缀要求，`sandbox-runtime.erofs`、
 引用。调度元数据的表达限制不会阻止内存捕获，也不会放松 runtime 格式与 digest 校验。
 传入的快照声明格式错误时仍然报错。
 
-能够表示时，在 holder 提交既有 CaptureRecord 前写入声明，因此回复丢失或后续后台
+能够表示时，在父进程提交内容记录中的 capture 投影前写入声明，因此回复丢失或后续后台
 保存都不会把它换成宿主当前默认 runtime。直接再导出没有声明的旧 source 不推测补齐声明。
 不新增 runtime 存储列、数据读取链路或声明与制品内容的重复校验器。部署生产端前，
 必须先交付支持新引用的 Accelerator、Sandboxer 和 Orchestrator 读取器；旧读取器
@@ -430,7 +430,7 @@ sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
 sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
   --live-from uds:/run/sandbox/live.sock
 sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
-  --live-from fd:3 --live-from U=tcp:node-c:19090
+  --live-from uds:/run/sandbox/live.sock --live-from U=tcp:node-c:19090
 ```
 
 `SOURCE` 可以是已有 E/S 引用或路径、冻结 DiskV1 的 `*.json` 文件，或托管 `.disk-checkpoint` 路径。
@@ -453,8 +453,88 @@ resolver 不试探其他来源。精确匹配的完整本地绑定或有效本�
 
 实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，统一控制新 memfd 转储、Live 接收和后续 BindDisk。
 显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
-没有第二个启用开关。VM 退役后，run 进程仍等待保留的 Live 任务和已借出的读者。各层独立切换到本地，新读不等旧读排空。
+没有第二个启用开关。run 进程退出后，独立 Holder 进程继续完成保留的 Live 任务。各层独立切换到本地，新读不等旧读排空。
 全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
+
+<a id="unified-holder"></a>
+
+### 独立 Holder 与内容 SDK
+
+前台 `sandbox-ctl holder` 独立于 run、restore 和 BindDisk 本地化内容。
+两种来源模式互斥：一个 Live endpoint 加固定完整的同源 `--live-ref` 清单，或一份
+继承的冻结 memfd。启动后不向该进程扩展对象集合。
+
+```bash
+# 传入发布报告 liveRefs 中的每一项。
+mapfile -t refs < <(python3 -c 'import json; print("\n".join(json.load(open("publication.json"))["liveRefs"]))')
+args=()
+for ref in "${refs[@]}"; do args+=(--live-ref "$ref"); done
+sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
+  --live-from uds:/run/sandbox/live.sock "${args[@]}" \
+  --manifest-config manifest.yaml --checkpoint-mode local --json
+
+# 启动器已显式把一份只读冻结来源继承为 FD 3。
+sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
+  --mem-from 3 --mem-ref "$MEM_ID" --manifest-config manifest.yaml --json
+```
+
+读取首个完整 ready JSON 行后即可启动消费者；Holder 继续在前台运行。相同 BaseDir
+和 Live 根的 run/restore 可以不传上游参数，直接复用已记录来源；使用实际来源目录
+和同一 customer key。ready 表示固定对象集合已提交、provider 可连接，不表示所有
+payload 已完成或旧 VMM 已清理。全部对象已在本地时，返回 `complete=true`、
+`pending=0`、`provider=null`，不创建 listener。
+
+| 参数 | 合同 |
+| --- | --- |
+| `--checkpoint-dir` | 必需的规范化受保护目录，沿用既有路径和 GC 校验 |
+| `--live-from [NAME=]ENDPOINT` | Live 模式恰好一个 UDS、TCP 或已连接 `fd:N` 上游 |
+| `--live-ref REF` | 固定同源清单；完全相同引用去重，约束冲突报错 |
+| `--mem-from N`、`--mem-ref MEM_ID` | 恰好一份继承 FD，N ≥ 3，以及一个精确的已提交冻结描述 |
+| `--checkpoint-mode local\|bundle` | 默认 local；只影响新载体，沿用有效的已有输出 |
+| `--manifest-config FILE` | 既有存储、customer key 和 Secret Plugin 配置 |
+| `--resource-ctl`、`--resource-id H`、`--resource-from R` | 受管 memfd 参数组，必须全部给出或全部省略；Live 禁止使用 |
+| `--json` | stdout 一行 ready，stderr 输出诊断 |
+
+FD 输入必须在消费协议字节前具备完整清单。只有根引用的
+`run --live-from fd:N` 会被拒绝，应改用发布报告预启动 Holder。一条已连接字节流
+只继承给一个 Holder。可重新拨号的 UDS/TCP 来源允许后来为缺失对象创建另一个固定
+Holder。SDK 启动器通过 `artifact.LiveOptions.Refs` 或 `sandbox.LaunchSpec.LiveRefs`
+接收完整清单，已知批次不拆成每次 Open 一个进程。ready 输出丢失时，先核对精确
+记录与进程身份，再决定后续动作。自动创建不覆盖删除墓碑。启动器传入内部
+`--automatic` 标记，复用已完成对象和有效 provider，并在写者竞争后重新计算缺失批次。
+直接调用 Live Holder 可以在取得写锁后显式重建已完全删除的对象；memfd 身份不能复用。
+独立 FD 来源别名使用独立绑定 ID。向子进程交出 FD 前，校验已知根/磁盘引用是否齐全，
+并按内核 socket 身份拒绝重复连接。
+
+SDK 启动器会把 `NewProcessStorageWithLocalAccess` 实际生效的本地加密策略传给
+Holder，即使它覆盖了 `crypto.local`，或没有 Manifest 配置。
+标准 `crypto.TarStreamCodec` 须与存储使用同一把 customer key。
+自定义进程内 codec、nil codec 实现及密钥不匹配，会在冻结内存捕获或已连接 FD
+交接前被拒绝，不会静默退回明文。密钥仍只通过密封的继承配置 FD 传递。
+
+元数据发布遇到临时错误时，保留已准备好的来源；在 owner/删除闸门内确认元数据相同
+后跳过重写。成功保存后，本地打开失败不重复转储。每个已完成对象分别等待自身 I/O
+排空并释放写锁和文件占用，不等待同批其他对象接收完成。旧版已完成 Live 对象与新
+Holder 记录共存时，仍可读取和回收。
+
+消费者使用 `holder.Open`、`Source.ReadAt` 和 `Close`，每个对象一条 abstract UDS
+连接：`@kuasar.holder.<128-bit-instance-ID>`。服务端检查 peer UID，SDK 对照受保护的
+provider 核对 PID、boot ID 和 start time。双方须有相同宿主 network namespace 和
+进程身份视图。内容协议不传递来源 FD、reader token、RAM pin 或预算操作；普通
+本地制品和引用图保护仍保护已打开内容。
+
+Wire version 1 使用最多 64 KiB 的 JSON 头，前缀为 little-endian u32 长度。
+SOURCE 与 LAYOUT 一次性绑定元数据。布局页含 u64 逻辑起点、u16 数量（最多 1024），
+随后为 u8 kind/u64 length 游程。READ 只携带 id/offset/length，最多 256 KiB；
+DATA 在 JSON 头中标识请求，后接原始二进制正文。每连接最多 16 个在途读取。
+来源 I/O 在帧发送锁外执行，帧不交叉。取消后不再写调用方 buffer，由 SDK 排空自己
+持有的响应 buffer。请求号不复用，Close 等待在途活动退出。
+
+权威完成提交先于 SOURCE 通知。SDK 切换普通本地 reader，并排空旧读取。EOF 或通知
+丢失只允许重读一次完成状态，不轮询、不重连上游、不重启 Holder，也不重拉缺失的
+已提交文件。来源有效时重试暂时保存失败；输出提交重试不重复编码。一项永久失败的
+Live 对象不取消另一有效慢对象。内部 DELETE 遵守[完整 keep graph](#checkpoint-history)，
+拒绝活动读者，先提交 deleting 再取消；等待对象 I/O 时不持全局发布锁。
 
 ### 服务生命周期
 
@@ -829,27 +909,38 @@ Snapshot ZIP 与 config 同样 strict、bounded、canonical。`config.json` 和 
 
 <a id="memory-checkpoint-descriptor"></a>
 
-### 节点本地 checkpoint 内存描述
+### 节点本地 Checkpoint 内存描述
 
-命名本地快速捕获使用独立的严格格式：零长度内存前缀，随后依次为 `config.json`、
-`state.json`、`snapshot.cfg`、`memory.checkpoint.json`。固定描述保存版本、
-memory ID、checkpoint ID、逻辑 RAM 容量、内容标识的位图引用、有序内部父引用以及
-本轮工作集选择；外部 `from_refs` 后缀仍只在 `snapshot.cfg` 中。
+命名本地快速捕获使用严格格式：零长度内存前缀，随后依次为 `config.json`、
+`state.json`、`snapshot.cfg` 和 `memory.checkpoint.json`。描述版本 2 只保存版本和
+MEM_ID。精确的 `.holder/<MEM_ID>.json` 内容记录持有不可变逻辑容量、内容标识的
+M/D/R 位图、角色、有序内部父层、工作集选择、捕获身份及已提交 S/E 对。外部
+`from_refs` 后缀仍在 `snapshot.cfg` 中。ID 不复用，reader 不扫描并猜测最新或唯一匹配。
 
-固定 M/D/R 位图采用独立的既有 image carrier，不挤入有界 ZIP。
-`memory/<sha256(checkpointID)>/<memoryID>.json` 是单次准确尝试及其已发布 payload 的记录。
-Aborted 后重试使用新 memoryID 与递增 epoch，不覆盖旧 receipt 的 JSON 或 RAM pin；
-跨尝试的稳定准备 writer 锁仍为 `memory/<sha256(checkpointID)>.json.lock`。
-`current-memory.json` 定位该 SID 最新的保存义务。socket 身份、转储进度不改变固定 S
-身份。必要记录缺失或不一致必须报错，不能视为一个空内存层。
+M/D/R 位图使用独立的既有 image carrier，不挤入有界 ZIP。普通脏页视图 Data=M∩D，
+工作集视图 Data=M；Zero=R\M，其余是 Hole，M 优先。D\M 不能当作 Zero。
+provider 改变不改变内容身份，也不在 S 中复制可变元数据。必要记录缺失或不一致
+必须报错，不能视为空内存层。
 
-记录通过 dev/inode 绑定独立 holder 目录；RAM proof 还校验随机 nonce，防止 inode 复用冒充原证明。
-`<record path>.ram.lock` 与 checkpoint GC 锁不同。捕获 JSON（包括 Aborted 准备记录）、
-稳定 writer 锁及 RAM proof 锁保留到 BaseDir 终态删除；当前指针已更换或来源已不在
-引用图中，不代表资源 receipt 已消费旧释放/回滚事实。这些小型元数据文件随捕获次数
-积累；payload、位图和载体仍按引用图回收。FileReady 来源读取不要求
-holder 存活；已提交、已退役且 RAMReleased 但未 FileReady 表示来源丢失，公共 reader
-明确报错，而该 SID 的实际 RAM 义务已结束。不能仅凭文件存在接纳未发布的 payload。
+同一个 RecordStore 在短元数据锁下发布 provider、完成证据、错误、自有暂存路径和
+单调删除事实。更新核对当前 owner；payload I/O 和等待在锁外执行。完成记录直接打开
+准确的普通本地制品，不联系上游、不重新转储，也不扫描 payload 推断完成。
+已提交输出缺失或损坏明确报错。未完成 provider 不可用不是内容完成证明。
+
+冻结对象提交后，启动失败会保留唯一的 memfd 及其资源责任，并以有上限的退避
+间隔重试 Holder 启动。注册响应标为 `resource_retry` 时，原进程保留 lease；首次注册
+和重连使用同一重试路径。ready 证据确认 Holder 独立接管，或保留来源已完成本地化之前，
+捕获不得恢复执行、报告终态退出或完成 Runtime 清理。ready 通道失败不允许在原子进程
+仍存活时另起一个子进程。
+
+子进程确已退出时，启动器先重放其准确 Split。只有明确确认未提交，才允许使用新 CID
+启动替代进程。结果未知时保留旧重放键及冻结 FD。若 Split 已提交，生产者在清理前，
+通过普通 Holder Runtime 本地化所保留 FD 的副本，继续由既有 R/H 责任覆盖；不再次拆账，
+也不把旧 CID 绑定到另一进程。这一故障恢复可能使捕获完成等待本地化结束。
+
+内容记录不保存资源余额、释放 ACK 或 RAMReleased。协调器把 CID 账户保存在
+checkpoint 目录之外。旧描述版本 1 和旧已完成捕获记录仅在普通文件读取边界适配；
+成套升级前必须排空旧活动责任。
 
 本地 tarstream 和 Bundle 捕获都能承载该描述。Bundle 薄适配器先提交小型描述和位图，
 后台再提交 payload，各自使用普通不可变 Bundle 与既有 `file://...bundle@manifest:<key>`
@@ -859,8 +950,9 @@ holder 存活；已提交、已退役且 RAMReleased 但未 FileReady 表示来�
 `SelectMemory` 和 `fetch.NewLayered`，把内部图暴露为单层内存视图。候选地址与选中值
 分离，保留历史选集边界和有序父层后缀，不建立 checkpoint 专用区间索引。
 每个打开的图最多保留八个池内载体 FD，与现有 tarstream/Bundle 解析元数据分开管理；
-重开校验原文件身份。仅有既存目录 GC pin 保护的载体进入池，为池化注册目录时不会创建
-该保护协议；外部来源（包括没有既存锁的 LocalDescriptor）保持原 FD/mmap 生命周期及
+重开校验原文件身份。统一对象使用对象 reader guard 保护重开和 provider 切换期间的
+本地位图与 payload；其他载体要求既存目录 GC pin。八个槽位的上限仅覆盖 payload
+载体，不包含各对象的 reader 锁描述符。为池化注册目录时不会创建该保护协议；外部来源（包括没有既存锁的 LocalDescriptor）保持原 FD/mmap 生命周期及
 open 后 unlink 仍可读的行为。后来创建的锁不改变该图的既有判断。关闭时先等待文件
 切换读者结束，再关池，最后释放目录 pin。
 
@@ -1004,7 +1096,8 @@ basename identity 绑定宿主提供的启动文件，不是 checkpoint payload 
 若 `from_refs` 内存 lower 是有记录的节点本地内存对象，通过准确的载体 digest 与 inode
 识别并保留其位图、payload、capture record 和内部父图，包括经命名 location 访问的情况。
 普通 lower 仍保持不透明，不递归引入 lower 历史的执行、磁盘或外部内存配置依赖。
-`current-memory.json` 仅作最新定位提示，不是持久根。恢复、计账与 GC 枚举完整捕获集合。
+新捕获从 `.holder` 内容记录枚举；恢复与 GC 校验完整内容图。旧
+`current-memory.json` 仅定位已完成的旧捕获。资源计账独立枚举 CID 账户。
 
 Bundle 候选来源的 location 仅在既有选择器访问该来源时解析：先当前 Bundle，再按顺序
 查询 refs，最后查询远端。当前 Bundle 命中时不要求无用 location 可解析；不可用候选可继续
@@ -1028,8 +1121,8 @@ unlink 仍被限制在原目录内。
 新来源已提交后，即使清理失败，Pause 仍成功。内存读者持有 pin、无法取得回收独占锁时，
 `CleanupCheckpoint` 可先撤销不可达的后端版本，再返回
 `artifact.ErrCheckpointMemoryReadersBusy`；被 pin 的物理文件不变。管理端可延期这次回收，继续完成普通 paused
-运行资源清理，无需等待内存保存。holder 退役 worker 在内存释放、runner fence 完成且
-沙箱仍为 paused 时重试回收，包括 RunDir ownership 已清空的情况。
+运行资源清理，无需等待内存保存。run-end worker 在 R0 清理和 runner fence 完成后
+重试 paused 回收；内容完成独立允许后续回收，包括 RunDir ownership 已清空的情况。
 
 其他清理失败仍保留最后一个持久 RunDir ownership 标记，直到 checkpoint 清理和既有
 paused 收尾均成功。既有 worker 在 SID lifecycle lock 下重新读取当前来源重试，重启后
@@ -1050,18 +1143,25 @@ paused 收尾均成功。既有 worker 在 SID lifecycle lock 下重新读取当
 来自所选 S；二者不能拼成新的 S/E 对。可信运行时的 `MemoryRefs` 只保留内存图，
 不把历史执行/磁盘配置提升为当前依赖。
 
-CaptureRecord 默认写版本 2，并读取旧版本 1；旧记录在撤销时可升级。协商启用
-[延后 VMM 退役](#physical-retirement)的捕获写版本 3，包含用于验证退出的精确 VMM 身份。
-当前 reader 接受版本 1、2、3：版本 3 必须包含该身份，版本 1、2 不能携带它。
-固定 Descriptor 仍为版本 1。单调
-`Deleted` 拒绝新 Open，已有强类型视图继续读取并可切到完成文件。业务列表过滤
-未提交、Aborted、Deleted，全量库存仍服务于结算。Deleted 不等于 RAMReleased；
-已保存的 Deleted + FileReady + RAMReleased 不必转成 Discarded。
-活 holder 串行处理 Delete、Open/双 FD 发送、FileReady 和取消。RuntimeRetired 后，
-它保留目录 pin 与 memfd，只放下自身 RAM pin，独立验证原 inode/nonce 的 EX 证明。
-存在外部引用就恢复保护继续保存；否则取消并等待整个写入任务结束，关闭 RAM 后
-原子发布 RAMReleased + Discarded，禁止迟到的 FileReady。取消不需要目录 EX，
-其他 holder 不会阻挡它；物理文件随后按普通 GC 回收。
+统一内容记录使用版本 1；兼容 CaptureState 投影采用生命周期版本 4，不成为第二份可写
+内容权威。新 S 描述使用版本 2 和精确 MEM_ID。旧完成文件记录可读，但旧活动 FD/RAM pin
+责任会阻止升级。
+
+公开 Checkpoint 删除先撤销名称并释放名额，已打开的强类型视图及后代继续有效。
+内部内容 DELETE 是后续独立步骤，要求调用方提供完整 keep graph：当前及保留根、
+内存父层、Live imports、挂载磁盘、Bundle 成员关系和正在打开的读者保护均参与。
+后台 owner 本身不是引用根。
+
+删除先取得发布 fence，验证引用图，取得对象删除保护并持久标记 deleting；随后拒绝
+新 Open、Retain 和完成提交。RPC、取消或等待 writer/source I/O 前释放发布 fence。
+没有已提交 intent 的直接 DELETE 会被拒绝。另一个对象的读者不妨碍删除本无引用对象；
+本对象已有读者返回 IN_USE，不强杀读者。
+
+取消等待准确 writer 和来源读取退出，只删除已登记的本任务暂存及候选输出，再提交
+deleted。共享 blob 仍由普通引用图 GC 决定。旧 owner 的完成、进度或错误更新不能覆盖
+deleting/deleted。重启/GC 可继续处理提交 intent 后尚未发出 RPC，或写完候选输出但
+尚未提交完成记录的状态。删除开始后，清理重试不重开上游，也不重新保存。
+资源释放仍是内容目录之外的独立 CID 事务。
 
 <a id="secret-plugins"></a>
 
@@ -1273,26 +1373,24 @@ S/E 后缀几何、确定性 ZIP 编码及 sparse prefix/append 视图由 `accel
 
 <a id="physical-retirement"></a>
 
-## 已冻结 Runtime 的延后物理退役
+## 冻结 Runtime 的延后物理退役
 
-托管 checkpoint 暂停中，Runtime 退役完成与物理 RAM 释放是两个事件。保留的 holder 持有待完成的
-保存及释放工作；完成前由节点 owner 管理其进程和文件。在其他节点依赖这次捕获前先发布所选结果。
-本地与可移植完成边界见 [checkpoint 流程](block-storage_zh.md#checkpoints)。
+逻辑 Runtime 退役与物理清理仍是不同阶段。不可逆 Checkpoint 提交后，Runtime 阻止旧
+执行继续，等待 backends 结束，释放普通磁盘及 RunDir 所有权，并封存 usage。
+Reset TAP 关闭暂停 CH 的 TAP/TAPFD 引用，不执行 Guest 热拔插或恢复设备，
+随后 sandbox-ctl 发送 SIGKILL。只有成功停止旧执行、具备精确 VMM 身份并协商宿主/
+协调器能力，才能在 CH 完全退出前发布 RuntimeRetired。既有 TAPFD OPEN 只在原总
+超时内重试明确的 TUNSETIFF EBUSY。
 
-对支持延后 VMM 退出的托管捕获，Checkpoint 不可逆提交后，原 Runtime 同步结束执行，
-停止后端、释放磁盘所有权及 RunDir，并完成终态 usage 和既有 retained 额度交接。
-Reset TAP 直接释放已暂停 CH 的 TAP/TAPFD，不执行 Guest 热拔除或恢复设备；随后发送
-SIGKILL。只有 Reset TAP（如有网络）及终止信号成功、宿主许可和资源控制器能力均确认、
-原 VMM 身份可证明时，才允许在 CH 完整退出前报告 RuntimeRetired。否则保持原同步退役。
-既有 TAPFD OPEN 对明确的 TUNSETIFF EBUSY 使用原获取超时内的有界重试，不重做端口分配。
+独立 Holder 此时已持有已提交冻结内容；受管模式还持有转移后的内存额度。原 Runtime
+的清理 worker 独立等待唯一 CH reaper，并释放私有映射，不依赖 Holder 本地化。
+CH 延迟退出只延迟 R0 资源结束和 H0 最终额度释放，不阻塞逻辑退役及独立准入的 R1。
+内容记录的 ExecutionRetired 只表示逻辑边界，不是物理释放证明。
 
-原 sandbox-ctl holder 负责唯一 reaper、旧私有映射及原有后台保存。运行退役不等于
-RAMReleased：本地 CaptureRecord v3 固定原 VMM 的 PID/start time、boot ID 和 cgroup
-dev/inode；正常及异常路径均要求真正的线程组退出及既有 RAM pin 证明。新运行的额度
-仍按现有 B + 所有未结清 R 核算。延后的 CH 清理不再写入新运行共用的 usage 文件；
-未采集的 CH CPU 尾段标记未知。S/E、Bundle 与 tarstream 格式不变。
-旧管理端未授权时使用原记录版本与同步 CH 退出；旧读取者对本地 v3 记录 fail closed，
-节点降级前需处理这些本地捕获（不可让旧版本管理仍含 v3 记录的目录）。
+资源 inventory 核验精确 boot ID、PID/start time 及自有 cgroup 身份。H0 可以先结束
+内容工作，但只有 H0 和来源 R0 都结束后才释放固定额度；H0 先死亡时保留该额度。
+退役 CH 清理不重写共享 usage 路径，未观测的原生 CPU 尾段未知。可移植 S/E、Bundle
+和 tarstream 格式不变。排空旧活动责任后成套部署，旧已完成制品仅在普通读取边界适配。
 
 <a id="related"></a>
 

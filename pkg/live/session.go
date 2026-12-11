@@ -26,6 +26,7 @@ type Session struct {
 	closed          bool
 	calls           map[readKey]*readCall
 	demandReaders   int
+	demandRefs      map[string]bool
 	demandWire      int
 	backgroundBytes uint64
 }
@@ -86,11 +87,34 @@ func (s *Session) Open(ctx context.Context, ref string, background bool) (*Sourc
 	return s.openKnown(ctx, ref, background, nil)
 }
 
+// Demand promotes metadata without acquiring or releasing a source borrower.
+// Remembering demand also covers a foreground OPEN before background Prepare.
+func (s *Session) Demand(ref string) error {
+	if err := serviceRef(ref); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrNewConnection
+	}
+	if s.demandRefs == nil {
+		s.demandRefs = map[string]bool{}
+	}
+	s.demandRefs[ref] = true
+	if source := s.sources[ref]; source != nil && source.reg != nil && !source.reg.closing {
+		source.reg.promote()
+	}
+	s.signal()
+	return nil
+}
+
 func (s *Session) openKnown(ctx context.Context, ref string, background bool, known *Source) (*Source, error) {
 	if err := serviceRef(ref); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
+	background = background && !s.demandRefs[ref]
 	source := s.sources[ref]
 	if source == nil {
 		source = &Source{session: s, ref: ref}
@@ -125,6 +149,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 // an idle S stream even while its logical Source stays open, permitting E to
 // open on peers whose maximum concurrent stream setting is one.
 func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (*registration, error) {
+	refusedRetry := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -177,6 +202,15 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			err := r.openErr
 			s.mu.Unlock()
 			if err != nil {
+				// A cancelled stream can still occupy the peer's concurrency slot
+				// while its reset drains. REFUSED_STREAM guarantees this new OPEN
+				// was not processed. Retry it once on the same authenticated
+				// connection with a fresh registration; never replay other errors.
+				var streamErr http2.StreamError
+				if !refusedRetry && errors.As(err, &streamErr) && streamErr.Code == http2.ErrCodeRefusedStream {
+					refusedRetry = true
+					continue
+				}
 				return nil, err
 			}
 			continue

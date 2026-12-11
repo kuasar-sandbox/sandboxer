@@ -2,8 +2,11 @@ package artifact
 
 import (
 	"context"
-	"io"
+	"errors"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -31,28 +34,15 @@ func TestMemoryCheckpointCleanupRetainsConcurrentFilePublication(t *testing.T) {
 	}
 	descriptor := fixture.descriptor
 	descriptor.CheckpointID, descriptor.MemoryID = "publishing", "memory-publishing"
-	holder, err := memorycheckpoint.PrepareHolder(fixture.directory, t.TempDir(),
-		memorycheckpoint.CaptureRecord{Version: memorycheckpoint.Version,
-			Producer:     memorycheckpoint.RunIdentity{SandboxID: "sid"},
-			CheckpointID: descriptor.CheckpointID, MemoryID: descriptor.MemoryID, Epoch: 1}, fd, localMemorySize, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	begin := make(chan struct{})
 	var release sync.Once
-	defer func() {
-		release.Do(func() { close(begin) })
-		if err := holder.Wait(ctx); err != nil {
-			t.Error(err)
-		}
-	}()
 	sink := snapshot.NewFileSink(fixture.directory, "sid", nil, false, nil)
 	defer sink.Close()
 	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: fixture.eRef, FromRefs: []string{fixture.external}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, descriptor)
+	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, memorycheckpoint.Descriptor{Version: memorycheckpoint.ObjectVersion, MemoryID: descriptor.MemoryID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,36 +50,21 @@ func TestMemoryCheckpointCleanupRetainsConcurrentFilePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.descriptor = descriptor
-	if err := holder.Record().Update(func(r *memorycheckpoint.CaptureRecord) {
-		r.Committed, r.RuntimeRetired = true, true
-		r.SnapshotRef, r.SandboxRef = fixture.ref, fixture.eRef
-	}); err != nil {
-		t.Fatal(err)
-	}
+	fixture.descriptor = memorycheckpoint.Descriptor{Version: memorycheckpoint.ObjectVersion, MemoryID: descriptor.MemoryID}
+	holder := startMemoryHolderFixture(t, fixture.storage, fixture.directory, descriptor, fd, fixture.ref, fixture.eRef, begin)
+	defer func() {
+		release.Do(func() { close(begin) })
+		if err := holder.Wait(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := mem.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := holder.Start(func(saveCtx context.Context, frozen io.ReaderAt) (string, error) {
-		select {
-		case <-begin:
-		case <-saveCtx.Done():
-			return "", saveCtx.Err()
-		}
-		view := &memory.CaptureView{Size: localMemorySize, Materialized: []byte{0x2b}, Dirty: []byte{2}, Released: []byte{0x10}}
-		top, _, err := snapshot.CaptureMemory(frozen, view, true)
-		if err != nil {
-			return "", err
-		}
-		ref, _, err := sink.AbsorbImageSource(saveCtx, top)
-		return ref, err
-	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Resolve the current disk root after GC has read the retained memory
-	// record with no PayloadRef. The real holder then publishes its file and
-	// releases its shared pin before GC takes the exclusive collection lock.
+	// record without completion. The unified holder publishes the file before
+	// GC evaluates its final collection set.
 	// No sleeps or test-only product hooks are needed for this interleaving.
 	disk, err := manifest.ParseRef(fixture.eRef)
 	if err != nil {
@@ -108,11 +83,14 @@ func TestMemoryCheckpointCleanupRetainsConcurrentFilePublication(t *testing.T) {
 	if err := fixture.storage.CleanupCheckpoint(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	record := holder.Record().Read()
-	if !record.FileReady || !record.RAMReleased || record.Deleted {
-		t.Fatalf("publication facts: ready=%v released=%v deleted=%v", record.FileReady, record.RAMReleased, record.Deleted)
+	record, err := holder.Store.Read(descriptor.MemoryID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	payload, err := manifest.ParseRef(record.PayloadRef)
+	if !record.Complete || record.Deleted {
+		t.Fatalf("publication facts: %+v", record)
+	}
+	payload, err := manifest.ParseRef(record.LocalRef)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,4 +104,35 @@ func TestMemoryCheckpointCleanupRetainsConcurrentFilePublication(t *testing.T) {
 	root := openLocalFixture(t, fixture)
 	defer root.Close()
 	assertMemoryPages(t, root.Memory, "DDZDZD", "uv\x00x\x00x")
+}
+
+func TestHolderGCRefusesSymlinkedBindingParents(t *testing.T) {
+	for _, relative := range []string{".live", filepath.Join(".live", "binds")} {
+		t.Run(filepath.Base(relative), func(t *testing.T) {
+			directory, external := t.TempDir(), t.TempDir()
+			owner, _ := resource.NewClientID()
+			store, err := holder.NewStore(external)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := holder.Record{Version: holder.Version, ID: "external", Owner: owner, Origin: holder.Origin{Kind: "live", Ref: "live:external", Binding: "scope"}}
+			if err := store.Create(record); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(directory, relative)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(external, link); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := planHolderDeletion(directory, &checkpointKeep{}); !errors.Is(err, holder.ErrConflict) {
+				t.Fatalf("GC followed binding alias: %v", err)
+			}
+			got, err := store.Read(record.ID)
+			if err != nil || got.Deleting || got.Deleted {
+				t.Fatalf("external task mutated: %+v %v", got, err)
+			}
+		})
+	}
 }

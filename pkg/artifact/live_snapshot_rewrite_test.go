@@ -74,8 +74,9 @@ func TestLiveSnapshotRewriteLoadsRetainedMemoryBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	owner.workers <- struct{}{}
-	owner.workers <- struct{}{}
+	unblock := blockLiveHolderWrites(t, owner, parentPlan.References()...)
+	defer unblock()
+	defer cleanupLiveHolder(t, owner)
 	access := storage.WithLiveOwner(owner)
 	ref, _ := manifest.ParseRef(parentPlan.Result.Ref)
 	stream, scope, err := access.OpenLive(ctx, ref)

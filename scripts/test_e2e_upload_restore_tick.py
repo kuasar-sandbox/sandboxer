@@ -12,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "test/e2e/cases"
 ENV = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV")}
+ENV['PYTHONPATH'] = str(ROOT / 'test/e2e/lib') + os.pathsep + ENV.get('PYTHONPATH', '')
 NONCE = "0123456789abcdef0123456789abcdef"
 
 
@@ -500,23 +501,21 @@ class PendingMemoryRestoreTests(unittest.TestCase):
         import hashlib
         with tempfile.TemporaryDirectory(prefix='ram-e2e-') as directory:
             root = Path(directory); checkpoint = root / 'cp'; runroot = root / 'run'
-            checkpoint.mkdir(); runroot.mkdir(); service = runroot / '.km-test'; service.mkdir()
-            record_path = checkpoint / 'memory' / hashlib.sha256(b'first').hexdigest() / ('a' * 32 + '.json')
-            record_path.parent.mkdir(parents=True)
-            pin = Path(str(record_path) + '.ram.lock'); pin.write_bytes(bytes(range(32)))
-            st = service.stat(); ram = pin.stat()
+            checkpoint.mkdir(); runroot.mkdir()
+            record_path = checkpoint / '.holder' / ('a' * 32 + '.json')
+            record_path.parent.mkdir()
             start = int(Path(f'/proc/{os.getpid()}/stat').read_text().rsplit(')', 1)[1].split()[19])
-            holder = {'pid': os.getpid(), 'start_time': start, 'socket_path': str(service / 'm.sock'),
-                      'directory': {'path': str(service), 'device': st.st_dev, 'inode': st.st_ino},
-                      'ram_lock': {'device': ram.st_dev, 'inode': ram.st_ino, 'nonce': pin.read_bytes().hex()}}
-            record = {'version': 1, 'producer': {'sandbox_id': 'fixture', 'instance_id': 'instance', 'run_id': 'old'},
-                      'checkpoint_id': 'first', 'memory_id': 'a' * 32, 'epoch': 1,
-                      'snapshot_ref': 'file://first.snapshot', 'committed': True, 'runtime_retired': True,
-                      'file_ready': False, 'ram_released': False, 'holder': holder}
+            holder = {'pid': os.getpid(), 'start_time': start, 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+            owner = hashlib.sha256(str(root).encode()).hexdigest()[:32]
+            snapshot_ref = 'file://first.snapshot'
+            record = {'version': 1, 'id': 'a' * 32, 'owner': owner, 'complete': False, 'execution_retired': True,
+                      'provider': {'ref': '@kuasar.holder.' + owner, 'peer': holder},
+                      'origin': {'kind': 'memfd', 'ref': 'a' * 32, 'descriptor': {
+                          'captured': True, 'descriptor': {'memory_id': 'a' * 32, 'checkpoint_id': 'first'},
+                          'capture': {'run': {'sandbox_id': 'fixture', 'instance_id': 'instance', 'run_id': 'old'}},
+                          'snapshot_ref': snapshot_ref, 'sandbox_ref': 'file://first.sandbox'}}}
             record_path.write_text(json.dumps(record))
-            (service / 'identity.json').write_text(json.dumps({'holder': holder}))
-            (checkpoint / 'current-memory.json').write_text(json.dumps({key: record[key] for key in ('checkpoint_id', 'memory_id', 'epoch')}))
-            (root / 'first.json').write_text(json.dumps({'snapshotRef': record['snapshot_ref']}))
+            (root / 'first.json').write_text(json.dumps({'snapshotRef': snapshot_ref}))
             binary = root / 'sandbox-ctl'
             binary.write_text(r"""#!/usr/bin/env python3
 import json,os,pathlib,signal,sys
@@ -528,10 +527,11 @@ count=root/'attempts'; n=int(count.read_text())+1 if count.exists() else 1; coun
 if n==1 or mode=='always-full':
     if mode=='dirty-run': (pathlib.Path(os.environ['RUN_ROOT'])/'path').symlink_to('/nonexistent')
     data=json.loads(record.read_text())
-    if mode=='settled': data['file_ready']=True
-    if mode=='changed-producer': data['producer']['run_id']='replacement'
-    if mode=='changed-start': data['holder']['start_time']+=1
-    if mode=='bad-nonce': pathlib.Path(str(record)+'.ram.lock').write_bytes(b'x'*32)
+    if mode=='settled': data['complete']=True
+    if mode=='deleting': data['deleting']=True
+    if mode=='changed-producer': data['origin']['descriptor']['capture']['run']['run_id']='replacement'
+    if mode=='changed-start': data['provider']['peer']['start_time']+=1
+    if mode=='wrong-provider': data['provider']['ref']='@kuasar.holder.'+'f'*32
     record.write_text(json.dumps(data))
     print('restore exited before readiness')
     message='permission denied' if mode=='other-error' else 'no space left on device'
@@ -539,7 +539,7 @@ if n==1 or mode=='always-full':
     if mode=='extra-error': print('unexpected failure')
     sys.exit(1)
 if mode=='ready-settled':
-    data=json.loads(record.read_text()); data['ram_released']=True; record.write_text(json.dumps(data))
+    data=json.loads(record.read_text()); data['complete']=True; record.write_text(json.dumps(data))
 (pathlib.Path(os.environ['RUN_ROOT'])/'path').mkdir()
 (root/'ready').touch()
 signal.pause()
@@ -559,7 +559,7 @@ trap 'status=$?; for pid in "${RUN_PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null |
                 helpers = helpers.replace('owner_enospc() {', 'real_owner_enospc() {', 1)
                 helpers += '\nowner_enospc() { real_owner_enospc "$@"; SECONDS=$((SECONDS + 31)); }\n'
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.bind(str(service / 'm.sock'))
+                sock.bind('\0kuasar.holder.' + owner)
                 result = subprocess.run(['bash', '-c', setup + helpers + '\ncheck_pending_memory initial\nstart "$LABEL" path\n'],
                     env={**ENV, 'OUT': str(root), 'RUN_ROOT': str(runroot), 'CP_DIR': str(checkpoint),
                          'RECORD': str(record_path), 'CONTROL': mode, 'LABEL': label},
@@ -575,7 +575,7 @@ trap 'status=$?; for pid in "${RUN_PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null |
         self.assertEqual(logs, ['resumed-attempt-1.log', 'resumed-attempt-2.log', 'resumed.log'])
 
     def test_other_errors_or_changed_proofs_do_not_retry(self):
-        for mode in ('other-error', 'extra-error', 'dirty-run', 'settled', 'changed-producer', 'changed-start', 'bad-nonce'):
+        for mode in ('other-error', 'extra-error', 'dirty-run', 'settled', 'changed-producer', 'changed-start', 'wrong-provider', 'deleting'):
             with self.subTest(mode=mode):
                 result, attempts, _ = self.run_control(mode)
                 self.assertNotEqual(result.returncode, 0)
@@ -595,7 +595,7 @@ trap 'status=$?; for pid in "${RUN_PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null |
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(attempts, 1, result.stderr)
 
-    def test_readiness_cannot_succeed_after_ram_settlement(self):
+    def test_readiness_cannot_succeed_after_content_completion(self):
         result, attempts, _ = self.run_control('ready-settled')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(attempts, 2, result.stderr)

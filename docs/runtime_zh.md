@@ -690,79 +690,53 @@ sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.y
 
 <a id="checkpoint-memory-save"></a>
 
-### 命名 checkpoint 的内存保存
+### 命名 Checkpoint 的内存保存
 
-已启用 checkpoint 的 Runtime，在本地输出、不带 `--resume` 的
-`checkpoint create --checkpoint ID --snapshot=true` 中采用冻结内存 holder，内存与磁盘共用该 ID。
-在实例启动时使用 `--enable-checkpoint --checkpoint-mode=local|bundle` 固定新内存转储的格式，默认 local，冷启动和 restore 一致。显式 checkpoint-mode 必须同时启用 checkpoint。所有 `checkpoint create` 都在捕获前拒绝操作级 `--mode`；普通 snapshot/export/publish 保留各自的 mode 选项。
-操作固定小型内存描述、停止 CH 并释放普通运行资源后返回；原进程继续保存本轮选中的
-内存页面。冻结内存释放前保留对应资源额度，Runtime 退出不等于内存额度已归还。
+冷启动和恢复实例均使用 `--enable-checkpoint --checkpoint-mode=local|bundle`
+（默认 `local`）。`checkpoint create --checkpoint ID --snapshot=true` 在 owner 派生目录
+提交不可变内存对象及其 S/E 对。该 ID 与磁盘 Checkpoint 共用。内存 Checkpoint 创建
+不能恢复原 VM，也拒绝操作级 `--mode`；普通 snapshot/export/publish 保留各自的 mode
+选项。不支持捕获能力时在 quiesce 前失败，命名内存 Checkpoint 不回退到同步捕获。
 
-转储期间，恢复和发布通过只读 memfd 读取冻结数据；同一条 SCM_RIGHTS 消息同时传递
-memfd 与 RAM lifetime pin。文件发布后，读者主动切换，等待在途读取结束，关闭旧 RAM
-FD/映射，再关闭 pin；不对共享 pin 显式解锁。新 VM 始终使用自己的可写 memfd。
-文件读者和确认重试只保留普通 GC 保护，不继续持有 RAM pin。
+启动器向独立的前台 `sandbox-ctl holder` 进程继承一份只读冻结 FD，并传入已提交的
+MEM_ID。Holder 负责来源读取和后台本地化。恢复、发布及挂盘统一使用内容 SDK，不向
+消费者传递来源 FD 或 RAM pin。恢复后的 VM 有自己的可写内存。完成对象使用普通
+本地 artifact reader 及其完整性校验。参见[统一 Holder](artifacts_zh.md#unified-holder)。
 
-临时 socket 位于规范化 RunDir 旁独占创建的平级目录
-`RunRoot/.km-<identity-hash>-<random>/m.sock`，固定短前缀不追加 PathID。
-持久捕获记录绑定准确绝对路径、目录 dev/inode、不可变身份 marker 及目录锁。
-正常运行收尾完整删除 RunDir；holder 只清理经过验证的本代目录，不访问后继 RunDir
-或父目录。创建平级目录要求 RunDir 父目录可写；权限不满足时在提交前明确失败，
-不回退到运行目录。内存读者仍持有 checkpoint pin 时，管理端延期垃圾回收并完成普通
-运行资源清理，不等待保存，也不放宽读者保护；详见[选择性清理](artifacts_zh.md#checkpoint-history)。
+受管内存中，R0 是原 Runtime CID，H0 是 Holder CID。H0 注册预期来源 R0；R0 经自己
+的认证连接执行一次持久 Split，把已确认内存额度转给 H0。Holder 在发布 provider 和
+ready 行前离开 R0 的 systemd 清理范围，不接收 R0 的 token。Split 前，普通 R0 清理
+覆盖子进程；Split 后，持久 H0 账户在范围分离或启动失败期间保留固定额度。对象已经
+完成时，关闭继承 FD，不注册待转移账户，也不要求 Split。
 
-同一 SID 可以同时存在多个 holder，新的暂停不等待旧 RAM 释放，Bundle 与 tarstream
-行为一致。`noWaitForPreviousMemorySave` 与 `NoWaitForPreviousMemorySave` 保留为
-兼容输入，不再触发前轮等待或 pending 冲突。恢复从权威节点库存接管该 SID 所有未
-结清额度，与所选 checkpoint 或分支无关：Q = B + ΣRi。每份 Ri 按准确 capture 只计
-一次并留在原 SourcePool，新 B/cache 由目标池准入。ReservationMemory、balloon、
-StateSync、Guest Capacity 和 startup 仍只表示本代 B，下一轮也只把 B 转为新 Ri。
-名称删除或 FileReady 不直接减账，准确 RAMReleased 证明持久结算后才扣除对应 Ri。
-旧捕获丢失不阻止从完整来源恢复的后继再次暂停，但剩余 RAM 仍须凭释放证明结算。
+逻辑退役停止旧执行、封存 usage，并释放普通磁盘、网络及 RunDir 所有权。原 Runtime
+独立等待 VMM 实际退出，解除自己的私有 backing 映射并释放自身 CID。成功接管后不等待
+Holder 本地化。若 H0 在接管前退出且 Split 已提交，R0 先在既有额度覆盖下本地化保留来源；
+参见[启动恢复](artifacts_zh.md#memory-checkpoint-descriptor)。Holder 在来源 I/O 和读者排空后结束内容服务，再等待 R0 物理清理，最后由
+普通 CID Release 释放冻结内存额度。若 H0 先异常退出，其额度保留到 R0 清理确认。
+内容完成不等于资源释放。
 
-receipt v2 将 SID 账户头的 holding/adopting/active 与各捕获的
-prepared/held/settled 分开。`checkpoint_memory_handoff_v2` 使用定长 account ID/
-revision 和 handoff 身份，不把全集塞进 64 KiB 帧。首次受理先准入并计入 B/cache，
-再持久化候选 intent；重放固定原合同，不因 Ri 乱序结清或 revision 推进而变化。
-准入失败保留旧 R，恢复失败仅释放本次 B，最后一份 R 结清不能清空待完成候选。
-重启库存覆盖所有 holder 的来源 lease、进程和 cgroup；已 settled 身份仍可被发现时
-保留零额度防重认记录，空账户头随 SID 终态清理。每代 Abort/Release 按准确 capture/
-operation 判断，只有终端删除检查全部 R。CaptureState lifecycle version 2 与资源
-能力须配套，旧端不能部分接管集合。
+同 SID 的新 R1 独立准入，可与 R0/H0 并存。每个 Holder 保留来源 pool，CPU、cache 和
+VM slot 均为零。旧 Release 或 StateSync 不能修改 R1。下一次 Pause 不等待旧保存；
+SDK 的 `noWaitForPreviousMemorySave` / `NoWaitForPreviousMemorySave` 兼容输入不会
+增加等待旧保存的门槛。CID 记账和重启恢复见
+[节点资源合同](https://github.com/kuasar-sandbox/orchestrator/blob/main/docs/node-resource_zh.md#client-instances)。
 
-`Runtime.Wait` 和 `Close` 仍结束普通运行资源及借用 storage 的使用期。
-嵌入 SDK 的进程在生成本地 checkpoint 后还需保持存活，直至
-`Runtime.WaitMemorySave` 完成；它也等待最后的捕获响应写完，避免内存立即保存完成时进程抢先退出。
-CLI 适配器自动等待。`PrepareHolder` 完整拥有只读 FD、记录 writer、checkpoint GC pin、
-RAM pin、目录 guard 和本地编码任务，不借用已关闭的 Runtime fetch client。
-准备函数在成功或失败时均接管传入 FD；提交前回滚立即关闭 RAM 和服务，只有记录
-writer 与 GC pin 可继续保留，直至 Abort 元数据持久化。
+`Runtime.Wait` 和 `Close` 结束普通 Runtime 所有权。可执行适配器还调用
+`Runtime.WaitMemorySave` 等待该 Runtime 的物理清理及最终捕获响应；该方法不再等待
+独立 Holder 保存。SDK 嵌入方须配置配套 Holder 可执行文件，并保持 Runtime 进程
+存活到自身清理完成。启动器只读取首个完整 ready 行，异步回收子进程。ready 输出丢失
+时，核对精确对象记录和实际 provider 进程后恢复结果。
 
-普通 capture 同步生成本地制品，可在完成后恢复同一 VM。内存 checkpoint 必须具备
-holder，托管运行还需匹配的 host 退役许可。不支持的 host/controller 或无法满足
-冻结载体预算时明确失败；提交前失败会回滚并恢复原运行，不转为普通同步捕获。
+写入失败保留有效来源并重试；payload 编码成功后只重试完成发布。调用方断开不回滚
+已提交捕获。provider 已死且没有已提交本地结果时明确报告来源不可用，不推断 payload
+成功，也不重新下载。通知丢失时只核对一次权威完成记录，不轮询或自动重建 Holder。
+公开名称删除仍保护已打开视图及后代；完整 keep graph 和读者保护允许后，才开始内部
+内容删除。
 
-该行为缩短 pause 返回前的工作，不定义时延验收阈值，也不把返回视为内存已持久落盘。
-后台写失败保留 RAM 并重试；已提交捕获不会因调用者断连而回滚。退役记录或资源确认
-失败时，控制操作在清理预算内返回错误，已提交 holder 继续后台完成。未提交捕获的
-回滚立即关闭临时内存 FD，即使元数据发布仍需重试。
-
-正常收尾与 `RecoverMemoryRelease` 均须在 producer、读者及排队 SCM_RIGHTS 引用关闭后，
-核对记录绑定的原 RAM pin inode 与 nonce，并取得排他锁。自动恢复还要求准确 producer 已退出、已有
-稳定 writer 锁可独占。未提交的准备记录此时可以发布 Aborted，但不宣称运行已退役或
-RAMReleased；普通执行所有权仍按既有流程清理。发布 RAMReleased 还须确认捕获已提交
-且原运行已退役。已提交但运行退役尚未确认的捕获，仍由既有准确 fence 后的删除/Reset
-流程处理。proof inode 缺失或被替换、
-进程身份未知、记录损坏都不能放行；恢复及显式 discard 均不能新建替代 proof。
-资源结算只消费已发布的 RAMReleased 事实。捕获记录（包括 Aborted 准备记录）和稳定
-proof 锁保留到 BaseDir 终态删除，避免引用图 GC 删除尚待资源确认的证明。只有这些
-小型元数据随捕获次数积累，不再引用的 payload、位图和载体文件仍正常回收。
-
-RAMReleased 与 FileReady 是独立事实。已提交、已退役且 RAMReleased 但未 FileReady
-表示内存快照丢失，不能制造 payload，也不借用主动 Discarded；恢复或发布该来源须
-明确报错。完整文件发布后，producer 退出不改变其可用性，存量读者也可在未收到旧进程
-确认时主动切换。降级前须完成上一轮保存，将本地描述发布为普通可移植快照；
-旧 reader 不识别这一节点本地描述格式。
+升级前排空旧活动 Runtime、retained 账户及来源 FD 责任，再成套升级 SDK、sandbox-ctl
+和 node-ctl。启动拒绝旧活动记录。旧已完成制品通过普通文件适配器读取，不重新转储。
+降级到不理解本机描述的 reader 前，先把本机描述发布为普通可移植 S/E。
 
 <a id="export"></a>
 

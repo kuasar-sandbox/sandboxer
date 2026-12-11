@@ -55,14 +55,18 @@ func newRegistration(s *Session, source *Source, priority uint8) *registration {
 func (r *registration) open(ctx context.Context) error {
 	reader, writer := io.Pipe()
 	r.body = writer
-	request, err := http.NewRequestWithContext(r.ctx, http.MethodPost, "http://"+Authority+ArtifactPath, reader)
+	request, err := http.NewRequestWithContext(r.session.ctx, http.MethodPost, "http://"+Authority+ArtifactPath, reader)
 	if err != nil {
 		reader.Close()
 		writer.Close()
 		return err
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
-	stop := context.AfterFunc(ctx, r.cancel)
+	// Cancel an individual OPEN through its request body. Cancelling the HTTP
+	// request context lets RoundTrip return before HTTP/2 has flushed its reset,
+	// so releasing our admission slot then can race a new stream against the
+	// peer's old slot. The session context still closes the whole connection.
+	stop := context.AfterFunc(ctx, func() { _ = writer.CloseWithError(ctx.Err()) })
 	defer stop()
 	r.session.mu.Lock()
 	haveLayout := r.source.verified

@@ -400,18 +400,12 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	var backendGuard *uffd.BackendMemoryGuard
 	defer func() {
 		// Later defers have drained all consumers and the CH UFFD handler.
-		// A committed checkpoint has an independently pinned backing. The old
-		// backend VMA is now inaccessible to runtime workers, but unmapping it
-		// can be expensive. Transfer only this private cleanup to that holder;
-		// keep the guard and the RAM charge until the unmap actually completes.
+		// R owns this mapping cleanup independently of the detached holder.
 		if r := p.owner; r != nil {
 			r.mu.Lock()
 			save := r.memorySave
-			if save != nil && save.holder.Record().Read().Committed {
-				save.retiredMappingCleanup = func() error {
-					if save.chExited != nil {
-						<-save.chExited
-					}
+			if save != nil && save.committed.Load() {
+				save.physicalCleanup = func() error {
 					started := time.Now()
 					if err := memfd.Close(); err != nil {
 						return err

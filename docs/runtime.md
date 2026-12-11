@@ -803,112 +803,70 @@ Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the 
 
 ### Named checkpoint memory saving
 
-A runtime started with checkpoint support uses a frozen memory holder for
-`checkpoint create --checkpoint ID --snapshot=true` with local output and without `--resume`. The ID
-is shared with the disk checkpoint. Start the instance with
-`--enable-checkpoint --checkpoint-mode=local|bundle` (default `local`) to fix
-the format of new memory saves. Cold start and restore use the same setting.
-An explicit checkpoint mode requires checkpoint support. `checkpoint create`
-rejects per-operation `--mode` before capture; ordinary snapshot/export/publish
-retain their own mode options.
-The operation commits a small local memory
-descriptor, retires CH and the ordinary runtime resources, and then returns.
-The original process remains alive to save the selected memory pages. It retains
-the corresponding memory reservation until the backing is released; runtime
-retirement is not memory-resource release.
+Start cold or restored instances with `--enable-checkpoint --checkpoint-mode=local|bundle`
+(default `local`). `checkpoint create --checkpoint ID --snapshot=true` commits
+an immutable memory object and its S/E pair in the owner-derived directory. The ID
+is shared with the disk checkpoint. Memory checkpoint creation cannot resume the
+old VM and rejects per-operation `--mode`; ordinary snapshot/export/publish keep
+their own mode options. Unsupported capture capability fails before quiesce;
+there is no synchronous fallback for a named memory checkpoint.
 
-Restore and publication can read the frozen read-only memfd while the file is
-being written. Each transfer carries the memfd and its RAM lifetime pin together
-in one SCM_RIGHTS message. A reader switches to the published local carrier,
-finishes in-flight reads, closes its RAM FD/mappings, and then closes the pin.
-It never explicitly unlocks the shared pin. The new VM always has its own writable
-memfd. File readers and acknowledgement retries retain only ordinary GC protection.
+The launcher starts a separate foreground `sandbox-ctl holder` with one inherited
+read-only frozen FD and the committed MEM_ID. The Holder owns source reads and
+background localization. Restore, publication and disk attachment use the shared
+content SDK, with no source FD or RAM pin transferred to a consumer. A restored
+VM has its own writable memory. Completed objects use the ordinary local artifact
+reader, including its integrity checks. See [unified Holder](artifacts.md#unified-holder).
 
-The socket lives in an exclusively created sibling of the canonical RunDir,
-`RunRoot/.km-<identity-hash>-<random>/m.sock`. The short prefix does not append
-PathID. The durable capture record binds its absolute directory path, device/inode,
-immutable identity marker and directory lock. Normal runtime cleanup completely
-removes RunDir. Holder cleanup removes only its verified generation directory;
-it never visits a successor RunDir or a parent directory. Creating the sibling
-requires write permission on the RunDir parent; preparation fails before commit
-if that permission is absent. It does not fall back to the runtime directory.
-If memory readers still pin the checkpoint, managed cleanup defers its garbage
-collection and completes ordinary runtime cleanup. This does not wait for the
-save or weaken reader protection; see [selective cleanup](artifacts.md#checkpoint-history).
+For managed memory, R0 is the original Runtime CID and H0 is the Holder CID.
+H0 registers its expected source R0; R0 authenticates one durable Split that moves
+its confirmed memory reservation to H0. The Holder leaves R0's systemd cleanup
+scope before publishing its provider and ready line. It does not receive R0's
+token. Before Split, normal R0 cleanup covers the child; after Split the durable
+H0 account retains its fixed charge through separation and startup failures.
+An already complete object closes the inherited FD without registering a pending
+account or requiring Split.
 
-Multiple holders may coexist for one SID. A new Pause never waits for an older
-RAM release, for either Bundle or tarstream. `noWaitForPreviousMemorySave` and
-`NoWaitForPreviousMemorySave` remain accepted compatibility inputs without a
-previous-save gate. Restore adopts every unsettled SID obligation from the
-authoritative node inventory, independent of the chosen checkpoint or branch:
-Q = B + ΣRi. Each exact capture Ri is charged once in its original SourcePool;
-the target pool admits new B/cache. ReservationMemory, balloon, StateSync, Guest
-Capacity and startup still describe B only. The next freeze converts only B to
-another Ri. Name deletion or FileReady never reduces the ledger; exact durable
-RAMReleased settlement does. Historical loss does not block a successor restored
-from an intact source, but any remaining RAM still requires release proof.
+Logical retirement fences execution, seals usage, and releases ordinary disk,
+network and RunDir ownership. The original Runtime independently joins actual
+VMM exit, unmaps its private backing and releases its own CID. After successful
+handoff it does not wait for Holder localization. If H0 exits before handoff and
+Split already committed, R0 first localizes its retained source under the existing
+charge; see [startup recovery](artifacts.md#memory-checkpoint-descriptor). The Holder ends content service after source I/O and
+readers have drained, then waits for R0's physical cleanup before its ordinary
+CID Release can discharge the frozen-memory charge. If H0 dies first, its charge
+remains until R0 cleanup is confirmed. Content completion is not resource release.
 
-Receipt v2 separates the holding/adopting/active SID account header from its
-prepared/held/settled capture entries. `checkpoint_memory_handoff_v2` sends a
-fixed-size account ID/revision and handoff identity, not the collection in a
-64 KiB frame. First acceptance charges candidate B/cache before persisting its
-intent. Replay keeps that exact contract despite Ri settlement and revision
-changes. Admission failure preserves old R; failed restore releases only its B.
-Final Ri settlement cannot erase a pending candidate. Restart inventories every
-holder's source lease/process/cgroup; settled entries retain zero-charge identity
-while discovery could mistake them for active B. Empty headers retire at the SID
-terminal boundary. Per-generation Abort/Release matches the exact capture and
-operation; only terminal deletion checks all R. CaptureState lifecycle version 2
-and the resource capability must match; old peers cannot partially adopt a set.
+A new R1 with the same SID is independently admitted and may coexist with R0/H0.
+Each Holder retains its source pool and consumes no CPU, cache or VM slot. Older
+Release or StateSync messages cannot modify R1. A new Pause does not wait for an
+older save. The SDK's `noWaitForPreviousMemorySave` /
+`NoWaitForPreviousMemorySave` compatibility inputs do not add a previous-save gate.
+The [node resource contract](https://github.com/kuasar-sandbox/orchestrator/blob/main/docs/node-resource.md#client-instances)
+defines CID accounting and restart recovery.
 
-`Runtime.Wait` and `Close` still end ordinary runtime ownership, including
-borrowed storage. A process embedding the SDK must remain alive until
-`Runtime.WaitMemorySave` completes when it has produced a local checkpoint;
-this also joins any final capture response before process exit, even if the
-memory save finishes immediately. Executable adapters do this automatically.
-`PrepareHolder` owns the read-only FD, record writer, checkpoint GC pin, RAM pin,
-directory guard and local encoding job independently of the runtime's fetch
-clients. Preparation consumes the FD on success or failure. A failed precommit
-abort closes RAM and the service immediately; only the record writer and GC pin
-may remain until the abort metadata is durable.
+`Runtime.Wait` and `Close` end ordinary Runtime ownership. Executable adapters
+also call `Runtime.WaitMemorySave` to join that Runtime's physical cleanup and
+final capture responses; this method no longer waits for the independent
+Holder's save. SDK embedders must configure a matching Holder executable and keep
+the Runtime process alive until its own cleanup completes. The launcher reads
+only the first complete ready line and reaps the child asynchronously. Lost ready
+output is reconciled against exact object records and the actual provider process.
 
-Ordinary capture writes local artifacts synchronously and can resume the same VM.
-Memory checkpoint creation requires a holder and a matching host retirement
-permit for managed runs. Unsupported hosts/controllers or an insufficient frozen
-carrier budget cause an explicit error. Precommit failure rolls back and restores
-the run; it never switches a named memory checkpoint to ordinary capture.
+Write failures preserve a valid source and retry. Once payload encoding succeeds,
+only completion publication is retried. A disconnected caller does not roll back
+a committed capture. A dead provider without a committed local result is an
+explicit unavailable source; the reader does not invent a payload or redownload
+one. Notification loss permits one check of the authoritative completion record,
+not polling or automatic Holder recreation. Logical name deletion still preserves
+open views and descendants; internal content deletion starts only after the
+complete keep graph and reader guards permit it.
 
-This changes the work performed before pause returns; it does not define a
-latency threshold or claim durable storage at the return boundary. Background
-write failures retain RAM and retry. A committed capture is never rolled back
-because its caller disconnected. A retirement publication or resource-confirmation
-failure returns an error within the control operation's cleanup budget while
-the committed holder continues in the background. An uncommitted abort closes
-its provisional memory FD even if its metadata publication needs a retry.
-Normal completion and `RecoverMemoryRelease` both require an exclusive lock on
-the original record-bound RAM-pin inode and nonce after all producer, reader and queued
-SCM_RIGHTS references close. The recovery helper additionally requires exact
-producer exit and the existing stable record-writer lock. An uncommitted
-preparation can then become Aborted, without claiming runtime retirement or
-RAMReleased; ordinary execution ownership still follows its existing cleanup.
-Publishing RAMReleased additionally requires a committed, retired runtime.
-Committed captures whose runtime retirement is unconfirmed retain their existing
-fenced deletion/reset boundary. Missing/replaced proof inodes, unknown process identity and corrupt
-records cannot authorize release; neither recovery nor explicit discard creates
-a replacement proof. Resource settlement consumes the published RAMReleased fact. Capture records and
-stable proof locks remain until terminal BaseDir deletion, including aborted
-preparations, so graph GC cannot remove an outstanding resource-acknowledgement
-proof. Only these small metadata files accumulate with capture count; unreferenced
-payloads and map/carrier files are still collected.
-
-RAMReleased is independent of FileReady. A committed, retired capture with
-RAMReleased and no FileReady is a lost snapshot, never an automatically invented
-payload or Discarded operation. Restore/publication of that source reports an
-explicit error. A published file remains usable after producer death, and active
-readers can switch without receiving an acknowledgement from the old process.
-Before downgrading, finish pending saves and
-publish local descriptors as ordinary portable snapshots. Old readers do not
-understand the local descriptor profile.
+Upgrade SDK, sandbox-ctl and node-ctl together after draining old active runtime,
+retained-account and source-FD responsibilities. Startup rejects old active
+records. Old completed artifacts remain readable through their ordinary file
+adapters without redumping. Publish node-local descriptors to ordinary portable
+S/E before downgrading to a reader that cannot understand them.
 
 <a id="export"></a>
 

@@ -49,10 +49,7 @@ func TestOwnerRecordGraphLimit(t *testing.T) {
 	if err := os.Mkdir(private, 0700); err != nil {
 		t.Fatal(err)
 	}
-	owner := &LiveOwner{directory: private, record: record}
-	owner.mu.Lock()
-	err = owner.saveLocked()
-	owner.mu.Unlock()
+	err = writeLiveMetadata(private, "bindings.json", record)
 	if err != nil {
 		t.Fatalf("valid graph rejected: %v", err)
 	}
@@ -124,6 +121,7 @@ func TestColdMetadataUsesBackgroundPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
+	defer cleanupLiveHolder(t, owner)
 	if err = owner.Declare(ref, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -137,19 +135,6 @@ func TestColdMetadataUsesBackgroundPriority(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-}
-
-func TestLiveReceiveConcurrencyAbove32(t *testing.T) {
-	storage, err := NewProcessStorageWithCustomerKey(nil, func() ([32]byte, error) { return [32]byte{1}, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer storage.Close()
-	owner, err := storage.NewLiveOwner(t.Context(), LiveOptions{Directory: t.TempDir(), Owner: "test", EnableCheckpoint: true, ReceiveConcurrency: 33})
-	if err != nil {
-		t.Fatal(err)
-	}
-	owner.Close()
 }
 
 func TestLargeLiveImportsRoundTrip(t *testing.T) {
@@ -244,6 +229,7 @@ func TestColdMetadataPromotesWhenForegroundJoins(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close()
+	defer cleanupLiveHolder(t, owner)
 	if err = owner.Declare(ref, ""); err != nil {
 		t.Fatal(err)
 	}
