@@ -179,24 +179,43 @@ func (s *ProcessStorage) OpenLiveCheckpoint(ctx context.Context, directory strin
 	}
 	return o, nil
 }
+
+// Local snapshots and sandbox files may also live in ordinary shared or
+// read-only directories. Only open a Holder store when checkpoint state exists.
+func hasCheckpointLiveState(directory string) (bool, error) {
+	for _, name := range []string{".holder", ".live"} {
+		if _, err := os.Lstat(filepath.Join(directory, name)); !os.IsNotExist(err) {
+			return err == nil, err
+		}
+	}
+	return false, nil
+}
+
 func (s *ProcessStorage) OpenCheckpointLiveAccess(ctx context.Context, directory string) (*ProcessStorage, io.Closer, error) {
 	if directory == "" {
 		return s, nil, nil
 	}
 	view := s
 	var closers liveAccessClosers
-	_, err := readLiveOwnerRecord(directory)
-	if err == nil && (s.liveOwner == nil || !sameCheckpointDirectory(filepath.Dir(s.liveOwner.directory), directory)) {
-		owner, err := s.OpenLiveCheckpoint(ctx, directory)
-		if err != nil {
-			return nil, nil, fmt.Errorf("checkpoint Live bindings: %w", err)
-		}
-		view = s.WithLiveOwner(owner)
-		closers = append(closers, owner)
-	} else if err != nil && !os.IsNotExist(err) {
+	hasState, err := hasCheckpointLiveState(directory)
+	if err != nil {
 		return nil, nil, err
 	}
-	index, err := readLiveImports(directory)
+	var index map[string]liveImport
+	if hasState {
+		_, err = readLiveOwnerRecord(directory)
+		if err == nil && (s.liveOwner == nil || !sameCheckpointDirectory(filepath.Dir(s.liveOwner.directory), directory)) {
+			owner, err := s.OpenLiveCheckpoint(ctx, directory)
+			if err != nil {
+				return nil, nil, fmt.Errorf("checkpoint Live bindings: %w", err)
+			}
+			view = s.WithLiveOwner(owner)
+			closers = append(closers, owner)
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, nil, err
+		}
+		index, err = readLiveImports(directory)
+	}
 	if err == nil || os.IsNotExist(err) {
 		if index == nil {
 			index = map[string]liveImport{}
