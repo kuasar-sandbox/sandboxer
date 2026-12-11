@@ -18,7 +18,7 @@ require (
 require (
 	github.com/kuasar-sandbox/accelerator v0.2.1
 	github.com/kuasar-sandbox/connector v0.2.0
-	github.com/kuasar-sandbox/guest-runtime v0.2.1
+	github.com/kuasar-sandbox/guest-runtime v0.2.2
 	golang.org/x/crypto v0.56.0
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0
