@@ -119,7 +119,8 @@ func TestElasticCacheBurst768(t *testing.T) {
 	if err := disk.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("burst write completed, cache (before sequential reads): %+v", cache.BudgetSnapshot())
+	t.Logf("burst write completed, cache (before sequential reads): %+v, admission evictions: %v",
+		cache.BudgetSnapshot(), disk.BackendStats()["diff_cache_admission_evicted_pages"])
 	if snap := cache.BudgetSnapshot(); snap.Capacity != snap.Resident || snap.Used > snap.Capacity {
 		t.Fatalf("invalid physical/cache accounting after burst: %+v", snap)
 	}
@@ -152,5 +153,152 @@ func TestElasticCacheBurst768(t *testing.T) {
 	}
 	if n > 200 {
 		t.Fatalf("too many node grant RPCs: %d", n)
+	}
+}
+
+// A denied grant must keep the original physical baseline through cooldown.
+// Stop issuing I/O after the denial so the retry must wake the worker itself.
+func TestElasticCacheRetriesZeroGrantAfterCooldown(t *testing.T) {
+	const mib = 1 << 20
+	const cooldown = 300 * time.Millisecond
+	attempts := make(chan time.Time, 8)
+	var denied bool
+	server := startReservationServer(t, func(req resource.Message) (*resource.Message, bool) {
+		switch req.Type {
+		case resource.TypeAdmit:
+			return &resource.Message{Type: resource.TypeAdmitResponse, Token: "retry-cache",
+				Status: resource.StatusAdmitted, GrantedInitialAlloc: req.StartupBudgetMemory,
+				GrantedInitialCache: req.CacheInitial, ClientFeatures: []string{resource.FeatureCacheBudgetV1}}, false
+		case resource.TypeRequestCacheBudget:
+			delta := req.CacheRequested
+			if delta > 0 {
+				attempts <- time.Now()
+				if !denied {
+					denied = true
+					delta = 0
+				}
+			}
+			return &resource.Message{Type: resource.TypeCacheBudgetResponse, CacheGranted: delta,
+				CacheReservation: req.CacheCurrent + delta, CooldownMs: cooldown.Milliseconds()}, false
+		default:
+			return &resource.Message{Type: resource.TypeAck}, false
+		}
+	})
+	cfg := testControllerConfig(t, server.sock)
+	cfg.Resources.DiffCOW.CacheSize = "64MiB"
+	hooks := newAdmittedHooks(t, server, cfg, 0)
+	cache, stop, err := NewCacheWithBudget(context.Background(), hooks, 64*mib, 32*mib, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { stop(); _ = cache.Close() }()
+	disk, err := diffstore.OpenDisk(filepath.Join(t.TempDir(), "retry.diff"), nil, diffstore.DiffInit{CreateSize: 16 * mib},
+		diffstore.WithCache(cache), diffstore.WithCheckpoint("retry", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	if _, err := disk.WriteAt(make([]byte, mib), 0); err != nil {
+		t.Fatal(err)
+	}
+	nextAttempt := func() time.Time {
+		t.Helper()
+		select {
+		case at := <-attempts:
+			return at
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing growth request")
+			return time.Time{}
+		}
+	}
+	first := nextAttempt()
+	if s := cache.BudgetSnapshot(); s.Capacity != 4*mib || s.Resident != s.Capacity {
+		t.Fatalf("denial changed baseline: %+v", s)
+	}
+	second := nextAttempt()
+	if delay := second.Sub(first); delay < cooldown || delay >= cacheIdleTick {
+		t.Fatalf("retry after %s, want cooldown before the maintenance tick", delay)
+	}
+	for deadline := time.Now().Add(time.Second); ; {
+		s := cache.BudgetSnapshot()
+		if s.Capacity == 12*mib && s.Resident == s.Capacity {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("8 MiB grant not applied: %+v", s)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Replay the same page admissions against the two watermarks with a virtual
+// clock. The disk, cache replacement and v4 writeback use their normal paths.
+// The first grow is denied; after a 250 ms cooldown only 8 MiB is available.
+func TestElasticCacheBurstRetainsPrefillThroughDeniedGrant(t *testing.T) {
+	const mib = 1 << 20
+	const start = 32 * mib
+	const size = 36 * mib
+	const interval = time.Second / 64 // one MiB per interval
+	for _, forecast := range []bool{false, true} {
+		name := "grant-only"
+		if forecast {
+			name = "admission-rate"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache, err := diffstore.NewElasticCache(64*mib, 16*mib, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cache.Close()
+			disk, err := diffstore.OpenDisk(filepath.Join(t.TempDir(), "prefill.diff"), nil, diffstore.DiffInit{CreateSize: size}, diffstore.WithCache(cache), diffstore.WithCheckpoint("prefill", ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			buf := make([]byte, mib)
+			now := time.Unix(100, 0)
+			var rate cacheAdmissionRate
+			rate.observe(now, 0)
+			var retryAt time.Time
+			for off := 0; off < size; off += len(buf) {
+				buf[0] = byte(off/mib + 1)
+				if _, err := disk.WriteAt(buf, int64(off)); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(interval)
+				s := cache.BudgetSnapshot()
+				rate.observe(now, s.Demand)
+				speed := rate.bytesPerSecond
+				if !forecast {
+					speed = 0
+				}
+				if s.Capacity == start && cacheHasGrowthDemand(s, cacheGrowthMargin(start, 4*mib, speed, 0)) {
+					if retryAt.IsZero() {
+						retryAt = now.Add(cacheRetryWait)
+					} else if !now.Before(retryAt) {
+						if ok, err := cache.TryResizeCapacity(start + 8*mib); err != nil || !ok {
+							t.Fatalf("apply grant: %t %v", ok, err)
+						}
+					}
+				}
+			}
+			if err := disk.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			evicted := disk.BackendStats()["diff_cache_admission_evicted_pages"].(uint64)
+			// This check is before any read of the file. Probe its first page
+			// directly afterwards, so a sequential warmup cannot hide a miss.
+			if _, err := disk.ReadAt(buf[:4096], 0); err != nil || buf[0] != 1 {
+				t.Fatalf("first page %d, err %v", buf[0], err)
+			}
+			missed := disk.BackendStats()["diff_cache_upper_read_miss_pages"].(uint64)
+			t.Logf("prefill admission evictions=%d first read misses=%d", evicted, missed)
+			if forecast && (evicted != 0 || missed != 0) {
+				t.Fatalf("lost prefill: evicted=%d missed=%d", evicted, missed)
+			}
+			if !forecast && (evicted != 4*mib/4096 || missed != 1) {
+				t.Fatalf("control did not reproduce loss: evicted=%d missed=%d", evicted, missed)
+			}
+		})
 	}
 }

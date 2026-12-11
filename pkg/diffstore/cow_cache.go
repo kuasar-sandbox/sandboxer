@@ -15,6 +15,7 @@ const (
 	DefaultCacheSize      = 32 << 20
 	DefaultMaxDirtySize   = 0 // no independent dirty ceiling; capacity still bounds admission
 	cleanAgeBatchPages    = 8192
+	grantHandoffWait      = 2 * time.Millisecond
 	maxWritebackPages     = (1 << 20) / cowBlockSize
 	maxWritebackMutations = (4 << 20) / cowBlockSize
 )
@@ -97,7 +98,10 @@ type Cache struct {
 	freeData                      []*[cowBlockSize]byte // cleared, exclusively owned payloads
 	backing                       *elasticBacking
 	budgetWake                    chan<- struct{}
+	grantWait                     *time.Timer
+	grantWaitUsed                 bool
 	budgetThreshold               int
+	applyingGrant                 bool          // confirmed elastic growth in progress, under mu
 	clients                       map[*Disk]int // dirty reservations, including construction and I/O
 	chargedZeros                  map[*Disk]int // charged Zero pages, including frozen I/O
 	clean, expired                pageList
@@ -147,8 +151,8 @@ func (c *Cache) BudgetSnapshot() BudgetSnapshot {
 	return result
 }
 
-// SetBudgetNotifier is called only at initialization and after a completed
-// budget grant. A buffered wakeup is posted without launching an I/O goroutine.
+// SetBudgetNotifier updates the growth threshold and wakes the worker if the
+// new threshold has already been crossed.
 func (c *Cache) SetBudgetNotifier(wake chan<- struct{}, threshold uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -167,14 +171,15 @@ func (c *Cache) SetBudgetNotifier(wake chan<- struct{}, threshold uint64) {
 
 // Hooks are installed before starting workers, only by deterministic tests.
 type cacheHooks struct {
-	idle          func() // observes the worker entering its event wait, under mu
-	afterReadCopy func()
-	waiting       func()
-	beforeSelect  func()
-	newTimer      func() (<-chan time.Time, func())
-	aggregating   func()
-	beforeWrite   func([]*cachePage) error
-	beforeCleanup func() error // deterministic failure-path I/O gate for tests
+	idle           func() // observes the worker entering its event wait, under mu
+	afterReadCopy  func()
+	waiting        func()
+	beforeSelect   func()
+	newTimer       func() (<-chan time.Time, func())
+	aggregating    func()
+	beforeWrite    func([]*cachePage) error
+	beforeGrowStep func()       // deterministic pause outside mu before preparing granted memory
+	beforeCleanup  func() error // deterministic failure-path I/O gate for tests
 }
 
 // CacheOption configures an optional shared-cache policy at construction time.
@@ -300,6 +305,17 @@ func NewElasticCache(maxCacheSize, maxDirtySize, initialSize uint64, options ...
 // remains in force. Elastic caches also reclaim physical backing pages
 // before reporting a successful shrink to the resource controller.
 func (c *Cache) TryResizeCapacity(size uint64) (bool, error) {
+	return c.resizeCapacity(context.Background(), size, false)
+}
+
+// ApplyGrantedGrowth installs an already authorized elastic grant in 1 MiB
+// steps. On failure, BudgetSnapshot reports the installed prefix. Writers can
+// wait for a local step before replacing active Clean pages.
+func (c *Cache) ApplyGrantedGrowth(ctx context.Context, size uint64) (bool, error) {
+	return c.resizeCapacity(ctx, size, true)
+}
+
+func (c *Cache) resizeCapacity(ctx context.Context, size uint64, granted bool) (bool, error) {
 	if size == 0 || size%cowBlockSize != 0 || size/cowBlockSize > uint64(c.maxCapacity) {
 		return false, fmt.Errorf("diffstore: effective cache size outside configured bounds")
 	}
@@ -316,44 +332,64 @@ func (c *Cache) TryResizeCapacity(size uint64) (bool, error) {
 		}
 	}()
 	c.mu.Lock()
-	if err := c.checkLocked(context.Background()); err != nil {
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	if err := c.checkLocked(ctx); err != nil {
 		return false, err
 	}
+	if granted && (target < c.capacity || c.backing == nil) {
+		return false, fmt.Errorf("diffstore: expected a grant for elastic cache growth")
+	}
 	if target == c.capacity {
-		c.mu.Unlock()
 		return true, nil
 	}
 	if target > c.capacity && c.backing != nil {
-		old := c.capacity
-		backing := c.backing
-		c.mu.Unlock()
-		// Kernel page faults happen outside c.mu.
-		prepared, err := backing.stagePrepare(target - old)
-		if err != nil {
-			var rollback *cacheBackingRollbackFailure
-			if errors.As(err, &rollback) {
-				c.mu.Lock()
-				fatal = fmt.Errorf("diffstore: unrecoverable cache backing error: %w", err)
-				report = c.failLocked(fatal)
-				c.mu.Unlock()
-			}
-			return false, err
+		step := target - c.capacity
+		if granted {
+			step = (1 << 20) / cowBlockSize
+			c.applyingGrant = true
+			c.stopGrantWaitLocked()
+			defer func() {
+				c.applyingGrant = false
+				c.grantWaitUsed = c.capacity < target
+				c.signalLocked()
+			}()
 		}
-		c.mu.Lock()
-		// resizeMu also fences Close, so the backing remains live.
-		if err := c.checkLocked(context.Background()); err != nil {
+		for c.capacity < target {
+			count := min(step, target-c.capacity)
 			c.mu.Unlock()
-			return false, errors.Join(err, prepared.abort())
+			if c.hooks.beforeGrowStep != nil {
+				c.hooks.beforeGrowStep()
+			}
+			prepared, err := c.backing.stagePrepare(count)
+			c.mu.Lock()
+			if err != nil {
+				var rollback *cacheBackingRollbackFailure
+				if errors.As(err, &rollback) {
+					fatal = fmt.Errorf("diffstore: unrecoverable cache backing error: %w", err)
+					report = c.failLocked(fatal)
+				}
+				return false, err
+			}
+			// Finish the prepared step before observing cancellation. If the
+			// cache itself failed, discard uninstalled backing as usual.
+			if err := c.checkLocked(context.Background()); err != nil {
+				return false, errors.Join(err, prepared.abort())
+			}
+			c.backing.installPrepared(prepared)
+			c.capacity += count
+			c.maxDirty = c.dirtyLimitAtCapacity(c.capacity)
+			c.signalLocked()
+			if c.capacity < target {
+				c.mu.Unlock()
+				runtime.Gosched()
+				c.mu.Lock()
+				if err := c.checkLocked(ctx); err != nil {
+					return false, err
+				}
+			}
 		}
-		backing.installPrepared(prepared)
-		c.capacity = target
-		c.maxDirty = c.dirtyLimitAtCapacity(target)
-		c.signalLocked()
-		c.mu.Unlock()
 		return true, nil
 	}
-	defer c.mu.Unlock()
 	if target < c.capacity {
 		// Preflight so a blocked shrink does not discard any clean page.
 		excess := len(c.pages) - target
@@ -369,7 +405,9 @@ func (c *Cache) TryResizeCapacity(size uint64) (bool, error) {
 				return false, nil
 			}
 			for len(c.pages) > target {
-				c.releaseLocked(c.oldestCleanLocked())
+				victim := c.oldestCleanLocked()
+				victim.key.cow.resizeEvictions++
+				c.releaseLocked(victim)
 			}
 		}
 	}
@@ -557,10 +595,12 @@ func (c *Cache) waitLocked(ctx context.Context) error {
 }
 func (c *Cache) reserveLocked(key cacheKey, dirty bool) *cachePage {
 	if len(c.pages) == c.capacity {
-		if c.oldestCleanLocked() == nil {
+		victim := c.oldestCleanLocked()
+		if victim == nil {
 			return nil
 		}
-		c.releaseLocked(c.oldestCleanLocked())
+		victim.key.cow.admissionEvictions++
+		c.releaseLocked(victim)
 	}
 	var p *cachePage
 	if n := len(c.free); n > 0 {
@@ -579,7 +619,10 @@ func (c *Cache) reserveLocked(key cacheKey, dirty bool) *cachePage {
 	}
 	c.pages[key] = p
 	c.policyDemandSeq++
-	if c.budgetWake != nil && len(c.pages) >= c.budgetThreshold {
+	// Sample admissions below the watermark once per 4 MiB during growth.
+	const samplePages = (4 << 20) / cowBlockSize
+	if c.budgetWake != nil && (len(c.pages) >= c.budgetThreshold ||
+		c.capacity < c.maxCapacity && c.policyDemandSeq%samplePages == 0) {
 		select {
 		case c.budgetWake <- struct{}{}:
 		default:
@@ -698,6 +741,7 @@ func (c *Cache) read(ctx context.Context, cow *Disk, buf []byte, offset int64) (
 			continue
 		}
 		// Partial edges retain full-page loading without allocating a request buffer.
+		cow.upperReadMissPages++
 		p := c.reserveLocked(key, false)
 		if p != nil {
 			c.acquireDataLocked(p)
@@ -750,6 +794,7 @@ func (c *Cache) readColdRunLocked(ctx context.Context, cow *Disk, buf []byte, of
 		}
 		count++
 	}
+	cow.upperReadMissPages += uint64(count)
 	c.mu.Unlock()
 	length := count * cowBlockSize
 	err := cow.diff.withDirectRead(length, offset, func(plain []byte) error {
@@ -812,6 +857,51 @@ func (c *Cache) retryLocked() error {
 	return retry
 }
 
+// A full writer can arrive just before the budget worker starts installing
+// its next grant. Share one bounded handoff wait across all writers. If it
+// expires, replacement proceeds until another grant is physically installed.
+func (c *Cache) waitForGrowthLocked() bool {
+	if c.applyingGrant || c.grantWait != nil {
+		return true
+	}
+	if c.grantWaitUsed || c.backing == nil || c.budgetWake == nil || c.capacity >= c.maxCapacity {
+		return false
+	}
+	c.grantWaitUsed = true
+	select {
+	case c.budgetWake <- struct{}{}:
+	default:
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(grantHandoffWait, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.grantWait == timer {
+			c.grantWait = nil
+			c.signalLocked()
+		}
+	})
+	c.grantWait = timer
+	return true
+}
+
+func (c *Cache) stopGrantWaitLocked() {
+	if c.grantWait != nil {
+		c.grantWait.Stop()
+		c.grantWait = nil
+		c.signalLocked()
+	}
+}
+
+// CancelGrowthWait resumes ordinary full-cache replacement after a denied or
+// failed budget request, until a subsequent grant is installed.
+func (c *Cache) CancelGrowthWait() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.grantWaitUsed = true
+	c.stopGrantWaitLocked()
+}
+
 // write reserves capacity and both dirty budgets atomically. Initialization fills the reserved
 // page directly, so a waiting guest never owns an extra queued payload copy.
 func (c *Cache) write(ctx context.Context, cow *Disk, buf []byte, offset, block int64, upper bool, init func([]byte) error) (int, error) {
@@ -855,6 +945,11 @@ func (c *Cache) write(ctx context.Context, cow *Disk, buf []byte, offset, block 
 		c.kickOwnerLocked(cow, false)
 		c.mu.Unlock()
 		return len(buf), nil
+	}
+	// Preserve active Clean pages through a grant handoff or a local grow.
+	// The retry path drops the stripe. Expired slots are reusable immediately.
+	if len(c.pages) == c.capacity && c.expired.first == nil && c.clean.first != nil && c.waitForGrowthLocked() {
+		return 0, c.retryLocked()
 	}
 	p = c.reserveLocked(key, true)
 	if p == nil {

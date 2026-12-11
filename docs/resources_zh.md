@@ -123,6 +123,16 @@ InitialBudget，`allocatable_at_snapshot` 是恢复 BudgetAtSnapshot，不能把
 `cache_maximum` 仍然生效。缓存先获得授权再分配物理页，真正归还物理页后
 才允许节点转授；Guest Budget、balloon 与 `memory.high` 保持原机制。
 
+Runner 按新准入的 4 KiB 缓存页估算增长速率，在突发写耗尽当前额度前申请扩容。
+预测窗口至少为 250 ms，申请阈值可提前到尚有 128 MiB 余量时。单次申请
+最多 32 MiB。零增量后按 250 ms 与节点冷却时间中的较大值重试。
+已确认的额度按 1 MiB 分步兑现。缓存已满且腾位需要淘汰活跃 Clean 页时，新 Data
+写可等待下一个本地扩容步骤完成。两笔额度交接时，写入方最多共同等待一次 2 ms。
+超时或被拒后即可照常淘汰，直到新的额度兑现。已过期的槽位仍可立即复用。
+每块盘的 `diff_cache_admission_evicted_pages`、
+`diff_cache_resize_evicted_pages` 和 `diff_cache_upper_read_miss_pages`
+分别统计为新页腾位而淘汰的页数、缩容淘汰的页数和 upper 读未命中的页数。
+
 Admit 同时确认 `cache_reclaim_v1` 后，闲置缓存只通过独立的
 `cache_reclaim_update` 报告有限主动意图，获得节点许可后才执行物理回收。
 节点使用同一个有限后台执行路径协调主动回收与缓存不足时的补充让渡；

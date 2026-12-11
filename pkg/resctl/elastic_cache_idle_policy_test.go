@@ -165,7 +165,7 @@ func TestElasticCacheQueuedIOWakePreservesGrant(t *testing.T) {
 		cache: cache, hooks: h, ctx: ctx, wake: make(chan struct{}, 1),
 		growth: cacheBudgetUnit, idleAfter: time.Hour,
 	}
-	c.setWatermark(c.growth)
+	c.updateWatermark(cache.BudgetSnapshot().Capacity)
 	const miB = 1 << 20
 	if _, err = disk.WriteAt(make([]byte, miB-4096), 0); err != nil {
 		t.Fatal(err)
