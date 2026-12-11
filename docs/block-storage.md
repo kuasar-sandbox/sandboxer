@@ -918,9 +918,11 @@ and a single-disk Drain wake only that disk. Shared capacity or dirty pressure,
 a shared Drain and fatal shutdown wake all affected workers. Frozen pages remain readable.
 Writes to those pages wait for completion. v3 copies frozen Data pages
 directly into its per-file aligned MAP_SHARED write workspace and encrypts that
-copy. v4 first copies/encrypts each contiguous physical run in a bounded heap
-transaction buffer, then copies it into a shared direct-I/O pool buffer for the
-syscall. Both perform I/O without cache or global locks. Cache page payloads stay
+copy. For a contiguous physical run of one unencrypted page, v4 copies the
+page directly into a shared direct-I/O pool buffer. For multi-page runs or
+encrypted writes, v4 assembles the run in a bounded heap buffer, encrypts that
+copy when configured, then copies it into the pool buffer for the syscall.
+Both perform I/O without cache or global locks. Cache page payloads stay
 plaintext and never become syscall buffers. Foreground read staging is separate
 from write staging; v4 reads and writes borrow from the same process-wide I/O pool.
 Independent workers remove the single cache worker's cross-disk serialization,
