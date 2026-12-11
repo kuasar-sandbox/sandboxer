@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 )
 
 // captureCommand parses only the fields owned by this operation. Removed
@@ -150,6 +151,12 @@ func captureCommand(operation string, args []string) int {
 	}
 	if response.Type == ctl.TypeError {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", operation, response.Msg)
+		if response.Code == layerlimit.RejectedCode {
+			return layerlimit.RejectedExitCode
+		}
+		if response.Code == layerlimit.Code {
+			return layerlimit.ExitCode
+		}
 		if response.Code == ctl.CaptureRejectedCode {
 			return 79
 		}

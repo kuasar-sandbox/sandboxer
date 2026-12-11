@@ -15,6 +15,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -549,7 +550,7 @@ func checkpointMemoryParents(ctx context.Context, opts RunOptions, working bool)
 	// Reserve that H slot before preparing a holder or retaining resources;
 	// internal local parents must not hide an eventual from_refs overflow.
 	if working && len(parents) != 0 && len(external) >= snapshot.MaxMemoryFromRefs {
-		return nil, nil, fmt.Errorf("snapshot from_refs exceeds %d entries: working-set history requires one entry", snapshot.MaxMemoryFromRefs)
+		return nil, nil, fmt.Errorf("snapshot from_refs exceeds %d entries: working-set history requires one entry: %w", snapshot.MaxMemoryFromRefs, layerlimit.ErrExceeded)
 	}
 	if err := validateProspectiveMemoryConfig(external); err != nil {
 		return nil, nil, err

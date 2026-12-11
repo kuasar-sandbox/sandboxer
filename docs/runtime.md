@@ -1333,3 +1333,11 @@ Benchmarks separately cover local tarstream/Bundle creation, Bundle reads, spars
 [Sandbox configuration reference](configuration.md) | [Sandbox and Snapshot artifacts](artifacts.md) | [Guest memory and lazy restore](memory.md) | [Block storage: devices, writable state and checkpoints](block-storage.md) | [Resource control and usage accounting](resources.md) | [Guest ABI: boot, applications and host protocols](guest-abi.md) | [VMM integration and Cloud Hypervisor patches](vmm.md)
 
 [Component entry](../README.md) · [Native builds and patch materials](../native-deps/README.md)
+
+<a id="checkpoint-layer-limit-errors"></a>
+
+## Checkpoint reference-limit errors
+
+Portable memory `from_refs` and disk parent-reference lists have bounded length. A limit failure wraps `layerlimit.ErrExceeded` for `errors.Is`; messages remain diagnostic. The ctl code is `checkpoint_layer_limit_exceeded`. If the capture lifecycle additionally proves rejection before commit, it uses `checkpoint_layer_limit_exceeded_before_commit`; decoding preserves both the limit and capture-rejection categories. No classification is based on message text.
+
+Capture CLI and offline publish return exit status **80** for a typed reference-limit failure, or **81** for the ctl result that also proves pre-commit rejection. Status 81 permits the host to abort an uncommitted retirement intent; status 80 alone is not proof of rollback. Existing committed-record recovery takes precedence over either status. Generic failures keep their previous status. The quota of retained checkpoint names and the reference-list bound are separate; this contract does not change capture, merge or compaction policy. Upgrade the runtime, CLI and calling host together.

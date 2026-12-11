@@ -34,6 +34,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/layerlimit"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -536,7 +537,7 @@ func TestSnapshotMemoryRefsRejectsProspectiveChainOverLimit(t *testing.T) {
 		binding.FromRefs[i] = fmt.Sprintf("file://%064x.snapshot@digest:%064x", i+1, i+1)
 	}
 
-	if _, err := memoryRefsForSnapshot(binding); err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") {
+	if _, err := memoryRefsForSnapshot(binding); err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("unmerged memory chain error = %v", err)
 	}
 	binding.FromRefs = binding.FromRefs[:snapshot.MaxMemoryFromRefs-1]
@@ -1738,7 +1739,7 @@ func TestCaptureHandlersRejectProspectiveLayerLimitBeforeQuiesce(t *testing.T) {
 	_, err := handleExportRequest(context.Background(), ctl.Request{OutDir: filepath.Join(dir, "export")},
 		baseOpts, disks, nil, filepath.Join(dir, "must-not-call-ch.sock"), filepath.Join(dir, "run"),
 		"", nil, nil, pinger, forwarder, func() error { return nil }, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") {
+	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("export prospective C1 error = %v", err)
 	}
 
@@ -1750,7 +1751,7 @@ func TestCaptureHandlersRejectProspectiveLayerLimitBeforeQuiesce(t *testing.T) {
 	_, err = handleSnapshotRequest(context.Background(), ctl.Request{OutDir: filepath.Join(dir, "snapshot")},
 		baseOpts, mfd, disks, nil, filepath.Join(dir, "must-not-call-ch.sock"), filepath.Join(dir, "run"),
 		"", nil, nil, pinger, forwarder, func() error { return nil }, nil, discardLogf)
-	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") {
+	if err == nil || !strings.Contains(err.Error(), "exceeds 64 entries") || !errors.Is(err, layerlimit.ErrExceeded) {
 		t.Fatalf("snapshot prospective C1 error = %v", err)
 	}
 	if viewCalls != 0 {
