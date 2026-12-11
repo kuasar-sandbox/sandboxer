@@ -54,7 +54,7 @@ func (l *MUXLink) Teardown() {
 
 const (
 	attachRecoveryTimeout = 30 * time.Second
-	attachRetryInitial   = 100 * time.Millisecond
+	attachRetryInitial    = 100 * time.Millisecond
 	attachRetryMaximum   = time.Second
 )
 
