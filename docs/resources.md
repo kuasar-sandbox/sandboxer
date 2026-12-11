@@ -138,6 +138,19 @@ still applies. Cache growth allocates physical pages only after an accepted
 grant; shrink returns quota only after physical pages have been reclaimed.
 Guest Budget, balloon and `memory.high` remain independent.
 
+The runner samples new 4 KiB cache admissions to request growth before a write
+burst exhausts the current grant. The forecast covers at least 250 ms and can
+trigger a request with up to 128 MiB of headroom for incoming pages. Each growth RPC
+requests at most 32 MiB. Zero grants honor the larger of 250 ms and the node's
+cooldown. While a confirmed grant is being installed in 1 MiB steps, a full
+cache can defer a new Data write until the next step to preserve active Clean
+pages. At a full cache, writers share one handoff wait of up to 2 ms between
+grants. Expiry or denial allows ordinary replacement until another grant is
+installed. Expired slots remain immediately reusable.
+Per-disk backend counters `diff_cache_admission_evicted_pages`,
+`diff_cache_resize_evicted_pages` and `diff_cache_upper_read_miss_pages`
+count replaced, reclaimed and missed upper pages respectively.
+
 When Admit also confirms `cache_reclaim_v1`, idle cache produces a finite
 background intent through `cache_reclaim_update`. It never releases pages
 without a node-issued task. The node coordinates autonomous reclaim and
