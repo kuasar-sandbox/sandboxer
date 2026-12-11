@@ -1061,10 +1061,21 @@ corrupt committed output is an error. An unavailable pending provider is not
 proof of content completion.
 
 After the frozen object is committed, a startup failure keeps the only memfd
-and its Runtime account pinned while Holder startup retries with bounded backoff.
+and its resource responsibility pinned while Holder startup retries with bounded
+backoff. A registration response marked `resource_retry` keeps the original
+process and lease; initial registration and reconnect use the same retry path.
 Capture cannot resume, report terminal retirement, or finish Runtime cleanup until
-ready evidence establishes independent Holder ownership. A failed ready channel
-does not authorize another child while the original child is still alive.
+ready evidence establishes independent Holder ownership or the retained source
+has been localized. A failed ready channel does not authorize another child while
+the original child is still alive.
+
+If the child has exited, the launcher first resolves its exact Split replay.
+Only a confirmed uncommitted Split permits a replacement with a fresh CID. An
+unknown result preserves the old replay key and frozen FD. If Split committed,
+the producer localizes a duplicate of its retained FD through the ordinary Holder
+Runtime before cleanup, under the existing R/H responsibility; it does not split
+again or bind the old CID to another process. This failure recovery can delay
+capture completion until localization finishes.
 
 Content records contain no resource balance, release acknowledgment or
 RAMReleased field. The coordinator keeps CID accounts outside checkpoint

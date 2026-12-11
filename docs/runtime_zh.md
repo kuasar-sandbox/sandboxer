@@ -710,8 +710,9 @@ ready 行前离开 R0 的 systemd 清理范围，不接收 R0 的 token。Split 
 完成时，关闭继承 FD，不注册待转移账户，也不要求 Split。
 
 逻辑退役停止旧执行、封存 usage，并释放普通磁盘、网络及 RunDir 所有权。原 Runtime
-独立等待 VMM 实际退出，解除自己的私有 backing 映射并释放自身 CID，不等待 Holder
-本地化。Holder 在来源 I/O 和读者排空后结束内容服务，再等待 R0 物理清理，最后由
+独立等待 VMM 实际退出，解除自己的私有 backing 映射并释放自身 CID。成功接管后不等待
+Holder 本地化。若 H0 在接管前退出且 Split 已提交，R0 先在既有额度覆盖下本地化保留来源；
+参见[启动恢复](artifacts_zh.md#memory-checkpoint-descriptor)。Holder 在来源 I/O 和读者排空后结束内容服务，再等待 R0 物理清理，最后由
 普通 CID Release 释放冻结内存额度。若 H0 先异常退出，其额度保留到 R0 清理确认。
 内容完成不等于资源释放。
 

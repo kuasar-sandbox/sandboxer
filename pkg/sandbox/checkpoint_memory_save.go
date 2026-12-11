@@ -18,14 +18,24 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
-	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
 
+// Capture retains the resource session until either an independent Holder owns
+// the source or a failed, already charged handoff has been localized in place.
+type checkpointResourceHooks interface {
+	Enabled() bool
+	AbortBudgetFreeze()
+	ClientID() string
+	ControllerSocket() string
+	SplitMemory(context.Context, string, uint64) error
+	SupportsDeferredVMMExit() bool
+}
+
 type checkpointMemorySave struct {
-	hooks                                        *resctl.ControllerHooks
+	hooks                                        checkpointResourceHooks
 	parents, external                            []string
 	file                                         *os.File
 	memoryID, holderID, checkpointID, executable string
@@ -200,7 +210,9 @@ func (s *checkpointMemorySave) abort() error {
 	if s == nil || s.committed.Load() {
 		return nil
 	}
-	s.hooks.AbortBudgetFreeze()
+	if s.hooks != nil {
+		s.hooks.AbortBudgetFreeze()
+	}
 	return errors.Join(s.file.Close(), s.releasePreparation())
 }
 func (s *checkpointMemorySave) releasePreparation() error {
@@ -257,7 +269,7 @@ func (s *checkpointMemorySave) capture(opts RunOptions, parents []string, workin
 		},
 		Commit: func(out *snapshot.Outputs) error {
 			sourceCID, controller := "", ""
-			if s.hooks.Enabled() {
+			if s.managed() {
 				sourceCID = s.hooks.ClientID()
 				var err error
 				controller, err = resource.CanonicalSocketPath(s.hooks.ControllerSocket())
@@ -317,8 +329,44 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 	if err != nil {
 		return err
 	}
+	// CID identifies a process, not the memory object. A dead child's CID may
+	// already be durably bound even if registration or readiness never returned.
+	if s.process != nil && s.managed() {
+		select {
+		case <-s.process.Done():
+			store, err := holder.NewStore(opts.checkpointDir)
+			if err != nil {
+				return err
+			}
+			probe, cancel := context.WithTimeout(context.Background(), time.Second)
+			recovered, recoverErr := holder.RecoverReady(probe, store, []string{s.memoryID}, s.process.PID())
+			cancel()
+			if recoverErr == nil && recovered.Complete {
+				return closeFrozenSource(s.file)
+			}
+			attempt, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err = s.hooks.SplitMemory(attempt, s.holderID, s.revision)
+			cancel()
+			if err == nil {
+				// The old H still covers the source until R physically finishes.
+				// Finish under that existing responsibility, without another Split.
+				return s.finishExitedHolder(storage, mode)
+			}
+			var rejected *resource.ControllerError
+			if !errors.As(err, &rejected) || rejected.Reason != "split_not_committed" && rejected.Reason != "holder_pending" {
+				// An unknown result must keep both the replay key and frozen FD.
+				return err
+			}
+			fresh, err := resource.NewClientID()
+			if err != nil {
+				return err
+			}
+			s.holderID, s.process = fresh, nil
+		default:
+		}
+	}
 	args := []string{"--checkpoint-dir", opts.checkpointDir, "--checkpoint-mode", mode, "--mem-from", "3", "--mem-ref", s.memoryID, "--json"}
-	if s.hooks.Enabled() {
+	if s.managed() {
 		args = append(args, "--resource-ctl", s.hooks.ControllerSocket(), "--resource-id", s.holderID, "--resource-from", s.hooks.ClientID())
 	}
 	process := s.process
@@ -334,20 +382,20 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 	defer func() {
 		select {
 		case <-process.Done():
-			if retErr != nil {
+			if retErr != nil && !s.managed() {
 				s.process = nil
 			}
 		default:
 		}
 	}()
-	split := !s.hooks.Enabled()
+	split := !s.managed()
 	registrationDeadline := time.Now().Add(30 * time.Second)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		ready, err := process.WaitReady(ctx)
 		cancel()
 		if err == nil {
-			if ready.Directory != opts.checkpointDir || !ready.Complete && s.hooks.Enabled() && (ready.Provider == nil || ready.Provider.Ref != "@kuasar.holder."+s.holderID) {
+			if ready.Directory != opts.checkpointDir || !ready.Complete && s.managed() && (ready.Provider == nil || ready.Provider.Ref != "@kuasar.holder."+s.holderID) {
 				return holder.ErrConflict
 			}
 			// Receipt of complete bypasses Split. Otherwise ready proves the child
@@ -362,7 +410,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 			probe, cancel := context.WithTimeout(context.Background(), time.Second)
 			recovered, recoverErr := holder.RecoverReady(probe, store, []string{s.memoryID}, process.PID())
 			cancel()
-			if recoverErr == nil && (recovered.Complete || !s.hooks.Enabled() || recovered.Provider.Ref == "@kuasar.holder."+s.holderID) {
+			if recoverErr == nil && (recovered.Complete || !s.managed() || recovered.Provider.Ref == "@kuasar.holder."+s.holderID) {
 				return closeFrozenSource(s.file)
 			}
 			return errors.Join(err, recoverErr)
@@ -388,6 +436,52 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 			}
 		}
 	}
+}
+
+// If the charged child dies before readiness, the producer still owns the
+// original frozen FD. Localizing a duplicate in this process preserves the
+// existing R/H cleanup dependency; launching a new resource owner would require
+// a second debit from an already retiring R.
+func (s *checkpointMemorySave) finishExitedHolder(storage *artifact.ProcessStorage, mode string) error {
+	file, err := memorycheckpoint.ReadOnlyMemfd(int(s.file.Fd()))
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	owner, err := resource.NewClientID()
+	if err != nil {
+		return err
+	}
+	task, err := storage.HolderMemoryTask(s.directory, owner, s.memoryID, mode, file)
+	if errors.Is(err, holder.ErrDeleting) || errors.Is(err, holder.ErrDeleted) {
+		return closeFrozenSource(s.file)
+	}
+	if err != nil {
+		return err
+	}
+	store, err := holder.NewStore(s.directory)
+	if err != nil {
+		return err
+	}
+	runtime, err := holder.NewRuntime(store, owner, []holder.Task{task}, false)
+	if err != nil {
+		return err
+	}
+	defer runtime.AbortStartup()
+	if err = runtime.PrepareListener(); err != nil {
+		return err
+	}
+	if err = runtime.PublishProvider(); err != nil && !errors.Is(err, holder.ErrDeleting) && !errors.Is(err, holder.ErrDeleted) {
+		return err
+	}
+	if err = runtime.Run(); err != nil {
+		return err
+	}
+	return closeFrozenSource(s.file)
+}
+
+func (s *checkpointMemorySave) managed() bool {
+	return s.hooks != nil && s.hooks.Enabled()
 }
 
 type zeroReader struct{}

@@ -171,12 +171,21 @@ func (r *Runtime) PublishProvider() error {
 		return ErrUnavailable
 	}
 	p := r.service.Provider()
+	var deletion error
 	for id := range r.objects {
 		if err := r.Store.Update(id, r.Owner, func(record *Record) error { record.Provider = &p; return nil }); err != nil {
+			if errors.Is(err, ErrDeleting) || errors.Is(err, ErrDeleted) {
+				// Deletion of one object must not suppress the retained objects'
+				// providers. The caller still runs this batch to finish deletion.
+				deletion = err
+				continue
+			}
+			// Do not join a fatal error with a deletion error: callers may
+			// explicitly tolerate deletion when deciding whether to emit ready.
 			return err
 		}
 	}
-	return nil
+	return deletion
 }
 func (r *Runtime) Provider() *Provider {
 	if r.service == nil {

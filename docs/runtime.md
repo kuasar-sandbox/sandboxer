@@ -829,8 +829,10 @@ account or requiring Split.
 
 Logical retirement fences execution, seals usage, and releases ordinary disk,
 network and RunDir ownership. The original Runtime independently joins actual
-VMM exit, unmaps its private backing and releases its own CID. It does not wait
-for Holder localization. The Holder ends content service after source I/O and
+VMM exit, unmaps its private backing and releases its own CID. After successful
+handoff it does not wait for Holder localization. If H0 exits before handoff and
+Split already committed, R0 first localizes its retained source under the existing
+charge; see [startup recovery](artifacts.md#memory-checkpoint-descriptor). The Holder ends content service after source I/O and
 readers have drained, then waits for R0's physical cleanup before its ordinary
 CID Release can discharge the frozen-memory charge. If H0 dies first, its charge
 remains until R0 cleanup is confirmed. Content completion is not resource release.

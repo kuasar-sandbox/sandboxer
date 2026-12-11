@@ -78,6 +78,10 @@ func (s *ProcessStorage) HolderLiveTasks(ctx context.Context, directory, owner, 
 				return nil, nil, holder.ErrDeleting
 			}
 			if r.Deleted {
+				// A sibling may have authenticated the binding after this object
+				// was deleted. Preserve its original identity until Prepare checks
+				// ExpectScope and BindScope records the authenticated scope.
+				origin.Scope = r.Origin.Scope
 				// Only Runtime.Claim may authorize explicit recreation, under
 				// all writer locks and the metadata gate.
 				r = holder.Record{Version: holder.Version, ID: id, Owner: owner, Origin: origin}

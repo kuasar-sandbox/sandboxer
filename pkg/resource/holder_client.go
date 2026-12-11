@@ -60,24 +60,47 @@ func NewHolderClient(ctx context.Context, socket, id, source string, producer Pr
 			l.Leave()
 		}
 	}()
+	if err := h.register(ctx); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+// Registration retries keep the same process and immutable lease. Replacing
+// the process after an uncertain durable write would reuse an already bound CID.
+func (h *HolderClient) register(ctx context.Context) error {
 	for {
+		var err error
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if !h.Client.Connected() {
-			err = h.Client.ConnectContext(ctx)
+			if err = h.Client.ConnectContext(ctx); err != nil {
+				if err = instanceRetry(ctx); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if err == nil {
-			h.account, err = h.Client.RegisterInstance(ctx, source)
+			h.account, err = h.Client.RegisterInstance(ctx, h.SourceID)
 		}
 		if err == nil {
-			return h, nil
+			return nil
 		}
-		if !IsTransportError(err) {
-			return nil, err
+		if !retryHolderRequest(err) {
+			return err
 		}
 		h.Client.Close()
 		if err = instanceRetry(ctx); err != nil {
-			return nil, err
+			return err
 		}
 	}
+}
+
+func retryHolderRequest(err error) bool {
+	var rejected *ControllerError
+	return IsTransportError(err) || errors.As(err, &rejected) && rejected.Reason == "resource_retry"
 }
 
 // WaitSplit confirms this CID's fixed quota. It does not apply the value to a
@@ -90,15 +113,13 @@ func (h *HolderClient) WaitSplit(ctx context.Context) (ClientAccount, error) {
 		var a *ClientAccount
 		var err error
 		if !h.Client.Connected() {
-			err = h.Client.ConnectContext(ctx)
-			if err == nil {
-				a, err = h.Client.RegisterInstance(ctx, h.SourceID)
-			}
+			err = h.register(ctx)
+			a = h.account
 		} else {
 			a, err = h.Client.InstanceAccount(ctx)
 		}
 		if err != nil {
-			if !IsTransportError(err) {
+			if !retryHolderRequest(err) {
 				return ClientAccount{}, err
 			}
 			h.Client.Close()
