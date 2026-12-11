@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/mux"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -52,40 +54,73 @@ func (l *MUXLink) Teardown() {
 	}
 }
 
-// Reattach tears down the current session, then re-establishes a fresh
-// stdio MUX via an `attach` op against the guest's reverse-channel
-// listener and bridges its streams onto mode's host stdio under ctx,
-// recording the new pair on success. On error the link is left empty (the
-// old session is already gone).
-//
-// Used after `snapshot --resume` (the guest closed the MUX during quiesce)
-// and as sandbox-ctl's own reliability fallback when a MUX breaks mid-run.
-// Note: in tty mode the new bridge re-acquires the terminal; a keystroke
-// arriving in the brief window before the old stdin-copy goroutine has
-// noticed the close may be dropped (it self-heals after one byte).
+const (
+	attachRecoveryTimeout = 30 * time.Second
+	attachRetryInitial    = 100 * time.Millisecond
+	attachRetryMaximum    = time.Second
+)
+
+// Reattach tears down the old MUX and bridges a new one after a failed
+// capture or snapshot resume. The live bridge belongs to ctx, even after
+// the shorter handshake and retry budget expires.
 func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.Mode) error {
+	return l.reattach(ctx, client, mode, attachRecoveryTimeout)
+}
+
+func (l *MUXLink) reattach(ctx context.Context, client *HostClient, mode stdio.Mode, budget time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	l.Teardown()
-	var attemptErrors []error
-	for attempt := 1; attempt <= 2; attempt++ {
-		conn, established, err := OpenMUXViaAttachContext(ctx, client, uint32(attempt), proto.DeadlineAttach)
+	recoveryCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	var lastErr error
+	var retriedGuestError bool
+	backoff := attachRetryInitial
+	for attempt := uint32(1); ; attempt++ {
+		if err := recoveryCtx.Err(); err != nil {
+			return fmt.Errorf("attach recovery stopped after %d attempts: %w", attempt-1, errors.Join(err, lastErr))
+		}
+		conn, established, err := OpenMUXViaAttachContext(recoveryCtx, client, attempt, proto.DeadlineAttach)
 		if err == nil {
+			if err := recoveryCtx.Err(); err != nil {
+				_ = conn.Close()
+				return fmt.Errorf("attach recovery stopped after %d attempts: %w", attempt, err)
+			}
 			ss := stdio.StreamSetFor(established)
 			sess := mux.NewSession(conn, ss, mux.Options{})
 			cleanup, bridgeErr := mode.Bridge(ctx, sess, ss)
-			if bridgeErr == nil {
-				l.Set(sess, cleanup)
-				return nil
+			if bridgeErr != nil {
+				_ = sess.Close()
+				return fmt.Errorf("attach recovery bridge after %d attempts: %w", attempt, bridgeErr)
 			}
-			_ = sess.Close()
-			err = bridgeErr
+			l.Set(sess, cleanup)
+			return nil
 		}
-		attemptErrors = append(attemptErrors, err)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return errors.Join(append(attemptErrors, ctxErr)...)
+		if recoveryCtx.Err() != nil {
+			return fmt.Errorf("attach recovery stopped after %d attempts: %w", attempt, errors.Join(recoveryCtx.Err(), lastErr))
 		}
-		if attempt == 1 && client != nil && client.Logf != nil {
-			client.Logf("attach handshake failed after request; retrying once to complete idempotent post-quiesce recovery: %v", err)
+
+		// The guest may have replaced its MUX before the ACK was lost.
+		// TypeError also covers transient thaw failures. Keep the existing
+		// single retry for such replies without parsing guest error text.
+		var reply *protoMismatchErr
+		switch {
+		case retryableRestoreDialError(err), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ENOENT):
+		case errors.As(err, &reply) && reply.got == proto.TypeError && !retriedGuestError:
+			retriedGuestError = true
+		default:
+			return fmt.Errorf("attach recovery failed after %d attempts: %w", attempt, err)
 		}
+		lastErr = err
+		if client.Logf != nil {
+			client.Logf("attach recovery attempt %d failed: %v; retrying in %s", attempt, err, backoff)
+		}
+		select {
+		case <-time.After(backoff):
+		case <-recoveryCtx.Done():
+		}
+		backoff = min(2*backoff, attachRetryMaximum)
 	}
-	return fmt.Errorf("attach recovery failed after two attempts: %w", errors.Join(attemptErrors...))
 }
