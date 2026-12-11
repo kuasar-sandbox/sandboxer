@@ -32,10 +32,13 @@ type Server struct {
 	// SnapshotAdmissionHandler performs cancellable waiting before capture
 	// starts. Once admitted, SnapshotHandler still finishes on disconnect.
 	SnapshotAdmissionHandler func(context.Context, Request) error
-	SnapshotHandler          func(req Request) (Response, error)
-	ExportHandler            func(req Request) (Response, error)
-	UsageHandler             func(req Request) (Response, error)
-	ResourceStatsHandler     func(req Request) (Response, error)
+	// SnapshotRejected runs after a definitive admission failure, including
+	// cancellation at the pre-dispatch boundary, before replying to the client.
+	SnapshotRejected     func(Request)
+	SnapshotHandler      func(req Request) (Response, error)
+	ExportHandler        func(req Request) (Response, error)
+	UsageHandler         func(req Request) (Response, error)
+	ResourceStatsHandler func(req Request) (Response, error)
 
 	// ExecHandler services an exec_request. It takes ownership of conn
 	// (including its lifetime): it writes the ctl exec_ack / error
@@ -302,6 +305,9 @@ func (s *Server) handle(conn *net.UnixConn) {
 			return
 		}
 		if err := s.admitSnapshot(conn, req); err != nil {
+			if s.SnapshotRejected != nil {
+				s.SnapshotRejected(req)
+			}
 			if req.HostRetirement != nil {
 				err = errors.Join(ErrCaptureRejected, err)
 			}

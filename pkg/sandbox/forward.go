@@ -160,7 +160,8 @@ type Forwarder struct {
 	pending   map[net.Conn]struct{}           // dial/accept reverse conns awaiting connect_ack
 	execs     map[net.Conn]context.CancelFunc // admitted ctl exec conns and capture-cancel signals
 	inflight  sync.WaitGroup                  // forward/exec goroutines admitted before the quiesce gate
-	quiescing bool
+	quiescing bool                            // prevent new beginServe/beginExec calls
+	draining  bool                            // also seal transitions of previously admitted handshakes
 	closed    bool
 }
 
@@ -323,7 +324,7 @@ func (f *Forwarder) endExec(c net.Conn) {
 func (f *Forwarder) track(r *fwd.Relay) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.quiescing || f.closed {
+	if f.draining || f.closed {
 		return false
 	}
 	f.relays[r] = struct{}{}
@@ -351,7 +352,7 @@ func (f *Forwarder) openAccept(client *guestlink.HostClient, spec *proto.Connect
 	// sent, so post-quiesce Drain can close every admitted handshake.
 	if !f.trackPending(conn) {
 		_ = conn.Close()
-		return nil, fmt.Errorf("connect: forwarder gated (quiescing/closed)")
+		return nil, fmt.Errorf("connect: forwarder gated (draining/closed)")
 	}
 	defer f.untrackPending(conn)
 	if err := proto.WriteMessage(conn, &proto.Message{Type: proto.TypeConnect, Connect: spec}); err != nil {
@@ -386,19 +387,19 @@ func (f *Forwarder) openForward(client *guestlink.HostClient, spec *proto.Connec
 	}
 	if !f.trackPending(conn) {
 		_ = conn.Close()
-		return nil, fmt.Errorf("connect: forwarder gated (quiescing/closed)")
+		return nil, fmt.Errorf("connect: forwarder gated (draining/closed)")
 	}
 	defer f.untrackPending(conn)
 	return finishOpenForward(conn, spec)
 }
 
-// trackPending registers a dial/accept reverse conn waiting for connect_ack,
-// returning false (gated) if a snapshot/shutdown is in progress — same gate
-// as track, so a forward racing quiesce is dropped rather than parked.
+// trackPending and track run inside a successful beginServe. The outer
+// admission fence must not discard that connection if capture fails before
+// dispatch. Drain seals both transitions before collecting residual sockets.
 func (f *Forwarder) trackPending(c net.Conn) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.quiescing || f.closed {
+	if f.draining || f.closed {
 		return false
 	}
 	f.pending[c] = struct{}{}
@@ -426,6 +427,11 @@ func (f *Forwarder) Pause() {
 // the host transports here only releases residual local reads and is the final
 // teardown barrier before pausing the VMM.
 func (f *Forwarder) Drain() {
+	// A pending handshake can become a relay between our two snapshots.
+	// Seal both registries first, under the same lock used by track*.
+	f.mu.Lock()
+	f.quiescing, f.draining = true, true
+	f.mu.Unlock()
 	f.closeActive()
 	f.inflight.Wait()
 }
@@ -434,13 +440,14 @@ func (f *Forwarder) Drain() {
 // a successful guest quiesce. It explicitly cancels guest transports so a ctl
 // client that already half-closed cannot strand the lifecycle indefinitely.
 // No artifact capture may proceed after this fallback.
-func (f *Forwarder) AbortAndDrain() {
-	f.closeActive()
-	f.inflight.Wait()
-}
+func (f *Forwarder) AbortAndDrain() { f.Drain() }
 
 // Resume re-enables forwarding after an aborted snapshot or resume-after flow.
-func (f *Forwarder) Resume() { f.mu.Lock(); f.quiescing = false; f.mu.Unlock() }
+func (f *Forwarder) Resume() {
+	f.mu.Lock()
+	f.quiescing, f.draining = false, false
+	f.mu.Unlock()
+}
 
 func (f *Forwarder) closeActive() {
 	f.closeExecs()
