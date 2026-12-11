@@ -242,6 +242,9 @@ func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error)
 	if h == nil || r.diskBackends == nil {
 		return fmt.Errorf("%w: owner does not support disk binding", ctl.ErrDiskUnsupported)
 	}
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
+		return err
+	}
 	if err := h.capture.begin(); err != nil {
 		return fmt.Errorf("%w: %w", ctl.ErrDiskBusy, err)
 	}
@@ -288,7 +291,7 @@ func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error)
 	// succeeds. Keep the committed writer; a same-source retry finishes
 	// durability even after the original request lost its response.
 	if r.spec.CurrentRun != nil {
-		if err := syncDiskDirectory(r.checkpointOwner.Directory); err != nil {
+		if err := syncDiskDirectory(r.checkpointDirectoryOwner().Directory); err != nil {
 			return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
 		}
 	}
@@ -444,7 +447,10 @@ func (r *Runtime) publishDiskSlotWithAccess(ctx context.Context, entry diskEntry
 }
 
 func (r *Runtime) closeBoundDisks() error {
-	var err error
+	var err = r.releaseCheckpointProducer()
+	if f := r.spec.checkpointPlan.Following(); f != nil {
+		f.Stop()
+	}
 	for _, d := range r.diskOwned {
 		err = errors.Join(err, d.cow.Close())
 		if d.base != nil {

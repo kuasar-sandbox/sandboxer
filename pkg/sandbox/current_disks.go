@@ -15,6 +15,11 @@ import (
 // It records even a not-yet-initialized set; only the offline opener decides if
 // a terminated run actually left complete, readable disks.
 func RetainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
+	if f := plan.Following(); f != nil && owner == nil {
+		return f.BeforeTakeover(func(owner *diffstore.DirectoryOwner) error {
+			return retainCurrentDiskPlan(f.ctx, f.storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
+		})
+	}
 	return retainCurrentDiskPlan(ctx, storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
 }
 

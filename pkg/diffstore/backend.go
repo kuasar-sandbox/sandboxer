@@ -71,7 +71,7 @@ func backendWritable(d diffBackend) bool {
 // Only the v4 cache write API may defer a safely rolled-back reservation
 // failure. Other backend failures retain the ordinary sticky-fatal behavior.
 func isWritebackSpacePressure(cow *Disk, err error) bool {
-	return cow.versions != nil && versioned.IsSpacePressure(err)
+	return cow.checkpointCapable() && versioned.IsSpacePressure(err)
 }
 func (d *diffFile) policy() batchPolicy {
 	// Reuse writeback batching for template materialization. Cap each staging

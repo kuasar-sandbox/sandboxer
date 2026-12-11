@@ -27,6 +27,8 @@ type Task struct {
 	Local     LocalOpener
 	Cleanup   func(Record) error
 	Permanent func(error) bool
+	// Released runs after this member no longer owns its temporary source.
+	Released func() error
 }
 
 var receiving = make(chan struct{}, 8)
@@ -364,6 +366,9 @@ func (o *object) work() {
 			o.runtime.service.EndObject(o.task.Record.ID)
 		}
 		o.finishSource()
+		if o.task.Released != nil {
+			o.err = errors.Join(o.err, o.task.Released())
+		}
 		if o.runtime.claim != nil {
 			o.err = errors.Join(o.err, o.runtime.claim.Release(o.task.Record.ID))
 		}
@@ -585,6 +590,16 @@ func (r *Runtime) AbortStartup() error {
 	}
 	if r.claim != nil {
 		return r.claim.Close()
+	}
+	return nil
+}
+
+// PrepareSources validates every pending member before a whole capture becomes readable.
+func (r *Runtime) PrepareSources(ctx context.Context) error {
+	for _, o := range r.objects {
+		if _, _, err := o.ensure(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }

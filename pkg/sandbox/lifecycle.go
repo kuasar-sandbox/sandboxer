@@ -156,6 +156,9 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		return -1, err
 	}
 	opts.CheckpointMode = mode
+	if err := ValidateCheckpointCapacity(opts.Cfg, opts.EnableCheckpoint); err != nil {
+		return -1, err
+	}
 	if len(opts.LiveFrom) > 0 && !opts.EnableCheckpoint {
 		return -1, errors.New("Live sources require enable-checkpoint")
 	}
@@ -348,9 +351,24 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	if err != nil {
 		return -1, err
 	}
+	var checkpointSizes []int64
+	if f := opts.checkpointPlan.Following(); f != nil {
+		checkpointSizes = make([]int64, 1+len(shapeCfg.Boot.Disks))
+		for i, binding := range opts.checkpointPlan.Disks {
+			if binding.DiffID == "" {
+				continue
+			}
+			member, err := f.group.DiskByID(binding.DiffID)
+			if err != nil {
+				return -1, err
+			}
+			checkpointSizes[i] = member.Info.LogicalSize
+		}
+	}
 	shape, err := deriveBoundRuntimeSpec(ctx, shapeCfg, DeriveRuntimeOptions{
 		Launch: launch, HolderExecutable: opts.HolderExecutable, EnableCheckpoint: opts.EnableCheckpoint, CheckpointMode: opts.CheckpointMode, BaseRoot: opts.BaseRoot, SandboxID: opts.SandboxID, PathID: opts.PathID,
-	}, nil)
+		frozenCheckpoint: checkpointSizes != nil,
+	}, checkpointSizes)
 	if err != nil {
 		return -1, err
 	}
@@ -1032,42 +1050,44 @@ func (q *allQuiescer) Resume() {
 // that owns the bundle holds references; the snapshot path consumes
 // them when a request arrives.
 type SnapshotHandler struct {
-	throttle              *throttleDrain
-	runtime               *Runtime
-	CurrentRun            *artifact.CurrentRun
-	MemoryLayout          snapshot.MemoryLayout
-	CaptureMemory         func(context.Context) (*memory.CaptureView, error)
-	checkpointMaintenance *diffstore.DirectoryMaintenance
-	EnableCheckpoint      bool
-	CheckpointMode        string // local|bundle for newly saved checkpoint data
-	CheckpointDir         string // derived from the owning VM BaseDir
-	usageSampler          *usage.Sampler
-	Cfg                   *config.SandboxConfig
-	PortableConfig        *config.PortableSandboxConfig
-	SourceBinding         *RunSourceBinding
-	MemoryBinding         *MemorySourceBinding
-	ManifestCfg           *config.ManifestConfig   // storage settings for local/bundle capture
-	Storage               *artifact.ProcessStorage // borrowed exact Live/checkpoint resolution scope
-	Fetcher               fetch.Fetcher
-	BundleReader          *manifestbundle.Reader
-	BundleFetcher         *manifestbundle.ManifestFetcher
-	RefLocations          config.RefLocations
-	CustomerKeyFn         ingest.CustomerKeyFunc
-	LocalCodec            tarstream.Codec
-	LocalRequired         bool
-	SandboxID             string // required: snapshot.Take rejects empty
-	Memfd                 *memory.Memfd
-	Disks                 []SnapDiskRef   // writable diffs to capture, logical order (root, then data disks)
-	Servers               []*vhost.Server // all vhost servers (quiesced together around the dump)
-	CHSock                string
-	RunDir                string
-	Pinger                *guestlink.Pinger        // optional; if non-nil, paused around quiesce/Take
-	Forwarder             *Forwarder               // optional; if non-nil, paused + active relays collapsed around quiesce
-	Reattach              func() error             // optional; re-establishes the stdio MUX whenever a snapshot attempt resumes
-	Memory                *resctl.MemoryController // optional; blocks local Budget mutation across capture
-	CHProcess             func() processSignaler   // late-bound after CH starts; used to guarantee destroy completion
-	Context               context.Context
-	Logf                  func(string, ...any)
+	throttle                 *throttleDrain
+	runtime                  *Runtime
+	CurrentRun               *artifact.CurrentRun
+	MemoryLayout             snapshot.MemoryLayout
+	CaptureMemory            func(context.Context) (*memory.CaptureView, error)
+	checkpointMaintenance    *diffstore.DirectoryMaintenance
+	checkpointOwnershipReady chan struct{}
+	checkpointOwnershipErr   error
+	EnableCheckpoint         bool
+	CheckpointMode           string // local|bundle for newly saved checkpoint data
+	CheckpointDir            string // derived from the owning VM BaseDir
+	usageSampler             *usage.Sampler
+	Cfg                      *config.SandboxConfig
+	PortableConfig           *config.PortableSandboxConfig
+	SourceBinding            *RunSourceBinding
+	MemoryBinding            *MemorySourceBinding
+	ManifestCfg              *config.ManifestConfig   // storage settings for local/bundle capture
+	Storage                  *artifact.ProcessStorage // borrowed exact Live/checkpoint resolution scope
+	Fetcher                  fetch.Fetcher
+	BundleReader             *manifestbundle.Reader
+	BundleFetcher            *manifestbundle.ManifestFetcher
+	RefLocations             config.RefLocations
+	CustomerKeyFn            ingest.CustomerKeyFunc
+	LocalCodec               tarstream.Codec
+	LocalRequired            bool
+	SandboxID                string // required: snapshot.Take rejects empty
+	Memfd                    *memory.Memfd
+	Disks                    []SnapDiskRef   // writable diffs to capture, logical order (root, then data disks)
+	Servers                  []*vhost.Server // all vhost servers (quiesced together around the dump)
+	CHSock                   string
+	RunDir                   string
+	Pinger                   *guestlink.Pinger        // optional; if non-nil, paused around quiesce/Take
+	Forwarder                *Forwarder               // optional; if non-nil, paused + active relays collapsed around quiesce
+	Reattach                 func() error             // optional; re-establishes the stdio MUX whenever a snapshot attempt resumes
+	Memory                   *resctl.MemoryController // optional; blocks local Budget mutation across capture
+	CHProcess                func() processSignaler   // late-bound after CH starts; used to guarantee destroy completion
+	Context                  context.Context
+	Logf                     func(string, ...any)
 
 	diskRefsMu sync.RWMutex // protects copies of the active disk list during online checkpoint listing
 	capture    captureGate
@@ -1195,6 +1215,7 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 	if req.Type == "" {
 		req.Type = ctl.TypeSnapshotRequest
 	}
+	req = ctl.NormalizeCaptureRequest(req)
 	if err := ctl.ValidateCaptureRequest(req); err != nil {
 		return resp, err
 	}
@@ -1209,6 +1230,9 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 	if err := h.validateCaptureRetention(ctx, req); err != nil {
 		h.rejectedCheckpoint(req)
 		return ctl.Response{}, err
+	}
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
+		return resp, err
 	}
 	if err := h.capture.beginCapture(req.CheckpointID); err != nil {
 		return ctl.Response{}, err
@@ -1254,7 +1278,11 @@ func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Reque
 	if req.Type == "" {
 		req.Type = ctl.TypeExportRequest
 	}
+	req = ctl.NormalizeCaptureRequest(req)
 	if err := ctl.ValidateCaptureRequest(req); err != nil {
+		return resp, err
+	}
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
 		return resp, err
 	}
 	if err := h.capture.beginCapture(req.CheckpointID); err != nil {
@@ -1310,6 +1338,7 @@ func handleExportRequest(
 	if req.Type == "" {
 		req.Type = ctl.TypeExportRequest
 	}
+	req = ctl.NormalizeCaptureRequest(req)
 	if err := ctl.ValidateCaptureRequest(req); err != nil {
 		return resp, err
 	}
@@ -1517,6 +1546,16 @@ func handleExportRequest(
 		}
 	}
 
+	opts.memoryLogf = logf
+	save, err := prepareCheckpointGroup(ctx, req, opts, disks, nil)
+	if err != nil {
+		return resp, err
+	}
+	defer func() {
+		if save != nil && !save.committed.Load() {
+			err = errors.Join(err, save.abort())
+		}
+	}()
 	// The memory/Budget mutation barrier begins only after every predictable
 	// output, admission, dependency, merge and C1-source check has completed.
 	// From here through sink commit (and destroy/resume recovery), balloon and
@@ -1537,7 +1576,7 @@ func handleExportRequest(
 		}
 	}
 	defer func() {
-		if (err == nil || resp.AfterWrite != nil) && !req.ResumeAfter {
+		if (err == nil || resp.AfterWrite != nil || resp.BeforeWrite != nil) && !req.ResumeAfter {
 			return
 		}
 		releaseMemoryBarrier()
@@ -1547,7 +1586,7 @@ func handleExportRequest(
 		return ctl.Response{}, fmt.Errorf("export: lift VMM memory.high: %w", err)
 	}
 	defer func() {
-		if (err == nil || resp.AfterWrite != nil) && !req.ResumeAfter {
+		if (err == nil || resp.AfterWrite != nil || resp.BeforeWrite != nil) && !req.ResumeAfter {
 			return
 		}
 		_, restoreErr := restoreVMMMemoryHigh(cgroupPath, previousMemoryHigh)
@@ -1621,13 +1660,17 @@ func handleExportRequest(
 	}
 	sinkOpen = false // snapshot.Export owns and closes the sink on every path.
 	out, err := snapshot.Export(ctx, snapshot.ExportSources{
-		CheckpointID: req.CheckpointID, FrozenCapture: frozenCapture,
+		CheckpointID: req.CheckpointID, FrozenCapture: frozenCapture, FrozenCheckpoint: save.frozenCheckpoint(opts),
 		SandboxID: opts.SandboxID, APISock: chSock, CHApiDeadline: opts.Cfg.CHApiDeadline(),
 		PortableConfig: captureC0, ParentSandboxRef: parentRef,
 		Diffs: diffs, Quiescer: &allQuiescer{servers: servers}, Logf: logf,
 		LocalCodec: opts.LocalCodec, LocalRequired: opts.LocalRequired, MergeBaseOpener: mergeBaseOpener,
 	}, sink, req.ResumeAfter)
 	if err != nil {
+		if errors.Is(err, snapshot.ErrCaptureCommitted) && save != nil && save.committed.Load() {
+			resp.BeforeWrite = frozenRetirement(opts.runtime, chProcess, memoryHighLock, releaseMemoryBarrier, chExited, logf)
+			return resp, &terminalCaptureError{err: err}
+		}
 		if errors.Is(err, snapshot.ErrCaptureCommitted) && !req.ResumeAfter {
 			resp.AfterWrite = sync.OnceFunc(func() {
 				opts.runtime.markPhysicalRetirement()
@@ -1654,7 +1697,10 @@ func handleExportRequest(
 	if parsed, parseErr := manifest.ParseRef(out.SandboxRef); parseErr == nil && parsed.Scheme == manifest.RefSchemeManifest {
 		resp.SandboxManifestKey = parsed.Path
 	}
-	if !req.ResumeAfter {
+	if !req.ResumeAfter && save != nil {
+		resp.BeforeWrite = frozenRetirement(opts.runtime, chProcess, memoryHighLock, releaseMemoryBarrier, chExited, logf)
+	}
+	if !req.ResumeAfter && save == nil {
 		resp.AfterWrite = sync.OnceFunc(func() {
 			opts.runtime.markPhysicalRetirement()
 			go destroyAfterSnapshot(chSock, chProcess, memoryHighLock, releaseMemoryBarrier, chExited, opts.Cfg.CHApiDeadline(), logf)
@@ -1714,6 +1760,7 @@ func handleSnapshotRequest(
 	if req.Type == "" {
 		req.Type = ctl.TypeSnapshotRequest
 	}
+	req = ctl.NormalizeCaptureRequest(req)
 	if err := ctl.ValidateCaptureRequest(req); err != nil {
 		return resp, err
 	}
@@ -1723,7 +1770,7 @@ func handleSnapshotRequest(
 	}
 	opts.namedCheckpoint = req.CheckpointID != ""
 	dropCaches := req.DropCachesEnabled()
-	mergeRef := req.MergeRefEnabled()
+	mergeRef := req.CheckpointID != "" || req.MergeRefEnabled()
 	snapshotMode, err := captureMode(req, opts)
 	if err != nil {
 		return ctl.Response{}, err
@@ -1807,6 +1854,12 @@ func handleSnapshotRequest(
 			err = errors.Join(err, save.abort())
 		}
 	}()
+	if save != nil {
+		save, err = prepareCheckpointGroup(ctx, req, opts, disks, save)
+		if err != nil {
+			return resp, err
+		}
+	}
 	var history *memoryHistory
 	var memoryParents []string
 	if save != nil {
@@ -2145,6 +2198,7 @@ func handleSnapshotRequest(
 	}
 	if save != nil {
 		src.FrozenMemory = save.capture(opts, memoryParents, !mergeRef)
+		src.FrozenCheckpoint = save.frozenCheckpoint(opts)
 	}
 	sinkOpen = false // snapshot.Take owns and closes the sink on every path.
 	out, err := snapshot.Take(src, sink, req.ResumeAfter)

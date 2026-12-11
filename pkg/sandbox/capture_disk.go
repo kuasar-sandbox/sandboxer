@@ -85,7 +85,7 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 		}
 	}
 	d := disks[i]
-	diff := snapshot.DiskDiff{Export: d.Export, SnapshotView: d.SnapshotView, WaitReady: d.WaitReady, WaitMaterialized: d.WaitMaterialized, CheckError: d.CheckError}
+	diff := snapshot.DiskDiff{FreezeCheckpoint: d.FreezeCheckpoint, Export: d.Export, SnapshotView: d.SnapshotView, WaitReady: d.WaitReady, WaitMaterialized: d.WaitMaterialized, CheckError: d.CheckError}
 	capture := func(ctx context.Context) (*snapshot.SandboxOutput, error) {
 		if req.CheckpointID != "" {
 			if opts.runtime == nil || opts.runtime.checkpointOwner == nil {

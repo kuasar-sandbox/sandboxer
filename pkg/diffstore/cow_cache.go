@@ -80,6 +80,7 @@ type cacheWorker struct {
 	kick         chan struct{}
 	done         chan struct{}
 	urgent, stop bool // protected by Cache.mu
+	paused       bool // frozen capture or successor awaiting whole-group ownership
 }
 
 // Cache owns one sandbox's plaintext pages and one writeback worker per disk.
@@ -430,7 +431,7 @@ func (c *Cache) attach(cow *Disk) error {
 		return os.ErrClosed
 	}
 	c.clients[cow] = 0
-	w := &cacheWorker{cow: cow, kick: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &cacheWorker{paused: cow.following != nil, cow: cow, kick: make(chan struct{}, 1), done: make(chan struct{})}
 	c.workers[cow] = w
 	c.workersRunning++
 	go c.run(w)
@@ -912,7 +913,7 @@ func (c *Cache) stageZero(ctx context.Context, cow *Disk, block int64) error {
 	if !alreadyDirty {
 		blockedTotal := p == nil && len(c.pages) == c.capacity && c.oldestCleanLocked() == nil
 		if c.dirtyFullLocked(cow) || blockedTotal {
-			if c.chargedZeros[cow] == 0 {
+			if c.chargedZeros[cow] == 0 && !cow.ownershipPending() {
 				// Still holding the foreground stripe. Do not kick a queued
 				// Data allocation before this space-releasing mutation; the
 				// old synchronous path rechecks page state and owns completion.
@@ -980,7 +981,7 @@ func (c *Cache) run(w *cacheWorker) {
 			c.mu.Unlock()
 			return
 		}
-		if c.oldestEligibleLocked(w) == nil {
+		if w.paused || c.oldestEligibleLocked(w) == nil {
 			aggregated = false
 			if c.hooks.idle != nil {
 				c.hooks.idle()
@@ -1004,6 +1005,10 @@ func (c *Cache) run(w *cacheWorker) {
 		if c.err != nil || c.closed || w.stop {
 			c.mu.Unlock()
 			return
+		}
+		if w.paused {
+			c.mu.Unlock()
+			continue
 		}
 		w.urgent = false
 		batch = batch[:0]

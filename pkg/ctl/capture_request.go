@@ -10,8 +10,12 @@ import (
 // ValidateCaptureRequest checks the operation boundary before admission,
 // directory creation, backend access or guest quiesce.
 func ValidateCaptureRequest(r Request) error {
+	r = NormalizeCaptureRequest(r)
 	checkpoint := r.Type == TypeCheckpointSnapshotRequest || r.Type == TypeCheckpointExportRequest
 	memory := r.Type == TypeSnapshotRequest || r.Type == TypeCheckpointSnapshotRequest
+	if checkpoint && r.MergeRef != nil && !*r.MergeRef {
+		r.MergeRef = nil
+	}
 	if r.Type == TypeExportReportRequest {
 		return errors.New("capture does not upload; publish the frozen result separately")
 	}
@@ -42,8 +46,11 @@ func ValidateCaptureRequest(r Request) error {
 	if memory && r.DiskName != "" {
 		return errors.New("memory capture cannot select a single disk")
 	}
-	if !memory && (r.DropCaches != nil || r.MergeRef != nil || r.HostRetirement != nil || r.NoWaitForPreviousMemorySave) {
+	if !memory && (r.DropCaches != nil || r.MergeRef != nil || r.NoWaitForPreviousMemorySave) {
 		return errors.New("non-memory capture does not accept drop-caches or merge-ref")
+	}
+	if r.HostRetirement != nil && (!checkpoint || r.ResumeAfter || r.DiskName != "") {
+		return errors.New("host retirement requires a whole terminal checkpoint")
 	}
 	_, err := r.SnapshotMode()
 	return err
@@ -82,6 +89,9 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	// encoding/json matches struct tags case-insensitively. Apply the same
 	// match to explicit empty or false options before accepting the request.
 	present := func(tag string) bool {
+		if checkpoint && tag == "merge_ref" && decoded.MergeRef != nil && !*decoded.MergeRef {
+			return false
+		}
 		for key := range fields {
 			if strings.EqualFold(key, tag) {
 				return true
@@ -111,7 +121,7 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 		}
 	}
 	if !memory {
-		if err := reject("drop_caches", "merge_ref", "no_wait_for_previous_memory_save", "host_retirement"); err != nil {
+		if err := reject("drop_caches", "merge_ref", "no_wait_for_previous_memory_save"); err != nil {
 			return err
 		}
 	}
@@ -123,6 +133,18 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 	if checkpoint && (decoded.Mode != "" || !memory && present("mode")) {
 		return errors.New("checkpoint create does not accept mode; set checkpoint-mode when starting the instance")
 	}
+	if checkpoint && (memory || decoded.MergeRef != nil && !*decoded.MergeRef) {
+		decoded.MergeRef = nil
+	}
 	*r = Request(decoded)
 	return nil
+}
+
+// NormalizeCaptureRequest applies compatibility flags before presence/conflict or history planning.
+func NormalizeCaptureRequest(r Request) Request {
+	checkpoint := r.Type == TypeCheckpointSnapshotRequest || r.Type == TypeCheckpointExportRequest
+	if checkpoint && (r.Type == TypeCheckpointSnapshotRequest || r.MergeRef != nil && !*r.MergeRef) {
+		r.MergeRef = nil
+	}
+	return r
 }

@@ -14,6 +14,9 @@ func ReadCheckpointCapture(ctx context.Context, directory string, producer Curre
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if group, err := readGroupCapture(directory, producer, checkpointID, memoryID); err != nil || group != nil {
+		return group, err
+	}
 	// A logical checkpoint name may be reused by later runs. Resolve new
 	// objects using the complete producer identity rather than choosing latest.
 	var r *CaptureRecord

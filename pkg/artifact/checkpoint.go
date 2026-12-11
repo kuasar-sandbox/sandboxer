@@ -61,18 +61,20 @@ type Checkpoint struct {
 type CheckpointSource = ctl.CheckpointSource
 
 type checkpointKeep struct {
-	resolveLocation    func(string) (string, error)
-	p                  *Publisher
-	directory          string
-	files              map[string]bool
-	aliases            map[string]string // semantic alias -> current role's physical carrier basename
-	diffVersions       map[string]map[string]bool
-	memoryVisited      map[string]bool
-	memoryActive       map[string]bool
-	memoryVersions     map[memorycheckpoint.Reference]bool
-	sourceDirectories  map[string]bool
-	sourceDiffVersions map[string]map[string]map[string]bool
-	liveEntries        map[string]map[string]bool
+	groups, groupMembers, pendingDiffs map[string]bool
+	groupActive                        map[string]bool
+	resolveLocation                    func(string) (string, error)
+	p                                  *Publisher
+	directory                          string
+	files                              map[string]bool
+	aliases                            map[string]string // semantic alias -> current role's physical carrier basename
+	diffVersions                       map[string]map[string]bool
+	memoryVisited                      map[string]bool
+	memoryActive                       map[string]bool
+	memoryVersions                     map[memorycheckpoint.Reference]bool
+	sourceDirectories                  map[string]bool
+	sourceDiffVersions                 map[string]map[string]map[string]bool
+	liveEntries                        map[string]map[string]bool
 }
 
 // mergeFilesAndLive preserves authenticated carrier roots across a GC replan.
@@ -261,6 +263,9 @@ func (k *checkpointKeep) plan(ctx context.Context, c Checkpoint) (retErr error) 
 			k.sourceDirectories = map[string]bool{}
 		}
 		k.sourceDirectories[sourceDir] = true
+		if err := k.retainGroup(ctx, sourceDir, c.SandboxID, root.Checkpoint); err != nil {
+			return err
+		}
 		if k.sourceDiffVersions == nil {
 			k.sourceDiffVersions = map[string]map[string]map[string]bool{}
 		}
@@ -506,6 +511,15 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 	var currentOwner *diffstore.DirectoryOwner
 	if _, err := os.Stat(filepath.Join(dir, "diffs")); err == nil {
 		owner, err := diffstore.LockDirectory(dir)
+		if errors.Is(err, diffstore.ErrBusy) {
+			pending, proofErr := k.pendingCaptureHolder(ctx, dir, c.SandboxID)
+			if proofErr != nil {
+				return proofErr
+			}
+			if pending {
+				return ErrCheckpointMemoryReadersBusy
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -608,7 +622,10 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 			}
 		}
 	}
-	if err := cleanupDiffVersionSet(ctx, dir, k.diffVersions, active); err != nil {
+	if err := cleanupMemoryVersions(ctx, dir); err != nil {
+		return err
+	}
+	if err := cleanupDiffVersionSet(ctx, dir, k.diffVersions, active, k.pendingDiffs); err != nil {
 		return err
 	}
 	if err := unix.Flock(memoryLockFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {

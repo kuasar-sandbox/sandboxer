@@ -21,7 +21,7 @@ type CheckpointManager interface {
 // Checkpoints reports the format's capability once; Single has no manager.
 // The returned manager shares the Disk's lifetime and must not outlive it.
 func (c *Disk) Checkpoints() (CheckpointManager, bool) {
-	if c.versions == nil {
+	if !c.checkpointCapable() {
 		return nil, false
 	}
 	return c, true

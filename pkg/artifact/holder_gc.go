@@ -84,13 +84,13 @@ func planHolderDeletion(directory string, k *checkpointKeep) ([]holderDeletion, 
 			if record.Deleted {
 				continue
 			}
-			keep := k.liveEntries[dir][record.ID]
+			keep := k.liveEntries[dir][record.ID] || k.groupMembers[dir+"#"+record.ID]
 			if record.Origin.Kind == "memfd" {
 				capture, err := memorycheckpoint.ProjectObject(record)
 				if err != nil {
 					return nil, false, err
 				}
-				keep = k.memoryVersions[memorycheckpoint.Reference{CheckpointID: capture.CheckpointID, MemoryID: capture.MemoryID}]
+				keep = keep || k.memoryVersions[memorycheckpoint.Reference{CheckpointID: capture.CheckpointID, MemoryID: capture.MemoryID}]
 			}
 			if keep {
 				continue

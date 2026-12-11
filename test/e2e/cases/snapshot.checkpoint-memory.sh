@@ -80,6 +80,8 @@ from holder_records import capture, captures, read_capture, alive, wait_complete
 import json, os, pathlib, signal, sys
 for path in pathlib.Path(sys.argv[1]).glob('*/checkpoint/.holder/*.json'):
     try:
+        if json.loads(path.read_text()).get('origin', {}).get('kind') != 'memfd':
+            continue
         r = read_capture(path)
         if r['producer']['sandbox_id'] != sys.argv[2]:
             continue
@@ -302,7 +304,7 @@ def identity():
     parts=pathlib.Path(f"/proc/{holder['pid']}/stat").read_text().rsplit(')',1)[1].split()
     assert parts[0]!='Z' and int(parts[19])==holder['start_time'],holder
 deadline=time.monotonic()+30
-while not any('holder object ' in line and 'no space left on device' in line for line in log.read_text().splitlines()):
+while r['checkpoint_id']=='first' and not ('holder object '+r['memory_id'] in log.read_text() and 'no space left on device' in log.read_text()):
     identity()
     assert time.monotonic()<deadline,'holder did not encounter the injected ENOSPC'
     time.sleep(.02)
@@ -312,14 +314,12 @@ limit=1024*1024
 assert old[0]==resource.RLIM_INFINITY or old[0]>limit,old
 resource.prlimit(holder['pid'],resource.RLIMIT_FSIZE,(limit,old[1]))
 proof.write_text(json.dumps({'holder':holder,'previous':old,'soft_limit':limit}))
-# An already open large partial file is discarded after the failed write.
-# Observe reclaimed capacity before the next producer can publish metadata.
-import os
-while os.statvfs(root).f_bavail*os.statvfs(root).f_frsize<32*1024*1024:
-    identity()
-    assert time.monotonic()<deadline,'holder did not free the failed partial payload'
-    time.sleep(.02)
-print('retired holder payload bounded after real ENOSPC:',r['checkpoint_id'],flush=True)
+# A versioned DIFF preserves partial progress across retries. Give metadata
+# room after the real ENOSPC; the exact holder remains unable to extend its DIFF.
+# The second holder waits for its predecessor before taking the shared writer.
+import subprocess
+subprocess.run(['mount','-o','remount,size=512m',str(root)],check=True)
+print('retired holder output bounded:',r['checkpoint_id'],flush=True)
 PY_PAYLOAD_LIMIT
 }
 release_payload_failure() {
@@ -462,7 +462,15 @@ for checkpoint,mode in zip(('first','third'),sys.argv[2:4]):
     r=records[checkpoint]
     assert r['runtime_retired'] and r['file_ready'] and not r.get('deleted'),r
     assert r['holder'] is None and r['provider']['ref']==r['payload_ref'],r
-    ref=r['payload_ref'];assert ref.startswith('file://'),ref
+    ref=r['payload_ref']
+    if r['memory_version']:
+        v=r['memory_version']
+        assert ref == '@kuasar.memory.'+r['memory_id'],r
+        path=root/'memory'/'diffs'/(v['diff_id']+'.diff')
+        assert path.read_bytes()[:10] == b'\x89KDXTS1\n\x00\x04',path
+        assert r['versions'] == [{'path':'memory/diffs/'+v['diff_id']+'.diff','diff_id':v['diff_id'],'checkpoint_id':checkpoint}],r
+        continue
+    assert ref.startswith('file://'),ref
     name=ref[7:].split('@',1)[0];path=pathlib.Path(name)
     assert not path.is_absolute() and '..' not in path.parts and path.parts[0]=='.holder',ref
     assert (root/path).resolve().is_relative_to(root.resolve()) and (root/path).is_file(),ref

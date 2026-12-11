@@ -15,8 +15,8 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
-func TestCheckpointWorkingSetRefLimitBeforeHolderPreparation(t *testing.T) {
-	opts := checkpointMemoryRefLimitOptions(t, 1, snapshot.MaxMemoryFromRefs)
+func TestCheckpointRefLimitBeforeHolderPreparation(t *testing.T) {
+	opts := checkpointMemoryRefLimitOptions(t, 1, snapshot.MaxMemoryFromRefs+1)
 	opts.EnableCheckpoint = true
 	opts.runtime = &Runtime{}
 	working := false
@@ -36,7 +36,7 @@ func TestCheckpointWorkingSetRefLimitBeforeHolderPreparation(t *testing.T) {
 	}()
 	save, err := prepareCheckpointMemorySave(context.Background(), req, opts, nil, runDir)
 	if save != nil || err == nil || !strings.Contains(err.Error(), "from_refs exceeds 64 entries") {
-		t.Fatalf("working-set history overflow was not rejected: save=%v err=%v", save, err)
+		t.Fatalf("external reference overflow was not rejected: save=%v err=%v", save, err)
 	}
 	after, err := os.ReadDir(opts.checkpointDir)
 	if err != nil {

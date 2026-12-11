@@ -31,6 +31,10 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 	if err != nil {
 		return holder.Task{}, err
 	}
+	record, err = s.recoverMemoryVersion(directory, object, record)
+	if err != nil {
+		return holder.Task{}, err
+	}
 	if !record.Complete {
 		if err = memorycheckpoint.ValidateInherited(file, object); err != nil {
 			return holder.Task{}, err
@@ -55,7 +59,7 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 		}
 		return s.OpenFileWithLocations(ctx, path, ref, nil)
 	}
-	task := holder.Task{Record: record, Local: func(ctx context.Context, r holder.Record) (fetch.Stream, error) { return open(ctx, r.LocalRef) }, Cleanup: store.CleanupOwned}
+	task := holder.Task{Record: record, Local: s.projectedMemoryLocal(directory, object.Descriptor, open), Cleanup: store.CleanupOwned}
 	task.Prepare = func(ctx context.Context) (fetch.Stream, holder.Metadata, error) {
 		view, err := memorycheckpoint.ReadObjectMap(ctx, object.Descriptor, open)
 		if err != nil {
@@ -68,6 +72,19 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 		return &frozenHolderStream{Source: source, file: file}, *record.Metadata, nil
 	}
 	task.Save = func(ctx context.Context, source sparse.Source, r holder.Record) (holder.Completion, fetch.Stream, error) {
+		if object.Versioned {
+			done, err := s.saveMemoryVersion(ctx, directory, object, source, r, open)
+			if err != nil {
+				return done, nil, err
+			}
+			latest, err := store.Read(r.ID)
+			if err != nil {
+				return done, nil, err
+			}
+			latest.Complete, latest.LocalRef, latest.Evidence = true, done.Ref, done.Evidence
+			local, err := task.Local(ctx, latest)
+			return done, local, err
+		}
 		workspace, err := store.Workspace(r.ID, owner)
 		if err != nil {
 			return holder.Completion{}, nil, err

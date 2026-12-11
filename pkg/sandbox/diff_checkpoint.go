@@ -18,8 +18,12 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
-type CheckpointDiskBinding struct{ DiffID, BaseID, Path string }
+type CheckpointDiskBinding struct {
+	DiffID, BaseID, Path string
+	Follower             *CheckpointFollower
+}
 type CheckpointDiskPlan struct {
+	Follower  *CheckpointFollower
 	Ordinary  bool
 	Directory string
 	Disks     []CheckpointDiskBinding
@@ -163,8 +167,16 @@ func prepareNamedCapture(req ctl.Request, opts RunOptions, disks []SnapDiskRef) 
 	}
 	// The capture gate already fences the owner. Include historical writers
 	// and retained RAM, not just the currently attached disk set.
-	if opts.runtime != nil && opts.runtime.checkpointMaintenance != nil {
-		err := opts.runtime.checkpointMaintenance.ListCheckpoints(context.Background(), func(_ string, ids []string) error {
+	var maintenance *diffstore.DirectoryMaintenance
+	if opts.runtime != nil {
+		maintenance = opts.runtime.checkpointMaintenance
+		if h := opts.runtime.diskSnapshot; h != nil && h.checkpointOwnershipReady != nil {
+			// Capture admission has already joined initialization.
+			maintenance = h.checkpointMaintenance
+		}
+	}
+	if maintenance != nil {
+		err := maintenance.ListCheckpoints(context.Background(), func(_ string, ids []string) error {
 			for _, id := range ids {
 				if id == req.CheckpointID {
 					return errors.New("checkpoint ID already exists in this owner")
@@ -250,6 +262,9 @@ func (h *SnapshotHandler) startCheckpointMaintenance(ctx context.Context, owner 
 }
 
 func (h *SnapshotHandler) listCheckpoints(ctx context.Context) ([]artifact.DiffCheckpointRef, error) {
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
+		return nil, err
+	}
 	if !h.EnableCheckpoint {
 		return nil, ctl.ErrCheckpointUnsupported
 	}
@@ -290,6 +305,9 @@ func (h *SnapshotHandler) listCheckpoints(ctx context.Context) ([]artifact.DiffC
 }
 
 func (h *SnapshotHandler) deleteDiskCheckpointVersions(ctx context.Context, refs []ctl.DiffCheckpointRef) error {
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
+		return err
+	}
 	if !h.EnableCheckpoint {
 		return ctl.ErrCheckpointUnsupported
 	}

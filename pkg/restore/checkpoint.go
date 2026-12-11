@@ -47,6 +47,17 @@ func prepareRestoreCheckpoint(ctx context.Context, opts Options, source *openedS
 		closes = append(closes, pins.Close)
 	}
 	directory := filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint")
+	if opts.EnableCheckpoint {
+		opts.checkpointFollower, opts.checkpointReopen, err = sandbox.PrepareCheckpointFollower(ctx, storage, pins, directory, opts.SandboxID, opts.CurrentRun, source.Root.Portable)
+		if err != nil {
+			return opts, source, release, err
+		}
+		if opts.checkpointFollower != nil {
+			closes = append(closes, opts.checkpointFollower.Close)
+			opts.checkpointReleaseSources = pins.Close
+			return opts, source, release, nil
+		}
+	}
 	if opts.EnableCheckpoint || opts.CurrentRun != nil {
 		owner, err := diffstore.LockDirectory(directory)
 		if err != nil {

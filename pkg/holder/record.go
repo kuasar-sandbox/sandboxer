@@ -47,16 +47,17 @@ type Record struct {
 	// Workspace is exclusive to this task; Owned contains other exact local
 	// paths reserved before the writer creates/installs an output. Shared
 	// blobs are retained through ordinary artifact references and GC instead.
-	Workspace string   `json:"workspace,omitempty"`
-	Owned     []string `json:"owned,omitempty"`
-	Error     string   `json:"error,omitempty"`
+	Workspace string          `json:"workspace,omitempty"`
+	Owned     []string        `json:"owned,omitempty"`
+	Versions  []VersionOutput `json:"versions,omitempty"`
+	Error     string          `json:"error,omitempty"`
 }
 
 func (r Record) validate() error {
 	if r.Version != Version || r.ID == "" || !resource.ValidClientID(r.Owner) || r.Origin.Ref == "" {
 		return ErrProtocol
 	}
-	if r.Origin.Kind != "memfd" && r.Origin.Kind != "live" {
+	if r.Origin.Kind != "memfd" && r.Origin.Kind != "live" && r.Origin.Kind != "checkpoint" && r.Origin.Kind != "disk" {
 		return ErrProtocol
 	}
 	if r.Origin.Kind == "live" && r.Origin.Binding == "" {
@@ -78,6 +79,11 @@ func (r Record) validate() error {
 			return ErrProtocol
 		}
 		if err := r.Provider.Peer.Validate(); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Versions {
+		if err := v.validate(); err != nil {
 			return err
 		}
 	}
@@ -236,6 +242,7 @@ func (s *Store) Update(id, owner string, change func(*Record) error) error {
 		}
 		complete, localRef := r.Complete, r.LocalRef
 		retired := r.ExecutionRetired
+		versions := append([]VersionOutput(nil), r.Versions...)
 		evidence := append(json.RawMessage(nil), r.Evidence...)
 		if err = change(&r); err != nil {
 			return err
@@ -245,6 +252,14 @@ func (s *Store) Update(id, owner string, change func(*Record) error) error {
 		}
 		if r.Deleting || r.Deleted || retired && !r.ExecutionRetired || metadata != nil && (r.Metadata == nil || *metadata != *r.Metadata) || complete && (!r.Complete || r.LocalRef != localRef || !bytes.Equal(r.Evidence, evidence)) {
 			return ErrConflict
+		}
+		if len(r.Versions) < len(versions) || complete && len(r.Versions) != len(versions) {
+			return ErrConflict
+		}
+		for i, v := range versions {
+			if r.Versions[i] != v {
+				return ErrConflict
+			}
 		}
 		next, err := json.Marshal(r)
 		if err != nil {
@@ -458,7 +473,19 @@ func (s *Store) Commit(id, owner string, done Completion) error {
 // MarkDeleting is invoked while the existing source/retained-graph admission
 // fence is held. referenced is the complete graph result, not a process count.
 // The caller releases that outer fence before cancellation, RPC or file I/O.
+func (s *Store) PinOpening() (io.Closer, error) {
+	return lockFile(filepath.Join(s.records, "opening.lock"), unix.LOCK_SH)
+}
+
 func (s *Store) MarkDeleting(id string, referenced bool) error {
+	opening, err := lockFile(filepath.Join(s.records, "opening.lock"), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return ErrInUse
+	}
+	if err != nil {
+		return err
+	}
+	defer opening.Close()
 	return s.gate(func() error {
 		r, err := s.Read(id)
 		if err != nil {
@@ -516,6 +543,7 @@ func (s *Store) FinishDelete(id, owner string, cleanup func(Record) error) error
 		latest.Complete = false
 		latest.Evidence = nil
 		latest.Owned = nil
+		latest.Versions = nil
 		latest.Workspace = ""
 		latest.Error = ""
 		return s.write(latest)
@@ -569,6 +597,9 @@ func (s *Store) Workspace(id, owner string) (string, error) {
 }
 
 func (s *Store) CleanupOwned(r Record) error {
+	if err := s.cleanupVersions(r); err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(s.Directory)
 	if err != nil {
 		return err

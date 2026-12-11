@@ -1,0 +1,309 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
+	"golang.org/x/sys/unix"
+)
+
+type versionFixture struct {
+	storage   *ProcessStorage
+	directory string
+	records   *holder.Store
+}
+
+func newVersionFixture(t *testing.T) *versionFixture {
+	t.Helper()
+	s, err := NewProcessStorageWithLocalAccess(nil, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	dir := t.TempDir()
+	records, err := holder.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &versionFixture{s, dir, records}
+}
+
+func (f *versionFixture) capture(t *testing.T, id, parent string, data string, materialized, dirty, released byte) (string, holder.Record) {
+	t.Helper()
+	return f.captureMap(t, id, parent, data, &memory.CaptureView{Size: 4 * 4096, Materialized: []byte{materialized}, Dirty: []byte{dirty}, Released: []byte{released}})
+}
+func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits *memory.CaptureView) (string, holder.Record) {
+	t.Helper()
+	ctx := context.Background()
+	owner, err := resource.NewClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := memory.Create("version-test", int64(bits.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	page := make([]byte, 4096)
+	for i := range data {
+		for j := range page {
+			page[j] = data[i]
+		}
+		copy(mem.Bytes()[i*4096:], page)
+	}
+	fd, err := memorycheckpoint.ReadOnlyMemfd(mem.FD())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	encoded, err := memorycheckpoint.EncodeMap(bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := snapshot.NewFileSink(f.directory, owner, nil, false, nil)
+	defer sink.Close()
+	mref, _, err := sink.AbsorbImageSource(ctx, sparse.Dense(bytes.NewReader(encoded), uint64(len(encoded))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := memorycheckpoint.Descriptor{Version: 1, MemoryID: "memory-" + id, CheckpointID: id, Size: bits.Size, MapRef: mref}
+	if parent != "" {
+		d.Parents = []string{parent}
+	}
+	e := "manifest://" + strings.Repeat("a", 64)
+	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: e})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := sink.AbsorbSnapshot(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = memorycheckpoint.CommitVersionedManagedObject(f.directory, owner, d, fd, ref, e, "", "", nil, memorycheckpoint.CaptureIdentity{}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.storage.HolderMemoryTask(f.directory, owner, d.MemoryID, "local", fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, _, err := task.Prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, local, err := task.Save(ctx, top, task.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local != nil {
+		local.Close()
+	}
+	if err = f.records.Commit(d.MemoryID, owner, done); err != nil {
+		t.Fatal(err)
+	}
+	if err = top.Close(); err != nil {
+		t.Fatal(err)
+	}
+	record, err := f.records.Read(d.MemoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref, record
+}
+
+func (f *versionFixture) open(t *testing.T, ref string) *snapshotfile.Root {
+	t.Helper()
+	r, err := manifest.ParseRef(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := manifest.RefLocations(nil).ResolveFile(r, f.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := f.storage.OpenFile(context.Background(), p, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := f.storage.OpenSnapshot(context.Background(), stream, SnapshotOpenOptions{LocalDirectory: f.directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestMemoryVersionCumulativeHolesAndZeroSurviveParentDeletion(t *testing.T) {
+	f := newVersionFixture(t)
+	c1, r1 := f.capture(t, "C1", "", "abcd", 1, 1, 2)
+	c2, r2 := f.capture(t, "C2", c1, "zzzz", 0, 4, 0)
+	v1, err := memorycheckpoint.ReadVersion(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := memorycheckpoint.ReadVersion(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1.DiffID != v2.DiffID || v2.Generation <= v1.Generation {
+		t.Fatalf("not continued: %+v %+v", v1, v2)
+	}
+	if err = f.records.MarkDeleting(r1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.records.ExecuteDeletion(context.Background(), r1.ID); err != nil {
+		t.Fatal(err)
+	}
+	root := f.open(t, c2)
+	defer root.Close()
+	if root.LocalCheckpoint.History != nil || root.LocalCheckpoint.HistoryFull != nil {
+		t.Fatal("completed version retained absorbed history")
+	}
+	for i, kind := range []sparse.RunKind{sparse.Data, sparse.Zero, sparse.Hole, sparse.Hole} {
+		run, err := root.Memory.RunAt(uint64(i*4096), 4096)
+		if err != nil || run.Kind() != kind {
+			t.Fatalf("page %d: %v %v", i, run, err)
+		}
+	}
+	p := make([]byte, 4096)
+	if _, err = root.Memory.ReadAt(context.Background(), p, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(p, bytes.Repeat([]byte{'a'}, 4096)) {
+		t.Fatal("all-Hole successor lost inherited bytes")
+	}
+	if _, err = os.Stat(filepath.Join(f.directory, v2.Output().Path)); err != nil {
+		t.Fatal("parent deletion removed shared DIFF:", err)
+	}
+}
+
+func TestMemoryVersionBranchKeepsOriginalFixedContents(t *testing.T) {
+	f := newVersionFixture(t)
+	c1, r1 := f.capture(t, "C1", "", "abcd", 1, 1, 2)
+	c2, r2 := f.capture(t, "C2", c1, "xyzw", 1, 1, 0)
+	branch, rb := f.capture(t, "branch", c1, "pqrs", 4, 4, 0)
+	v1, _ := memorycheckpoint.ReadVersion(r1)
+	v2, _ := memorycheckpoint.ReadVersion(r2)
+	vb, _ := memorycheckpoint.ReadVersion(rb)
+	if v1.DiffID != v2.DiffID || vb.DiffID == v2.DiffID {
+		t.Fatalf("incorrect branching: %v %v %v", v1, v2, vb)
+	}
+	for _, test := range []struct {
+		ref   string
+		page  int
+		value byte
+	}{{c1, 0, 'a'}, {c2, 0, 'x'}, {branch, 0, 'a'}, {branch, 2, 'r'}} {
+		t.Run(fmt.Sprintf("%c/%d", test.value, test.page), func(t *testing.T) {
+			root := f.open(t, test.ref)
+			defer root.Close()
+			p := make([]byte, 4096)
+			if _, err := root.Memory.ReadAt(context.Background(), p, uint64(test.page*4096)); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(p, bytes.Repeat([]byte{test.value}, 4096)) {
+				t.Fatalf("wrong fixed value: %x", p[:8])
+			}
+		})
+	}
+}
+
+func TestMemoryVersionRepeatedOverwriteReclaimsSharedBlocks(t *testing.T) {
+	f := newVersionFixture(t)
+	size := uint64(8 << 20)
+	if os.Getenv("CHECKPOINT_MEMORY_STRESS") == "1" {
+		size = 8 << 30
+	}
+	const changed = 8 << 20
+	materialized := make([]byte, size/(4096*8))
+	for i := uint64(0); i < changed/(4096*8); i++ {
+		materialized[i] = 255
+	}
+	bits := &memory.CaptureView{Size: size, Materialized: materialized, Dirty: materialized, Released: make([]byte, len(materialized))}
+	var previous holder.Record
+	var parent string
+	var firstAllocation int64
+	var sharedPath string
+	var pinned *diffstore.View
+	for generation := 0; generation < 10; generation++ {
+		ref, record := f.captureMap(t, fmt.Sprintf("round-%d", generation), parent, strings.Repeat(string(rune('a'+generation)), changed/4096), bits)
+		version, err := memorycheckpoint.ReadVersion(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextPath := filepath.Join(f.directory, version.Output().Path)
+		if sharedPath != "" && sharedPath != nextPath {
+			t.Fatal("linear history split shared root")
+		}
+		sharedPath = nextPath
+		if generation == 0 {
+			pinned, err = f.storage.openMemoryVersion(context.Background(), f.directory, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pinned.Close()
+		}
+		if previous.ID != "" {
+			if err = f.records.MarkDeleting(previous.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.records.ExecuteDeletion(context.Background(), previous.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if generation == 2 {
+			if err = pinned.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = cleanupMemoryVersions(context.Background(), f.directory); err != nil {
+			t.Fatal(err)
+		}
+		var stat unix.Stat_t
+		if err = unix.Stat(sharedPath, &stat); err != nil {
+			t.Fatal(err)
+		}
+		allocation := stat.Blocks * 512
+		t.Logf("capacity=%d generation=%d allocated=%d", size, generation+1, allocation)
+		if generation == 2 {
+			firstAllocation = allocation
+		}
+		if generation > 2 && allocation > firstAllocation+changed {
+			t.Fatalf("allocation grew with overwritten generations: %d -> %d", firstAllocation, allocation)
+		}
+		opened := f.open(t, ref)
+		p := make([]byte, 1)
+		if _, err = opened.Memory.ReadAt(context.Background(), p, 0); err != nil || p[0] != byte('a'+generation) {
+			t.Fatal("latest generation mismatch", err)
+		}
+		opened.Close()
+		previous, parent = record, ref
+	}
+	if err := f.records.MarkDeleting(previous.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.records.ExecuteDeletion(context.Background(), previous.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupMemoryVersions(context.Background(), f.directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sharedPath); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced final root was not retired: %v", err)
+	}
+}

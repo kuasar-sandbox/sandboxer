@@ -328,6 +328,10 @@ func liveSourceIdentity(source sparse.Source) liveIdentity {
 }
 
 func liveDiffIdentity(generation, checkpoint string, view *diffstore.View) liveIdentity {
+	if view != nil && view.FrozenCaptureGeneration() != "" && view.FrozenCaptureGeneration() == generation {
+		info := view.Info()
+		return liveIdentity{CheckpointID: checkpoint, Anchor: fmt.Sprintf("checkpoint/%s/%s/%s", generation, info.DiffID, info.BaseID)}
+	}
 	if generation == "" || view == nil || view.FrozenGeneration() == 0 {
 		return liveIdentity{}
 	}

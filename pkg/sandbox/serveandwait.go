@@ -228,6 +228,8 @@ type DiskArg struct {
 // upper-only logical view; Size supports predictable preflight checks without
 // constructing that view, and DiffPath remains for diagnostics and cleanup.
 type SnapDiskRef struct {
+	WaitOwnership     func(context.Context) error
+	FreezeCheckpoint  func(context.Context) (*diffstore.FrozenDisk, error)
 	Slot              bool
 	DiffID            string
 	Checkpoint        func(context.Context, string) error
@@ -826,7 +828,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// Runtime cleanup covers Launch and initialization failures. Restore closes
 	// this borrower before its outer disk and directory-owner closers.
 	if p.owner == nil || p.EnableCheckpoint {
-		defer func() { retErr = errors.Join(retErr, snapHandler.checkpointMaintenance.Close()) }()
+		defer func() { retErr = errors.Join(retErr, snapHandler.closeCheckpointMaintenance()) }()
 	}
 	var checkpointOwner ctl.CheckpointOwner
 	var checkpointOwnerMu sync.RWMutex
@@ -1120,10 +1122,14 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			}
 			// Publish launch only after every backend and its capture provenance exists.
 			if enabled {
-				if err := snapHandler.startCheckpointMaintenance(backendCtx, r.checkpointOwner); err != nil {
+				if f := r.spec.checkpointPlan.Following(); f != nil {
+					snapHandler.initializeFollowingMaintenance(backendCtx, f, publishCheckpointOwner)
+				} else if err := snapHandler.startCheckpointMaintenance(backendCtx, r.checkpointOwner); err != nil {
 					return err
 				}
-				r.checkpointMaintenance = snapHandler.checkpointMaintenance
+				if r.spec.checkpointPlan.Following() == nil {
+					r.checkpointMaintenance = snapHandler.checkpointMaintenance
+				}
 				if err := publishCheckpointOwner(); err != nil {
 					return err
 				}
@@ -1139,7 +1145,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		return -1, fmt.Errorf("ctl.sock listen: %w", err)
 	}
 	if enabled && (p.owner == nil || p.EnableCheckpoint) {
-		if err := snapHandler.startCheckpointMaintenance(backendCtx, p.CheckpointOwner); err != nil {
+		if f := p.DiskPlan.Following(); f != nil {
+			snapHandler.initializeFollowingMaintenance(backendCtx, f, publishCheckpointOwner)
+		} else if err := snapHandler.startCheckpointMaintenance(backendCtx, p.CheckpointOwner); err != nil {
 			ctlSrv.Stop()
 			return -1, err
 		}

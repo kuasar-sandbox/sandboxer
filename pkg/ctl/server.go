@@ -343,9 +343,12 @@ func (s *Server) handle(conn *net.UnixConn) {
 		resp, err := s.ExportHandler(req)
 		if err != nil {
 			// A post-commit cleanup error still owns terminal teardown.
-			resp = Response{Type: TypeError, Code: captureErrorCode(err), Msg: err.Error(), AfterWrite: resp.AfterWrite}
+			resp = Response{Type: TypeError, Code: captureErrorCode(err), Msg: err.Error(), AfterWrite: resp.AfterWrite, BeforeWrite: resp.BeforeWrite}
 		} else {
 			resp.Type = TypeExportDone
+		}
+		if resp.BeforeWrite != nil {
+			s.detachResponse(conn)
 		}
 		writeResponse := func(w io.Writer, r Response) error { return WriteMessage(w, r) }
 

@@ -174,7 +174,12 @@ reset on capture success/failure. Zero remains opaque through local merge,
 tarstream, Bundle/ingest, publication and restore. No full-RAM materialization,
 new ZIP entry or cumulative dirty log is required. See the [capture layout implementation](../pkg/uffd/capture_layout.go).
 
-With cumulative CH logging, default `merge_ref=true` captures changes since
+New named memory checkpoints always merge eligible local history and ignore
+merge_ref=false. Checkpoint mode validates final capacity at 32 GiB, inclusive.
+See [whole-machine checkpoint holders](checkpoint-holder.md) for asynchronous
+availability, versioned history, ownership and collection.
+
+For ordinary snapshots with cumulative CH logging, default `merge_ref=true` captures changes since
 the instance's fixed runtime baseline B, then absorbs the eligible local history.
 `merge_ref=false` keeps the complete current working set plus necessary explicit
 Zero, and compacts eligible local history into a separate H. A single local parent

@@ -192,6 +192,7 @@ type Runtime struct {
 	checkpointCleanup                  func() error
 	checkpointOwner                    *diffstore.DirectoryOwner
 	checkpointMaintenance              *diffstore.DirectoryMaintenance
+	checkpointMaintenanceClose         func() error
 	listCheckpoints                    func(context.Context) ([]artifact.DiffCheckpointRef, error)
 	deleteCheckpoint                   func(context.Context, artifact.CheckpointRef, ctl.CheckpointSources) error
 	consoleTTY                         atomic.Bool
@@ -352,6 +353,9 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		return nil, err
 	}
 	spec.CheckpointMode = mode
+	if err := ValidateCheckpointCapacity(spec.config(), spec.EnableCheckpoint); err != nil {
+		return nil, err
+	}
 	if len(spec.LiveFrom) > 0 && !spec.EnableCheckpoint {
 		return nil, errors.New("Live sources require enable-checkpoint")
 	}
@@ -744,7 +748,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	}
 	if spec.legacyAccess == nil && (r.spec.EnableCheckpoint || (spec.SourceBinding != nil && spec.SourceBinding.Checkpoint != nil)) {
 		checkpointStorage := opaqueLaunchStorage(spec)
-		prepared, release, err := prepareColdCheckpoint(ctx, RunOptions{checkpointStorage: checkpointStorage, EnableCheckpoint: r.spec.EnableCheckpoint, CheckpointMode: r.spec.CheckpointMode, Cfg: cfg, PortableConfig: spec.PortableConfig, SourceBinding: spec.SourceBinding, ManifestCfg: launchManifestConfig(spec), Fetcher: launchFetcher(spec), BundleReader: spec.BundleReader, BundleFetcher: spec.BundleFetcher, RefLocations: spec.RefLocations, CustomerKeyFn: launchKey(spec), LocalCodec: launchCodec(spec), LocalRequired: launchRequired(spec), SandboxID: r.sandboxID, PathID: r.pathID, BaseRoot: r.spec.BaseRoot})
+		prepared, release, err := prepareColdCheckpoint(ctx, RunOptions{checkpointStorage: checkpointStorage, EnableCheckpoint: r.spec.EnableCheckpoint, CheckpointMode: r.spec.CheckpointMode, Cfg: cfg, PortableConfig: spec.PortableConfig, SourceBinding: spec.SourceBinding, ManifestCfg: launchManifestConfig(spec), Fetcher: launchFetcher(spec), BundleReader: spec.BundleReader, BundleFetcher: spec.BundleFetcher, RefLocations: spec.RefLocations, CustomerKeyFn: launchKey(spec), LocalCodec: launchCodec(spec), LocalRequired: launchRequired(spec), SandboxID: r.sandboxID, PathID: r.pathID, BaseRoot: r.spec.BaseRoot, CurrentRun: r.spec.CurrentRun})
 		if err != nil {
 			return fail(err)
 		}
@@ -835,7 +839,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	if r.spec.EnableCheckpoint || r.spec.CurrentRun != nil {
 		directory := filepath.Join(r.baseDir, "checkpoint")
 		r.checkpointOwner = r.spec.checkpointOwner
-		if r.checkpointOwner == nil {
+		if r.checkpointOwner == nil && r.spec.checkpointPlan.Following() == nil {
 			r.checkpointOwner, err = diffstore.LockDirectory(directory)
 		}
 		if err != nil {
@@ -1024,7 +1028,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			if writer == "" && !r.spec.EnableCheckpoint {
 				writer = DefaultDiskDiffURI(r.baseDir, r.sandboxID, fmt.Sprintf("disk%d", index-1))
 			}
-			base, _, diffTemplate, e = openColdDiskSource(readCtx, *pure, writer, r.diskStorage, spec.RefLocations, opts...)
+			base, _, diffTemplate, e = openColdPlannedSource(readCtx, *pure, writer, r.diskStorage, spec.RefLocations, r.spec.checkpointPlan, index, opts...)
 			if e != nil {
 				return DiskBackend{}, e
 			}
@@ -1092,7 +1096,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if launchCodec(spec) != nil {
 			opts = append(opts, diffstore.WithDiffEncryption(diffKey, launchRequired(spec)))
 		}
-		cow, err := diffstore.OpenDisk(diffPath, base, init, opts...)
+		cow, err := r.spec.checkpointPlan.OpenDisk(readCtx, diffPath, base, init, opts...)
 		if err != nil {
 			return DiskBackend{}, err
 		}
@@ -1144,6 +1148,9 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if err := r.diskStorage.SealCurrentDisks(r.checkpointOwner, *r.spec.CurrentRun); err != nil {
 			return fail(err)
 		}
+	}
+	if f := r.spec.checkpointPlan.Following(); f != nil {
+		f.Start()
 	}
 	// Every root/data writer now belongs to Runtime and can serve its active
 	// DIFF independently. Release only preparation readers, before advertising
@@ -1463,6 +1470,13 @@ func (r *Runtime) cleanupResources() (retErr error) {
 		// Startup retries still need the source, storage and exact Runtime
 		// account. Cleanup may proceed only after the Holder owns the source.
 		<-committed.ownershipDone
+	}
+	retErr = errors.Join(retErr, r.releaseCheckpointProducer())
+	if f := r.spec.checkpointPlan.Following(); f != nil {
+		f.Stop()
+	}
+	if r.checkpointMaintenanceClose != nil {
+		retErr = errors.Join(retErr, r.checkpointMaintenanceClose())
 	}
 	retErr = errors.Join(retErr, r.checkpointMaintenance.Close())
 	if r.stopSignals != nil {
