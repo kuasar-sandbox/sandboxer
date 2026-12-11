@@ -98,7 +98,7 @@ func TestMUXLink_SetReplacesWithoutCleanup(t *testing.T) {
 	_ = sessA.Close()
 }
 
-func TestMUXLinkReattachRetriesAmbiguousAckOnce(t *testing.T) {
+func TestMUXLinkReattachRetriesAmbiguousAckUntilRecovered(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "vsock.sock")
 	var requests atomic.Uint32
 	proxy := newFakeCHProxy(t, base, func(conn net.Conn) {
@@ -111,8 +111,8 @@ func TestMUXLinkReattachRetriesAmbiguousAckOnce(t *testing.T) {
 			t.Errorf("request type = %q", request.Type)
 			return
 		}
-		if attempt == 1 {
-			return // ambiguous: guest consumed attach but the ACK connection closed.
+		if attempt <= 3 {
+			return // guest consumed attach but the ACK connection closed.
 		}
 		_ = proto.WriteMessage(conn, &proto.Message{
 			Type: proto.TypeAttachAck, Epoch: request.Epoch, Stdio: &proto.StdioSpec{},
@@ -125,7 +125,53 @@ func TestMUXLinkReattachRetriesAmbiguousAckOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	link.Teardown()
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("attach requests = %d, want 2", got)
+	if got := requests.Load(); got != 4 {
+		t.Fatalf("attach requests = %d, want 4", got)
+	}
+}
+
+func TestMUXLinkReattachStopsWhenContextExpires(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "vsock.sock")
+	var requests atomic.Uint32
+	proxy := newFakeCHProxy(t, base, func(conn net.Conn) {
+		if _, err := proto.ReadMessage(conn); err == nil {
+			requests.Add(1)
+			// Close without an ACK to model an ambiguous post-dispatch failure.
+		}
+	})
+	defer proxy.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	var link MUXLink
+	err := link.Reattach(ctx, &HostClient{BasePath: base}, stdio.Mode{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Reattach error = %v, want context deadline exceeded", err)
+	}
+	if got := requests.Load(); got < 2 || got > 4 {
+		t.Fatalf("attach requests = %d, want 2..4 with backoff", got)
+	}
+}
+
+func TestMUXLinkReattachDoesNotRetryProtocolRejection(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "vsock.sock")
+	var requests atomic.Uint32
+	proxy := newFakeCHProxy(t, base, func(conn net.Conn) {
+		request, err := proto.ReadMessage(conn)
+		if err != nil {
+			return
+		}
+		requests.Add(1)
+		_ = proto.WriteMessage(conn, &proto.Message{Type: proto.TypeError, Msg: "attach rejected"})
+	})
+	defer proxy.close()
+
+	var link MUXLink
+	err := link.Reattach(context.Background(), &HostClient{BasePath: base}, stdio.Mode{})
+	if err == nil {
+		t.Fatal("Reattach unexpectedly accepted protocol rejection")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("attach requests = %d, want 1", got)
 	}
 }
