@@ -3,6 +3,7 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 )
 
@@ -131,21 +133,63 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			if err := reopened.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "bundle" {
-				withoutInputs := opts
-				withoutInputs.Inputs = nil
-				o, err := storage.NewLiveOwner(ctx, withoutInputs)
+			// Exercise completed v2 records through both writable and read-only
+			// owners. Constraints remain part of the durable service identity.
+			if reopened.record.Version != 2 || len(reopened.record.Entries) != 1 {
+				t.Fatalf("expected one v2 completion: %+v", reopened.record)
+			}
+			for _, entry := range reopened.record.Entries {
+				if entry.Legacy || entry.Received == nil || entry.Input != ref.String() {
+					t.Fatalf("expected unconstrained v2 completion: %+v", entry)
+				}
+				if mode == "bundle" && entry.Received.Digest != "" {
+					t.Fatal("unconstrained Bundle unexpectedly has digest evidence")
+				}
+			}
+			withoutInputs := opts
+			withoutInputs.Inputs = nil
+			offline, err := storage.NewLiveOwner(ctx, withoutInputs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer offline.Close()
+			readOnly, err := storage.OpenLiveCheckpoint(ctx, opts.Directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readOnly.Close()
+			for _, access := range []struct {
+				name  string
+				owner *LiveOwner
+			}{{"offline", offline}, {"read-only", readOnly}} {
+				for _, scheme := range []string{"digest", "hmac"} {
+					t.Run(access.name+"/"+scheme, func(t *testing.T) {
+						constrained := ref
+						constrained.DigestScheme = scheme
+						constrained.Digest = strings.Repeat("a", 64)
+						stream, _, err := access.owner.Open(ctx, constrained, "")
+						if stream != nil {
+							stream.Close()
+							t.Fatal("mismatched constraint returned a readable stream")
+						}
+						if !errors.Is(err, holder.ErrConflict) {
+							t.Fatalf("mismatched constraint: got %v, want ErrConflict", err)
+						}
+					})
+				}
+				// Rejection must leave the original completion usable.
+				stream, _, err := access.owner.Open(ctx, ref, "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				constrained := ref
-				constrained.DigestScheme = "digest"
-				constrained.Digest = strings.Repeat("a", 64)
-				if stream, _, err := o.Open(ctx, constrained, ""); err == nil {
-					stream.Close()
-					t.Fatal("missing digest evidence was silently filled")
+				if _, err := stream.ReadAt(ctx, b[:], 0); err != nil || !bytes.Equal(b[:], payload[:32]) {
+					t.Fatalf("original completion after rejected constraints: %x %v", b, err)
 				}
-				o.Close()
+				stream.Close()
+				access.owner.Close()
+			}
+			if connections.Load() != 1 || opens.Load() != 1 {
+				t.Fatalf("constraint checks contacted upstream: connections=%d opens=%d", connections.Load(), opens.Load())
 			}
 			// A missing committed carrier is an explicit error, never a redownload.
 			for _, e := range reopened.record.Entries {
