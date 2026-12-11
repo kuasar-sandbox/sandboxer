@@ -217,3 +217,16 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 		t.Fatal("old checkpoint changed after takeover", err)
 	}
 }
+
+func TestCheckpointFollowerNewDestinationUsesMaterialization(t *testing.T) {
+	source := t.TempDir()
+	destination := filepath.Join(t.TempDir(), "new-sandbox", "checkpoint")
+	pins := &artifact.PinnedDiffCheckpoints{Directory: source, Group: &checkpoint.Manifest{}}
+	follower, ids, err := PrepareCheckpointFollower(context.Background(), nil, pins, destination, "sid", nil, nil)
+	if err != nil || follower != nil || ids != nil {
+		t.Fatalf("new directory inherited source writer: %v %v %v", follower, ids, err)
+	}
+	if _, err := os.Lstat(filepath.Dir(destination)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preflight created a target directory: %v", err)
+	}
+}

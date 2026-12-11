@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -44,6 +45,11 @@ func PrepareCheckpointFollower(ctx context.Context, storage *artifact.ProcessSto
 		return nil, nil, nil
 	}
 	physical, err := filepath.EvalSymlinks(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		// A fresh destination has no active writer to inherit. Ordinary
+		// cross-directory materialization creates it after source validation.
+		return nil, nil, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}
