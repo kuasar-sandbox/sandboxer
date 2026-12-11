@@ -432,3 +432,49 @@ func TestDisconnectedFDReplacedWithSameBindingAndUnreadRange(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCheckpointLiveAccessPlainDirectory(t *testing.T) {
+	storage := new(ProcessStorage)
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"private", 0700},
+		{"group-writable", 0775},
+		{"read-only", 0555},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			view, closer, err := storage.OpenCheckpointLiveAccess(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view != storage || closer != nil {
+				t.Fatal("plain directory unexpectedly acquired Live access")
+			}
+			if _, err := os.Lstat(filepath.Join(dir, ".holder")); !os.IsNotExist(err) {
+				t.Fatalf("probing a plain directory created Holder state: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointLiveAccessRejectsSharedCheckpointDirectory(t *testing.T) {
+	for _, marker := range []string{".holder", ".live"} {
+		t.Run(marker, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, marker), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0775); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := new(ProcessStorage).OpenCheckpointLiveAccess(t.Context(), dir); err == nil {
+				t.Fatal("accepted checkpoint metadata in a group-writable directory")
+			}
+		})
+	}
+}
