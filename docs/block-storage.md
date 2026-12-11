@@ -1023,10 +1023,19 @@ The header binds DiffID, immutable BaseID, logical capacity and encryption polic
 the control page names the active root, epoch, current-capture marker, checkpoint
 chain and free/garbage lists. The existing cursor field is reserved; pure GC progress stays in memory. Each checkpoint record stores
 its ID, root, epoch, predecessor/successor and visible/retained state. Slot
-descriptors record birth epoch, kind and chain linkage. The 512-page bounded
-metadata cache does not build an all-block in-memory map of every version.
-Raw and decoded pages share this budget (about 4 MiB per owner/view). Four shared
-anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
+descriptors record birth epoch, kind and chain linkage. Each active store and export view has
+its own bounded metadata cache. Neither builds a full block map for every version.
+
+The active store uses a 512-entry LRU. Once a B+ tree node has been decoded
+and validated, its entries replace the raw page in memory. A separate table
+holds up to 384 evicted internal nodes to reduce index reads for scattered
+accesses. A hit returns the node to the LRU in the same position as a fresh
+read. Entries that map to the same table slot can replace each other. The two
+structures hold at most 3.5 MiB of page or entry data per store, plus bookkeeping.
+An export view uses only its 512-entry LRU and can retain both representations
+of a node (up to 4 MiB of page and entry data per view).
+
+Four shared anonymous 8 MiB direct-I/O workspaces bound process-wide aligned scratch at
 32 MiB, independently of checkpoint count; shared mappings remain safe across
 concurrent fork. XTS uses 512-byte logical sector numbers, regardless of the
 physical slot selected by COW.
