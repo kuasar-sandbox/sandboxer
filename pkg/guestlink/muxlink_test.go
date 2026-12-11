@@ -2,6 +2,7 @@ package guestlink
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"

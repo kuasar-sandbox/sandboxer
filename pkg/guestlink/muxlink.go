@@ -53,8 +53,9 @@ func (l *MUXLink) Teardown() {
 }
 
 const (
-	attachRetryInitial = 100 * time.Millisecond
-	attachRetryMaximum = time.Second
+	attachRecoveryTimeout = 30 * time.Second
+	attachRetryInitial   = 100 * time.Millisecond
+	attachRetryMaximum   = time.Second
 )
 
 // Reattach tears down the current session, then re-establishes a fresh
@@ -65,7 +66,7 @@ const (
 // A failed attach handshake is ambiguous: the guest may have accepted the
 // request and replaced its MUX before the acknowledgement was lost. Keep
 // retrying transient/ambiguous handshake failures with bounded exponential
-// backoff until the lifecycle owner cancels ctx. The Guest orders lifecycle
+// backoff until the lifecycle owner cancels ctx or the 30-second recovery budget expires. The Guest orders lifecycle
 // requests at admission, so a delayed earlier attach cannot overtake a later
 // one. An explicit protocol rejection or a local bridge failure is not
 // transient and is returned immediately.
@@ -79,6 +80,9 @@ func (l *MUXLink) Reattach(ctx context.Context, client *HostClient, mode stdio.M
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	recoveryCtx, cancel := context.WithTimeout(ctx, attachRecoveryTimeout)
+	defer cancel()
+	ctx = recoveryCtx
 	l.Teardown()
 
 	var attempt uint32
