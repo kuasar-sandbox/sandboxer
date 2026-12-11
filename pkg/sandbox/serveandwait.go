@@ -739,6 +739,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	currentCHProcess := func() processSignaler {
 		chProcessMu.RLock()
 		defer chProcessMu.RUnlock()
+		if chProcess == nil {
+			return nil
+		}
 		return chProcess
 	}
 
@@ -1274,6 +1277,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	}
 	spawned = true
 	chProcessMu.Lock()
+	// Publish the immutable drain together with CHProcess. Both capture
+	// handlers synchronize with this write before accessing the drain.
+	if cgroupPath != "" {
+		snapHandler.throttle = newThrottleDrain(cmd.Process.Pid, p.SnapCfg.Resources.Control.CgroupFD >= 3)
+	}
 	chProcess = cmd.Process
 	chProcessMu.Unlock()
 	if readFatal() != nil {
@@ -1420,7 +1428,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	if p.owner != nil {
 		shutdownDeadline = p.owner.shutdownFinalDeadline
 	}
-	waitErr := waitForCHWithSignalEscalation(doneCh, sigCh, cmd.Process, chPid, chSock, cgroupPath, p.SnapCfg.CHApiDeadline(), chShutdownGrace, logf, chShutdownOptions{deadline: shutdownDeadline, frozen: func() bool {
+	waitErr := waitForCHWithSignalEscalation(doneCh, sigCh, cmd.Process, chPid, chSock, cgroupPath, p.SnapCfg.CHApiDeadline(), chShutdownGrace, logf, chShutdownOptions{throttle: snapHandler.throttle, deadline: shutdownDeadline, frozen: func() bool {
 		snapHandler.capture.mu.Lock()
 		capturing := snapHandler.capture.active || snapHandler.capture.terminal
 		snapHandler.capture.mu.Unlock()
