@@ -512,6 +512,38 @@ Holder，即使它覆盖了 `crypto.local`，或没有 Manifest 配置。
 自定义进程内 codec、nil codec 实现及密钥不匹配，会在冻结内存捕获或已连接 FD
 交接前被拒绝，不会静默退回明文。密钥仍只通过密封的继承配置 FD 传递。
 
+直接调用 `ProcessStorage.NewLiveOwner` 时，还须根据调用方已知的根和磁盘引用设置
+`LiveOptions.RequiredRefs`。`Refs` 是同次发布报告给出的完整清单，
+`RequiredRefs` 是独立已知的引用集合，用来在消费已连接 FD 前发现清单缺项。
+这两个字段都不会要求 Holder 从连接中探查更多对象。
+
+例如，解析发布报告的 `liveRefs` 并构造匹配的接收端输入后，传入已知的 Host 配置和 E/S 根引用：
+
+```go
+owner, err := storage.NewLiveOwner(ctx, artifact.LiveOptions{
+    Directory:        checkpointDir,
+    Owner:            sandboxID,
+    EnableCheckpoint: true,
+    Inputs:           inputs,
+    Files:            files,
+    Refs:             liveRefs,
+    RequiredRefs:     artifact.KnownLiveRefs(hostCfg, rootRef),
+})
+```
+
+以上变量均由调用方提供：`liveRefs` 来自该次发布报告，`inputs` 和 `files`
+描述接收端本地路由，`rootRef` 是将要打开的 E 或 S 引用。清单、已知引用和路由须使用
+相同的来源别名。`KnownLiveRefs` 收集 Host 根盘、overlay 和数据盘的 base、父层及
+diff-template 引用，不会打开 E/S 制品来探查依赖。使用 FD 的已知 Live 引用必须包含在清单内，
+并保留已知的 digest 约束。调用返回前保持借用文件打开，使用 `owner` 前先处理 `err`。
+
+启动器会保留每个已连接 socket 的身份占用，直到对应 Holder 子进程退出。
+关闭 SDK owner 句柄不代表可以把同一 socket 或其重复 FD 交给另一个 Holder。
+
+`sandbox.Run`、Runtime launch 和 `restore.Run` 会自动向预检传入已知配置；
+调用方仍须通过 `LiveRefs` 提供同次发布的完整清单。FD 清单缺项属于预检错误；
+应补齐发布报告，或预先显式启动 Holder。
+
 元数据发布遇到临时错误时，保留已准备好的来源；在 owner/删除闸门内确认元数据相同
 后跳过重写。成功保存后，本地打开失败不重复转储。每个已完成对象分别等待自身 I/O
 排空并释放写锁和文件占用，不等待同批其他对象接收完成。旧版已完成 Live 对象与新
@@ -930,7 +962,7 @@ provider 改变不改变内容身份，也不在 S 中复制可变元数据。�
 冻结对象提交后，启动失败会保留唯一的 memfd 及其资源责任，并以有上限的退避
 间隔重试 Holder 启动。注册响应标为 `resource_retry` 时，原进程保留 lease；首次注册
 和重连使用同一重试路径。ready 证据确认 Holder 独立接管，或保留来源已完成本地化之前，
-捕获不得恢复执行、报告终态退出或完成 Runtime 清理。ready 通道失败不允许在原子进程
+捕获不得恢复执行、报告终态退出或完成 Runtime 清理。ready 通道失败不允许在原有子进程
 仍存活时另起一个子进程。
 
 子进程确已退出时，启动器先重放其准确 Split。只有明确确认未提交，才允许使用新 CID

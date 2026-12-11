@@ -604,6 +604,46 @@ rejected before frozen-memory capture or connected-FD transfer; they are never
 silently replaced with plaintext. Keys still travel only in the sealed inherited
 configuration FD.
 
+Direct users of `ProcessStorage.NewLiveOwner` must also set
+`LiveOptions.RequiredRefs` from the roots and disks already known to their
+caller. `Refs` is the complete inventory advertised by the same publication;
+`RequiredRefs` is the independently known set used to detect an incomplete
+inventory before a connected FD is consumed. Neither field asks the Holder to
+discover more objects from a stream.
+
+For example, after decoding the publication's `liveRefs` and constructing the
+matching receiver inputs, pass the known host configuration and E/S root:
+
+```go
+owner, err := storage.NewLiveOwner(ctx, artifact.LiveOptions{
+    Directory:        checkpointDir,
+    Owner:            sandboxID,
+    EnableCheckpoint: true,
+    Inputs:           inputs,
+    Files:            files,
+    Refs:             liveRefs,
+    RequiredRefs:     artifact.KnownLiveRefs(hostCfg, rootRef),
+})
+```
+
+The variables above are caller inputs: `liveRefs` comes from that publication,
+`inputs` and `files` describe its receiver-local routes, and `rootRef`
+is the E or S reference being opened. Use the same source aliases in the
+inventory, known references and routes. `KnownLiveRefs` includes the host root,
+overlay and data-disk base, parent and diff-template references; it does not
+open E/S artifacts to discover dependencies. Required Live references using an
+FD must be present, including any known digest constraint. Keep the borrowed
+files open until the call returns and handle `err` before using `owner`.
+
+The launcher reserves each connected socket identity until its Holder child exits.
+Closing the SDK owner handle does not permit handing that socket, or a duplicate
+FD for it, to another Holder.
+
+`sandbox.Run`, Runtime launch and `restore.Run` supply their known
+configuration to this preflight automatically. Callers still provide the complete
+publication inventory through `LiveRefs`. A missing FD inventory entry is a
+preflight error; supply the complete report or prestart an explicit Holder.
+
 A temporary metadata-publication failure retains an already prepared source;
 equivalent metadata is checked under the owner/deletion gate without rewriting.
 A successful save is not repeated when its subsequent local open fails. Each
