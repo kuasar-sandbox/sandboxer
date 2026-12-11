@@ -573,20 +573,29 @@ func (t *transaction) writeData() error {
 		for end < len(t.data) && slotPage(t.data[end].slot) == slotPage(t.data[end-1].slot)+1 {
 			end++
 		}
-		b := make([]byte, (end-start)*PageSize)
-		for i := start; i < end; i++ {
-			dst := b[(i-start)*PageSize : (i-start+1)*PageSize]
-			copy(dst, t.data[i].data)
-			s.crypt(dst, t.data[i].block, true)
+		// A single plaintext page is already a complete run. writeFull
+		// copies it into the aligned DIO buffer before issuing the syscall.
+		// Only owned scratch may be transformed or cleared.
+		data := t.data[start].data
+		var scratch []byte
+		if end-start > 1 || s.cipher != nil {
+			scratch = make([]byte, (end-start)*PageSize)
+			for i := start; i < end; i++ {
+				dst := scratch[(i-start)*PageSize : (i-start+1)*PageSize]
+				copy(dst, t.data[i].data)
+				s.crypt(dst, t.data[i].block, true)
+			}
+			data = scratch
 		}
-		if err := s.hook("data"); err != nil {
+		err := s.hook("data")
+		if err == nil {
+			err = writeFull(s.file, data, slotPage(t.data[start].slot))
+		}
+		clear(scratch)
+		if err != nil {
 			return err
 		}
-		if err := writeFull(s.file, b, slotPage(t.data[start].slot)); err != nil {
-			return err
-		}
-		s.stats.DataWritten += uint64(len(b))
-		clear(b)
+		s.stats.DataWritten += uint64(len(data))
 		start = end
 	}
 	return nil
