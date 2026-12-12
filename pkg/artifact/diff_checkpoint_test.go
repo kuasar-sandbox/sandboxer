@@ -254,6 +254,43 @@ func TestPinnedCheckpointReopenAndMaterializeAfterDelete(t *testing.T) {
 	}
 }
 
+func TestCheckpointRootSkipsTransientIdentity(t *testing.T) {
+	ctx := context.Background()
+	f := newDiffCheckpointFixture(t)
+	storage, err := NewProcessStorage(plaintextRefConfig())
+	requireDiskIO(t, err)
+	defer storage.Close()
+	publisher, err := NewLocationPublisher(storage, "published", t.TempDir(), nil, nil)
+	requireDiskIO(t, err)
+	defer publisher.Close()
+	ref, err := manifest.ParseRef(f.ref)
+	requireDiskIO(t, err)
+	stream, err := storage.OpenFile(ctx, f.path, ref)
+	requireDiskIO(t, err)
+	root, err := sandboxfile.Open(ctx, stream)
+	requireDiskIO(t, err)
+	defer root.Close()
+	pins, err := storage.PinDiffCheckpoints(ctx, f.dir, f.cp)
+	requireDiskIO(t, err)
+	defer pins.Close()
+	publisher.checkpointPins = pins
+	scope := publishScope{relativeDir: f.dir}
+	materialized, cleanup, err := publisher.materializeCheckpointRoot(ctx, scope, root)
+	requireDiskIO(t, err)
+	defer cleanup()
+	defer materialized.Close()
+	// Only the attached disks are dependencies of the rewritten root.
+	for _, stream := range publisher.frozenSources {
+		if stream.(*preparedFrozenSource).payload == "sandbox" {
+			t.Fatal("computed an unused tarstream identity for the intermediate root")
+		}
+	}
+	requireDiskIO(t, pins.Root.Close())
+	if _, _, err := publisher.materializeCheckpointRoot(ctx, scope, root); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed root pin: %v", err)
+	}
+}
+
 func TestCheckpointRewriteReduceMaterializes(t *testing.T) {
 	ctx := context.Background()
 	f := newDiffCheckpointFixture(t)

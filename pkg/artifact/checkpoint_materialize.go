@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
@@ -68,7 +69,11 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	pins := p.checkpointPins
 	ownedPins := pins == nil
 	var merged []fetch.Stream
+	var stream *checkpointStream
 	cleanup := func() (err error) {
+		if stream != nil {
+			stream.close()
+		}
 		for _, stream := range merged {
 			err = errors.Join(err, stream.Close())
 		}
@@ -150,18 +155,23 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if err != nil {
 		return nil, nil, err
 	}
-	source, err := sandboxfile.BuildSourceContext(ctx, pins.Root, nil, runtime)
+	var payload sparse.Source = pins.Root
+	if _, local := p.target.(*locationPublishTarget); local && p.outputFormat("") == "local" {
+		stream = &checkpointStream{Source: pins.Root}
+		payload = stream
+	}
+	source, err := sandboxfile.BuildSourceContext(ctx, payload, nil, runtime)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Prepare the root before publishing its dependencies, retaining the old
-	// closed-pin error/no-output contract for local materialization.
-	raw, err := p.registerFrozenSource(ctx, RoleSandbox, source)
-	if err != nil {
+	// Only dependencies need frozen refs. This root is parsed locally and
+	// rebuilt after reference rewriting, so hashing it here scans the entire
+	// DIFF for an identity that no caller uses. Check the pin before emitting
+	// dependencies and let the operation own its lifetime.
+	if _, err := pins.Root.RunAt(0, 1); err != nil {
 		return nil, nil, err
 	}
-	stream := p.frozenSources[raw]
-	materialized, err := sandboxfile.Open(ctx, stream)
+	materialized, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
 	if err != nil {
 		return nil, nil, err
 	}
