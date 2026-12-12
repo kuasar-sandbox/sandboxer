@@ -29,6 +29,7 @@ type PinnedDiffCheckpoints struct {
 	Disks     map[string]*diffstore.View
 	Refs      []DiffCheckpointRef
 	identity  os.FileInfo
+	payloads  sync.Map // *diffstore.View -> *pinnedPayload, scoped to this pin set
 	once      sync.Once
 	err       error
 }

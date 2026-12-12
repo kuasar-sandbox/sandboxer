@@ -100,6 +100,17 @@ func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Sou
 		}
 		return writer.Put(ctx, role, source)
 	}
+	if location, ok := p.target.(*locationPublishTarget); ok {
+		name, err := locationPayloadName(role)
+		if err != nil {
+			return "", err
+		}
+		prepared, err := carrier.Prepare(ctx, name, source)
+		if err != nil {
+			return "", err
+		}
+		return location.putPrepared(ctx, role, prepared)
+	}
 	return p.target.Put(ctx, role, source)
 }
 

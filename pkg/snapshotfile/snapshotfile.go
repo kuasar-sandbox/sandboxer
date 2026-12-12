@@ -21,6 +21,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 )
 
@@ -124,7 +125,7 @@ func BuildSourceWithDirty(memory sparse.Source, configJSON, stateJSON, snapshotC
 	if memory.Size() > math.MaxUint64-uint64(len(tail)) {
 		return nil, errors.New("snapshot build logical size overflow")
 	}
-	return tailzip.Append(memory, tail, tailzip.Options{})
+	return carrier.AppendZIP(memory, tail)
 }
 
 // Open parses a V1 Snapshot fail-closed. It rejects old snapshot.cfg shapes
@@ -268,37 +269,38 @@ type sectionStream struct {
 	size  uint64
 }
 
+func (s *sectionStream) ArtifactCarrier() carrier.Info {
+	info := carrier.Of(s.owner.stream)
+	if s.base != 0 || s.size != s.owner.stream.Size() {
+		info.Exact = nil
+	}
+	return info
+}
+
 func (s *sectionStream) Size() uint64 { return s.size }
 func (s *sectionStream) Close() error { return s.owner.Close() }
 
+func (s *sectionStream) section() tailzip.Section {
+	return tailzip.Section{Source: s.owner.stream, Base: s.base, Length: s.size}
+}
+
+func (s *sectionStream) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
+	return carrier.PrepareSection(ctx, name, s.section())
+}
+
 func (s *sectionStream) TarStreamDigest(name string) ([32]byte, bool) {
-	if s.base != 0 || s.owner == nil || s.owner.stream == nil || s.size != s.owner.stream.Size() {
-		return [32]byte{}, false
-	}
-	provider, ok := s.owner.stream.(tarstream.IdentityProvider)
-	if !ok {
-		return [32]byte{}, false
-	}
-	return provider.TarStreamDigest(name)
+	return s.section().TarStreamDigest(name)
 }
 
 func (s *sectionStream) PayloadCommitment() (uint64, [32]byte, bool) {
-	if s.base != 0 {
-		return s.size, [32]byte{}, false
-	}
-	provider, ok := s.owner.stream.(tarstream.IdentityProvider)
-	if !ok {
-		return s.size, [32]byte{}, false
-	}
-	size, digest, ok := provider.PayloadCommitment()
-	return size, digest, ok && size == s.size
+	return s.section().PayloadCommitment()
 }
 
 func (s *sectionStream) RunAt(offset, limit uint64) (sparse.Run, error) {
-	return (tailzip.Section{Source: s.owner.stream, Base: s.base, Length: s.size}).RunAt(offset, limit)
+	return s.section().RunAt(offset, limit)
 }
 func (s *sectionStream) ReadAt(ctx context.Context, b []byte, offset uint64) (int, error) {
-	return (tailzip.Section{Source: s.owner.stream, Base: s.base, Length: s.size}).ReadAt(ctx, b, offset)
+	return s.section().ReadAt(ctx, b, offset)
 }
 
 func archiveNames(count int) ([]string, error) {

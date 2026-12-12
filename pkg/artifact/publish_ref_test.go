@@ -201,7 +201,7 @@ func TestNewSourceLocatedIdentityCreatesOnlyFinal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := target.Put(context.Background(), RoleOverlay, raw)
+	result, err := target.publishTestSource(context.Background(), RoleOverlay, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
