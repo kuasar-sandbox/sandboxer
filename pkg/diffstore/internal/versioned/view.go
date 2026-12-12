@@ -355,32 +355,83 @@ func (v *View) ReadAt(ctx context.Context, p []byte, off uint64) (int, error) {
 			done += n
 			continue
 		}
-		blocks := 1
-		for blocks < 256 && blocks*PageSize-inner < count-done {
-			if !presence.Has(v.presence, block+uint64(blocks)) {
-				break
-			}
-			next, err := lookup(v, v.root, block+uint64(blocks))
-			if err != nil {
-				return done, err
-			}
-			if next == 0 || slotPage(next) != slotPage(slot)+uint64(blocks) {
-				break
-			}
-			blocks++
-		}
-		b, err := directRead(v.file, blocks*PageSize, int64(slotPage(slot))*PageSize)
+		n, err := v.readMapped(ctx, p[done:count], block, slot, inner)
+		done += n
 		if err != nil {
 			return done, err
 		}
-		sectorcrypt.Transform(v.cipher, b, block*(PageSize/sectorcrypt.UnitSize), false)
-		n := min(count-done, len(b)-inner)
-		copy(p[done:done+n], b[inner:inner+n])
-		clear(b)
-		done += n
 	}
 	if done < len(p) {
 		return done, io.EOF
 	}
 	return done, nil
+}
+
+// readMapped groups discontiguous physical runs of a fixed version. Keep the
+// index walk under View.mu and overlap only independent data reads. Close
+// cannot release the pin until all reads have joined.
+func (v *View) readMapped(ctx context.Context, dst []byte, block, slot uint64, inner int) (int, error) {
+	type span struct {
+		block, page              uint64
+		pages, inner, start, end int
+		err                      error
+	}
+	// Bound each batch by the number of shared direct I/O buffers.
+	var spans [4]span
+	count, planned := 0, 0
+	var nextPage uint64
+	for planned < len(dst) {
+		if planned != 0 {
+			if !presence.Has(v.presence, block) {
+				break
+			}
+			next, err := lookup(v, v.root, block)
+			if err != nil {
+				return 0, err
+			}
+			if next == 0 {
+				break
+			}
+			slot = next
+		}
+		page := slotPage(slot)
+		if count == 0 || page != nextPage || spans[count-1].pages == MaxPresencePages {
+			if count == len(spans) {
+				break
+			}
+			spans[count] = span{block: block, page: page, inner: inner, start: planned}
+			count++
+		}
+		nextPage = page + 1
+		planned += min(len(dst)-planned, PageSize-inner)
+		spans[count-1].pages++
+		spans[count-1].end = planned
+		block++
+		inner = 0
+	}
+	read := func(s *span) {
+		if s.err = ctx.Err(); s.err != nil {
+			return
+		}
+		buf, err := directRead(v.file, s.pages*PageSize, int64(s.page)*PageSize)
+		if err != nil {
+			s.err = err
+			return
+		}
+		sectorcrypt.Transform(v.cipher, buf, s.block*(PageSize/sectorcrypt.UnitSize), false)
+		copy(dst[s.start:s.end], buf[s.inner:])
+		clear(buf)
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < count; i++ {
+		wg.Go(func() { read(&spans[i]) })
+	}
+	read(&spans[0])
+	wg.Wait()
+	for _, s := range spans[:count] {
+		if s.err != nil {
+			return s.start, s.err
+		}
+	}
+	return planned, nil
 }

@@ -396,3 +396,37 @@ func TestActiveReadRetriesInterruptedSyscall(t *testing.T) {
 		t.Fatalf("interrupted read: n=%d err=%v calls=%d equal=%v", n, err, calls, bytes.Equal(got, want))
 	}
 }
+
+func TestExportFragmentedVersionRead(t *testing.T) {
+	for _, key := range []*[32]byte{nil, {7, 1, 9}} {
+		s, _ := newTestStore(t, 32, key)
+		want := make([]byte, 32*PageSize)
+		// Reverse the physical order across several batches, leaving a hole.
+		for i := 31; i >= 0; i-- {
+			if i == 13 {
+				continue
+			}
+			data := pageFor(uint64(i), byte(i+1))
+			if _, err := s.WriteAt(data, int64(i*PageSize)); err != nil {
+				t.Fatal(err)
+			}
+			copy(want[i*PageSize:], data)
+		}
+		if err := s.Checkpoint(ctx, "fragmented"); err != nil {
+			t.Fatal(err)
+		}
+		view, err := s.Export(ctx, "fragmented")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		if _, err := s.WriteAt(pageFor(3, 99), 3*PageSize); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(want)-54)
+		n, err := view.ReadAt(ctx, got, 37)
+		if err != nil || n != len(got) || !bytes.Equal(got, want[37:len(want)-17]) {
+			t.Fatalf("fragmented export encrypted=%v: n=%d err=%v", key != nil, n, err)
+		}
+	}
+}

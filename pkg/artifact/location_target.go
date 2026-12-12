@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -132,15 +133,19 @@ func (t *locationPublishTarget) Put(ctx context.Context, role LogicalRole, sourc
 	// views retain the fast identity path; new Manifest/layered sources are
 	// streamed to a discard sink before their sole final-path write.
 	var scheme, digest string
+	var plain [32]byte
 	known := false
 	if identity, ok := source.(tarstream.IdentityProvider); ok {
-		_, known = identity.TarStreamDigest(payload)
+		plain, known = identity.TarStreamDigest(payload)
 	}
-	if known {
-		scheme, digest, err = tarstream.CarrierDigest(payload, source, t.writeOptions()...)
-	} else {
-		scheme, digest, err = tarstream.WriteTo(ctx, io.Discard, payload, source, t.writeOptions()...)
+	if !known {
+		plain, err = plainCarrierDigest(ctx, payload, source)
+		if err != nil {
+			return "", fmt.Errorf("publish location %s: carrier identity: %w", role, err)
+		}
 	}
+	prepared := &preparedFrozenSource{Source: source, payload: payload, digest: plain, hasDigest: true}
+	scheme, digest, err = tarstream.CarrierDigest(payload, prepared, t.writeOptions()...)
 	if err != nil {
 		return "", fmt.Errorf("publish location %s: carrier identity: %w", role, err)
 	}
@@ -214,7 +219,12 @@ func (t *locationPublishTarget) publishFresh(
 		created,
 		destination,
 		func(file locationWriteFile) error {
-			writtenScheme, writtenDigest, err := tarstream.WriteTo(ctx, file, payload, source, t.writeOptions()...)
+			// Batch the small encrypted records into sequential filesystem writes.
+			buffer := bufio.NewWriterSize(file, 256<<10)
+			writtenScheme, writtenDigest, err := tarstream.WriteTo(ctx, buffer, payload, source, t.writeOptions()...)
+			if err == nil {
+				err = buffer.Flush()
+			}
 			if err != nil {
 				return fmt.Errorf("write final: %w", err)
 			}
