@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
@@ -38,7 +39,19 @@ func TestCheckpointFollowerUnrecordedSaveFailureWakesWaiters(t *testing.T) {
 	testCheckpointFollowerReplay(t, true, followerReplayOptions{failRecord: true})
 }
 
+func TestCheckpointFollowerSymlinkDirectory(t *testing.T) {
+	for _, alias := range []string{"base-root", "sandbox-directory"} {
+		for _, local := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/local=%t", alias, local), func(t *testing.T) {
+				testCheckpointFollowerReplay(t, false, followerReplayOptions{symlink: alias, localBeforeFollow: local})
+			})
+		}
+	}
+}
+
 type followerReplayOptions struct {
+	symlink               string
+	localBeforeFollow     bool
 	failRecord            bool
 	statusDelay           time.Duration
 	persistentStatusDelay bool
@@ -77,6 +90,12 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	directory := t.TempDir()
+	if opts.symlink != "" {
+		directory = filepath.Join(directory, "sandbox", "checkpoint")
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	owner, err := diffstore.LockDirectory(directory)
 	if err != nil {
 		t.Fatal(err)
@@ -244,13 +263,41 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 	if err != nil || capture == nil || !capture.RuntimeRetired || capture.FileReady || capture.Lost() {
 		t.Fatalf("readable group did not allow early retirement: %+v %v", capture, err)
 	}
+	holderFinished := false
+	if opts.localBeforeFollow {
+		unblock()
+		select {
+		case err = <-hDone:
+			if err != nil {
+				t.Fatal(err)
+			}
+			holderFinished = true
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	restoreDirectory := directory
+	if opts.symlink != "" {
+		alias := filepath.Join(t.TempDir(), "alias")
+		target := filepath.Dir(directory)
+		if opts.symlink == "base-root" {
+			target = filepath.Dir(target)
+		}
+		if err := os.Symlink(target, alias); err != nil {
+			t.Fatal(err)
+		}
+		restoreDirectory = filepath.Join(alias, "checkpoint")
+		if opts.symlink == "base-root" {
+			restoreDirectory = filepath.Join(alias, "sandbox", "checkpoint")
+		}
+	}
 	cp := &sandboxfile.Checkpoint{Version: 3, CheckpointID: g.CheckpointID, Generation: g.Generation, Holder: gid, Root: sandboxfile.CheckpointDisk{DiffID: "root"}}
 	pins, err := storage.PinDiffCheckpoints(ctx, directory, cp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pins.Close()
-	f, ids, err := PrepareCheckpointFollower(ctx, storage, pins, directory, "sid", nil, portable)
+	f, ids, err := PrepareCheckpointFollower(ctx, storage, pins, restoreDirectory, "sid", nil, portable)
 	if err != nil || f == nil {
 		t.Fatal("follower", err)
 	}
@@ -258,14 +305,21 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 	if len(ids) != 1 || ids[0] != "root" {
 		t.Fatal(ids)
 	}
-	binding := CheckpointDiskBinding{DiffID: "root", BaseID: baseID, Path: path, Follower: f}
+	plan, err := PrepareCheckpointDiskPlan(&config.SandboxConfig{}, portable, restoreDirectory, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.SetFollower(f)
+	binding := plan.Disks[0]
 	// A hidden active path makes an accidental preflight/read open fail. The Holder
 	// continues serving through the already inherited descriptors.
 	hidden := path + ".hidden"
-	if err = os.Rename(path, hidden); err != nil {
-		t.Fatal(err)
+	if !opts.localBeforeFollow {
+		if err = os.Rename(path, hidden); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Rename(hidden, path)
 	}
-	defer os.Rename(hidden, path)
 	if ids, err := pins.FrozenIDs(directory, portable); err != nil || len(ids) != 1 || ids[0] != "root" {
 		t.Fatalf("metadata selection touched active DIFF: %v %v", ids, err)
 	}
@@ -284,7 +338,20 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 		default:
 		}
 	})
-	r2, err := f.Open(ctx, binding, nil, diffstore.WithCheckpoint("root", baseID), diffstore.WithCache(cache))
+	if opts.symlink != "" {
+		for _, wrong := range []CheckpointDiskBinding{
+			{DiffID: binding.DiffID, BaseID: "other-base", Path: binding.Path},
+			{DiffID: binding.DiffID, BaseID: binding.BaseID, Path: filepath.Join(filepath.Dir(binding.Path), "other.diff")},
+		} {
+			if d, err := f.Open(ctx, wrong, nil, diffstore.WithCheckpoint("root", baseID)); !errors.Is(err, holder.ErrConflict) {
+				if d != nil {
+					d.Close()
+				}
+				t.Fatalf("mismatched disk binding accepted: %v", err)
+			}
+		}
+	}
+	r2, err := plan.OpenDisk(ctx, binding.Path, nil, diffstore.DiffInit{}, diffstore.WithCheckpoint("root", baseID), diffstore.WithCache(cache))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,8 +376,10 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 	if _, err = pins.Root.ReadAt(ctx, old, 0); err != nil || old[11] != 'a' {
 		t.Fatal("C1 polluted", err)
 	}
-	if err = os.Rename(hidden, path); err != nil {
-		t.Fatal(err)
+	if !opts.localBeforeFollow {
+		if err = os.Rename(hidden, path); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if opts.failRecord {
 		recordsDir := filepath.Join(directory, ".holder")
@@ -384,13 +453,15 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 		}
 		return
 	}
-	select {
-	case err = <-hDone:
-		if err != nil {
-			t.Fatal(err)
+	if !holderFinished {
+		select {
+		case err = <-hDone:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
 	}
 	if delayed == nil {
 		if second, _, err := PrepareCheckpointFollower(ctx, storage, pins, directory, "sid", nil, portable); !errors.Is(err, diffstore.ErrBusy) {

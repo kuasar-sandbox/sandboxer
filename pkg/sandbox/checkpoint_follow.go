@@ -129,6 +129,14 @@ func (f *CheckpointFollower) Open(ctx context.Context, b CheckpointDiskBinding, 
 	if err != nil {
 		return nil, err
 	}
+	// Resolve only the parent: a pending Holder owns the active DIFF, so
+	// validating the binding must not open or require that file. Carry the
+	// canonical path into takeover as well as this identity comparison.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(b.Path))
+	if err != nil {
+		return nil, err
+	}
+	b.Path = filepath.Join(parent, filepath.Base(b.Path))
 	if d.Info.BaseID != b.BaseID || b.Path != filepath.Join(f.directory, "diffs", b.DiffID+".diff") {
 		return nil, holder.ErrConflict
 	}
