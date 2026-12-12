@@ -19,6 +19,11 @@ func readGroupCapture(ctx context.Context, directory string, producer CurrentRun
 	} else if err != nil {
 		return nil, err
 	}
+	access, err := NewProcessStorage(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer access.Close()
 	store, err := holder.NewStore(directory)
 	if err != nil {
 		return nil, err
@@ -62,7 +67,10 @@ func readGroupCapture(ctx context.Context, directory string, producer CurrentRun
 			pendingWriter := false
 			if c.RuntimeRetired || !alive {
 				for _, d := range g.Disks {
-					err := store.RecoverCompletion(d.ID, func(r holder.Record) error { _, err := recoverCheckpointDisk(ctx, directory, g, d, r); return err })
+					err := store.RecoverCompletion(d.ID, func(r holder.Record) error {
+						_, err := access.recoverCheckpointDisk(ctx, directory, g, d, r)
+						return err
+					})
 					if errors.Is(err, holder.ErrInUse) {
 						pendingWriter = true
 						continue
@@ -79,11 +87,17 @@ func readGroupCapture(ctx context.Context, directory string, producer CurrentRun
 			if err != nil {
 				return nil, err
 			}
+			if !state.Readable && pendingWriter {
+				// A competing verifier holds the same claim as a saver. A busy
+				// claim proves neither readable content nor loss; callers must retry
+				// this exact capture before committing a paused source.
+				return nil, holder.ErrInUse
+			}
 			c.FileReady = state.AllLocal
 			if state.SaveError != nil {
 				c.SaveError = state.SaveError.Error()
 			}
-			c.SourceUnavailable = !state.Readable && !pendingWriter && (c.RuntimeRetired || !alive)
+			c.SourceUnavailable = !state.Readable && (c.RuntimeRetired || !alive)
 			for _, d := range g.Disks {
 				member, err := store.Read(d.ID)
 				if errors.Is(err, os.ErrNotExist) {

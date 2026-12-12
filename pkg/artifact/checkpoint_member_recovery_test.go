@@ -66,8 +66,8 @@ func TestOpenCheckpointMemberRepairsOnlyUnownedExactCompletion(t *testing.T) {
 				t.Fatal("live completion repaired")
 			}
 			capture, readErr := ReadCheckpointCapture(ctx, f.dir, CurrentRun{SandboxID: "sid"}, g.CheckpointID, id)
-			if readErr != nil || capture == nil || capture.FileReady || capture.Lost() {
-				t.Fatalf("live writer classified as lost: %+v %v", capture, readErr)
+			if !errors.Is(readErr, holder.ErrInUse) || capture != nil {
+				t.Fatalf("unreadable contended verification was eligible: %+v %v", capture, readErr)
 			}
 			claim.Close()
 			capture, readErr = ReadCheckpointCapture(ctx, f.dir, CurrentRun{SandboxID: "sid"}, g.CheckpointID, id)

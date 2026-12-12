@@ -190,6 +190,7 @@ func (f *CheckpointFollower) takeover() error {
 	timer := time.NewTicker(10 * time.Millisecond)
 	defer timer.Stop()
 	var nextStatus time.Time
+	statusTimeouts := make(map[string]int)
 	records, err := holder.NewStore(f.directory)
 	if err != nil {
 		return err
@@ -212,10 +213,22 @@ func (f *CheckpointFollower) takeover() error {
 			for _, disk := range f.group.Disks {
 				statusCtx, cancel := context.WithTimeout(f.ctx, time.Second)
 				err := holder.CheckSaveError(statusCtx, records, disk.ID)
+				probeErr := statusCtx.Err()
 				cancel()
 				if err != nil {
+					// Cancellation closes the probe socket. One slow status reply is
+					// not a save failure; recheck the same readable provider with a
+					// finite budget. Confirmed errors and identity changes fail now.
+					if f.ctx.Err() == nil && errors.Is(probeErr, context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+						statusTimeouts[disk.ID]++
+						if statusTimeouts[disk.ID] < 3 {
+							continue
+						}
+						return fmt.Errorf("%w: checkpoint member %s save status unavailable after 3 probes: %w", holder.ErrUnavailable, disk.ID, err)
+					}
 					return err
 				}
+				delete(statusTimeouts, disk.ID)
 			}
 			nextStatus = time.Now().Add(100 * time.Millisecond)
 		}

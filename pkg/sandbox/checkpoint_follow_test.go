@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,9 +35,45 @@ func TestCheckpointFollowerUnrecordedSaveFailureWakesWaiters(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires directory permission denial")
 	}
-	testCheckpointFollowerReplay(t, true, true)
+	testCheckpointFollowerReplay(t, true, followerReplayOptions{failRecord: true})
 }
-func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...bool) {
+
+type followerReplayOptions struct {
+	failRecord            bool
+	statusDelay           time.Duration
+	persistentStatusDelay bool
+}
+type delayedCheckpointStatus struct {
+	*holder.Runtime
+	delay      time.Duration
+	persistent bool
+	calls      atomic.Int32
+	entered    chan struct{}
+}
+
+func (d *delayedCheckpointStatus) SaveError(id string) string {
+	first := d.calls.Add(1) == 1
+	if first {
+		close(d.entered)
+	}
+	if first || d.persistent {
+		time.Sleep(d.delay)
+	}
+	return d.Runtime.SaveError(id)
+}
+func TestCheckpointFollowerStatusDelay(t *testing.T) {
+	for _, delay := range []time.Duration{10 * time.Millisecond, 1200 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) { testCheckpointFollowerReplay(t, false, followerReplayOptions{statusDelay: delay}) })
+	}
+}
+func TestCheckpointFollowerPersistentStatusTimeoutIsBounded(t *testing.T) {
+	testCheckpointFollowerReplay(t, false, followerReplayOptions{statusDelay: 1200 * time.Millisecond, persistentStatusDelay: true})
+}
+func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...followerReplayOptions) {
+	var opts followerReplayOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	directory := t.TempDir()
@@ -138,11 +175,25 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 	if err = h.PrepareSources(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = h.PrepareListener(); err != nil {
-		t.Fatal(err)
-	}
-	if err = h.PublishProvider(); err != nil {
-		t.Fatal(err)
+	var delayed *delayedCheckpointStatus
+	if opts.statusDelay > 0 {
+		delayed = &delayedCheckpointStatus{Runtime: h, delay: opts.statusDelay, persistent: opts.persistentStatusDelay, entered: make(chan struct{})}
+		proxy, err := holder.Listen(records, gid, delayed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxy.Close()
+		p := proxy.Provider()
+		if err = records.Update(member.ID, gid, func(r *holder.Record) error { r.Provider = &p; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err = h.PrepareListener(); err != nil {
+			t.Fatal(err)
+		}
+		if err = h.PublishProvider(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = frozen.ReleaseProducer(); err != nil {
 		t.Fatal(err)
@@ -151,10 +202,47 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 	fd.Close()
 	hDone := make(chan error, 1)
 	go func() { hDone <- h.Run() }()
+	defer func() {
+		unblock()
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		for {
+			r, err := records.Read(member.ID)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if r.Complete {
+				break
+			}
+			err = records.MarkDeleting(member.ID, false)
+			if errors.Is(err, holder.ErrInUse) && cleanupCtx.Err() == nil {
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if err = h.Delete(cleanupCtx, member.ID); err != nil {
+				t.Error(err)
+				return
+			}
+			break
+		}
+		_ = h.Run()
+	}()
 	select {
 	case <-entered:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if err = records.Update(gid, gid, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := artifact.ReadCheckpointCapture(ctx, directory, artifact.CurrentRun{SandboxID: "sid"}, g.CheckpointID, gid)
+	if err != nil || capture == nil || !capture.RuntimeRetired || capture.FileReady || capture.Lost() {
+		t.Fatalf("readable group did not allow early retirement: %+v %v", capture, err)
 	}
 	cp := &sandboxfile.Checkpoint{Version: 3, CheckpointID: g.CheckpointID, Generation: g.Generation, Holder: gid, Root: sandboxfile.CheckpointDisk{DiffID: "root"}}
 	pins, err := storage.PinDiffCheckpoints(ctx, directory, cp)
@@ -189,6 +277,13 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 		t.Fatal(err)
 	}
 	defer cache.Close()
+	fatal := make(chan error, 1)
+	cache.SetFatalHandler(func(err error) {
+		select {
+		case fatal <- err:
+		default:
+		}
+	})
 	r2, err := f.Open(ctx, binding, nil, diffstore.WithCheckpoint("root", baseID), diffstore.WithCache(cache))
 	if err != nil {
 		t.Fatal(err)
@@ -217,12 +312,46 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 	if err = os.Rename(hidden, path); err != nil {
 		t.Fatal(err)
 	}
-	if len(failRecord) > 0 && failRecord[0] {
+	if opts.failRecord {
 		recordsDir := filepath.Join(directory, ".holder")
 		if err := os.Chmod(recordsDir, 0500); err != nil {
 			t.Fatal(err)
 		}
 		defer os.Chmod(recordsDir, 0700)
+	}
+	if delayed != nil {
+		f.Start()
+		select {
+		case <-delayed.entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if !opts.persistentStatusDelay {
+			go func() { time.Sleep(opts.statusDelay + 50*time.Millisecond); unblock() }()
+		}
+		err := f.Wait(ctx)
+		if opts.persistentStatusDelay {
+			if !errors.Is(err, holder.ErrUnavailable) || !strings.Contains(err.Error(), "after 3 probes") || delayed.calls.Load() < 3 || ctx.Err() != nil {
+				t.Fatalf("persistent status silence was not bounded after retries: calls=%d err=%v", delayed.calls.Load(), err)
+			}
+			select {
+			case <-fatal:
+			case <-ctx.Done():
+				t.Fatal("fatal callback missing")
+			}
+			if _, err := pins.Root.ReadAt(ctx, old, 0); err != nil || old[11] != 'a' {
+				t.Fatalf("timeout discarded frozen input: %v", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("isolated status delay failed healthy takeover: %v", err)
+		}
+		select {
+		case err := <-fatal:
+			t.Fatalf("healthy successor received fatal callback: %v", err)
+		default:
+		}
 	}
 	unblock()
 	if failSave {
@@ -241,7 +370,7 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		if len(failRecord) > 0 && failRecord[0] {
+		if opts.failRecord {
 			r, err := records.Read(member.ID)
 			if err != nil || r.Error != "" {
 				t.Fatalf("fault did not block durable error record: %+v %v", r, err)
@@ -263,20 +392,22 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...boo
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if second, _, err := PrepareCheckpointFollower(ctx, storage, pins, directory, "sid", nil, portable); !errors.Is(err, diffstore.ErrBusy) {
-		if second != nil {
-			second.Close()
+	if delayed == nil {
+		if second, _, err := PrepareCheckpointFollower(ctx, storage, pins, directory, "sid", nil, portable); !errors.Is(err, diffstore.ErrBusy) {
+			if second != nil {
+				second.Close()
+			}
+			t.Fatalf("live claim bypassed by all-local reopen: %v", err)
 		}
-		t.Fatalf("live claim bypassed by all-local reopen: %v", err)
-	}
-	locked, err := diffstore.LockExistingDirectory(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = pins.ReopenIDs(directory, portable)
-	locked.Close()
-	if !errors.Is(err, diffstore.ErrBusy) {
-		t.Fatalf("reopen under owner bypassed claim: %v", err)
+		locked, err := diffstore.LockExistingDirectory(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = pins.ReopenIDs(directory, portable)
+		locked.Close()
+		if !errors.Is(err, diffstore.ErrBusy) {
+			t.Fatalf("reopen under owner bypassed claim: %v", err)
+		}
 	}
 	f.Start()
 	if err = f.Wait(ctx); err != nil {

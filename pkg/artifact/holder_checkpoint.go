@@ -67,27 +67,22 @@ func (s *ProcessStorage) checkpointDiskLocal(directory string, g checkpoint.Mani
 		return view, nil
 	}
 }
-func recoverCheckpointDisk(ctx context.Context, directory string, g checkpoint.Manifest, d checkpoint.Disk, r holder.Record) (holder.Record, error) {
+func (s *ProcessStorage) recoverCheckpointDisk(ctx context.Context, directory string, g checkpoint.Manifest, d checkpoint.Disk, r holder.Record) (holder.Record, error) {
 	if r.ID != d.ID || r.Origin.Kind != "disk" || r.Origin.Ref != g.ID || r.Origin.Binding != g.CheckpointID {
 		return r, holder.ErrConflict
 	}
 	if r.Complete {
 		return r, nil
 	}
-	path, err := checkpointDiffPath(directory, d.Info.DiffID)
-	if errors.Is(err, os.ErrNotExist) {
-		return r, nil
-	}
-	if err != nil {
-		return r, err
-	}
-	info, generation, err := diffstore.InspectExport(ctx, path, g.CheckpointID)
+	view, err := s.openCheckpointVersion(ctx, directory, g.CheckpointID, d.Info.DiffID)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, diffstore.ErrNotExist) {
 		return r, nil
 	}
 	if err != nil {
 		return r, err
 	}
+	defer view.Close()
+	info, generation := view.Info(), view.FrozenGeneration()
 	if info.DiffID != d.Info.DiffID || generation != d.Generation || info.BaseID != d.Info.BaseID || info.LogicalSize != d.Info.LogicalSize || info.Encrypted != d.Info.Encrypted {
 		return r, holder.ErrConflict
 	}
@@ -155,7 +150,7 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		if err != nil {
 			return nil, cleanup, err
 		}
-		r, err = recoverCheckpointDisk(ctx, directory, g, d, r)
+		r, err = s.recoverCheckpointDisk(ctx, directory, g, d, r)
 		if err != nil {
 			return nil, cleanup, err
 		}
@@ -303,7 +298,7 @@ func (s *ProcessStorage) openCheckpointMember(ctx context.Context, directory str
 		return nil, err
 	}
 	if err := store.RecoverCompletion(d.ID, func(r holder.Record) error {
-		_, err := recoverCheckpointDisk(ctx, directory, g, d, r)
+		_, err := s.recoverCheckpointDisk(ctx, directory, g, d, r)
 		return err
 	}); err != nil && !errors.Is(err, holder.ErrInUse) {
 		return nil, err

@@ -73,21 +73,6 @@ func (v *View) Close() error {
 }
 
 func OpenExport(ctx context.Context, path, id string, key *[32]byte) (*View, error) {
-	return openExport(ctx, path, id, key, false)
-}
-
-// InspectExport pins and validates the named version without exposing payload.
-// Encrypted payload authentication remains the responsibility of OpenExport.
-func InspectExport(ctx context.Context, path, id string) (Info, uint64, error) {
-	view, err := openExport(ctx, path, id, nil, true)
-	if err != nil {
-		return Info{}, 0, err
-	}
-	info, generation := view.Info(), view.FrozenGeneration()
-	return info, generation, view.Close()
-}
-
-func openExport(ctx context.Context, path, id string, key *[32]byte, metadata bool) (*View, error) {
 	f, err := openData(path, unix.O_RDONLY)
 	if err != nil {
 		return nil, err
@@ -97,7 +82,7 @@ func openExport(ctx context.Context, path, id string, key *[32]byte, metadata bo
 		f.Close()
 		return nil, err
 	}
-	info, xc, err := parseHeader(b, key, metadata)
+	info, xc, err := parseHeader(b, key, false)
 	if err != nil {
 		f.Close()
 		return nil, err
