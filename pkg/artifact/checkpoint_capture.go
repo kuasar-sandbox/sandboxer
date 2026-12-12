@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 
 // readGroupCapture projects whole-capture evidence. Memory readiness alone never
 // makes a group usable, and a disk-only capture carries no fictitious MemoryID.
-func readGroupCapture(directory string, producer CurrentRun, id string, attempt []string) (*CaptureRecord, error) {
+func readGroupCapture(ctx context.Context, directory string, producer CurrentRun, id string, attempt []string) (*CaptureRecord, error) {
 	if _, err := os.Stat(filepath.Join(directory, ".holder")); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
@@ -54,6 +55,26 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 			c.Epoch = 1
 		}
 		if !c.Deleted {
+			alive, err := g.Producer.Alive()
+			if err != nil {
+				return nil, err
+			}
+			pendingWriter := false
+			if c.RuntimeRetired || !alive {
+				for _, d := range g.Disks {
+					err := store.RecoverCompletion(d.ID, func(r holder.Record) error { _, err := recoverCheckpointDisk(ctx, directory, g, d, r); return err })
+					if errors.Is(err, holder.ErrInUse) {
+						pendingWriter = true
+						continue
+					}
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
 			state, err := g.State(directory)
 			if err != nil {
 				return nil, err
@@ -62,11 +83,7 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 			if state.SaveError != nil {
 				c.SaveError = state.SaveError.Error()
 			}
-			alive, err := g.Producer.Alive()
-			if err != nil {
-				return nil, err
-			}
-			c.SourceUnavailable = !state.Readable && (c.RuntimeRetired || !alive)
+			c.SourceUnavailable = !state.Readable && !pendingWriter && (c.RuntimeRetired || !alive)
 			for _, d := range g.Disks {
 				member, err := store.Read(d.ID)
 				if errors.Is(err, os.ErrNotExist) {
@@ -96,6 +113,12 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 					return nil, err
 				}
 				c.RuntimeClientID, c.HolderClientID = memory.RuntimeClientID, memory.HolderClientID
+				if memory.SaveError != "" {
+					if c.SaveError != "" {
+						c.SaveError += "\n"
+					}
+					c.SaveError += "checkpoint memory " + g.Memory.ID + " save: " + memory.SaveError
+				}
 			}
 		}
 		found = c

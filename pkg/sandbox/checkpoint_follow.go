@@ -189,6 +189,11 @@ func (f *CheckpointFollower) takeover() error {
 	}
 	timer := time.NewTicker(10 * time.Millisecond)
 	defer timer.Stop()
+	var nextStatus time.Time
+	records, err := holder.NewStore(f.directory)
+	if err != nil {
+		return err
+	}
 	for {
 		if err := f.ctx.Err(); err != nil {
 			return err
@@ -202,6 +207,17 @@ func (f *CheckpointFollower) takeover() error {
 		}
 		if !state.Readable {
 			return fmt.Errorf("%w: checkpoint predecessor", holder.ErrUnavailable)
+		}
+		if !state.DisksLocal && time.Now().After(nextStatus) {
+			for _, disk := range f.group.Disks {
+				statusCtx, cancel := context.WithTimeout(f.ctx, time.Second)
+				err := holder.CheckSaveError(statusCtx, records, disk.ID)
+				cancel()
+				if err != nil {
+					return err
+				}
+			}
+			nextStatus = time.Now().Add(100 * time.Millisecond)
 		}
 		if state.DisksLocal {
 			owner, err := diffstore.LockExistingDirectory(f.directory)

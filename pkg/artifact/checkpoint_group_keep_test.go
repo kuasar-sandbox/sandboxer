@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
@@ -157,6 +158,14 @@ func TestCheckpointGroupKeepsWholePredecessorUntilAllLocal(t *testing.T) {
 			}
 			if blocked != "memory" {
 				finishMemory()
+			} else {
+				if err := records.Update(g.Memory.ID, gid, func(r *holder.Record) error { r.Error = "injected memory ENOSPC"; return nil }); err != nil {
+					t.Fatal(err)
+				}
+				capture, err := ReadCheckpointCapture(ctx, f.dir, CurrentRun{SandboxID: "sid"}, "C2", gid)
+				if err != nil || capture == nil || capture.FileReady || !strings.Contains(capture.SaveError, "injected memory ENOSPC") {
+					t.Fatalf("memory save failure hidden: %+v %v", capture, err)
+				}
 			}
 			source := Checkpoint{Directory: f.dir, SandboxID: "sid", SnapshotRef: sref, SandboxRef: eref, Retain: []CheckpointSource{}}
 			plan, err := storage.checkpointKeepPlan(ctx, source)

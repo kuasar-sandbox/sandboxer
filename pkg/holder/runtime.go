@@ -288,6 +288,18 @@ func (r *Runtime) Open(ctx context.Context, id string) (fetch.Stream, Metadata, 
 	stream, err := s.Borrow()
 	return stream, m, err
 }
+
+// SaveError remains observable while the frozen source is retained for retries,
+// including when the filesystem cannot replace the durable error record.
+func (r *Runtime) SaveError(id string) string {
+	if o := r.objects[id]; o != nil {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return o.lastError
+	}
+	return ""
+}
+
 func (r *Runtime) Changed(id string) <-chan struct{} {
 	if o := r.objects[id]; o != nil {
 		return o.changed

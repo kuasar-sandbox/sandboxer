@@ -50,6 +50,9 @@ func TestOpenCheckpointMemberRepairsOnlyUnownedExactCompletion(t *testing.T) {
 			}
 			records, _ := holder.NewStore(f.dir)
 			r, _ := records.Read(d.ID)
+			if err := records.Update(id, id, func(r *holder.Record) error { r.ExecutionRetired = true; return nil }); err != nil {
+				t.Fatal(err)
+			}
 			claim, err := records.Claim([]holder.Record{r}, false)
 			if err != nil {
 				t.Fatal(err)
@@ -62,7 +65,19 @@ func TestOpenCheckpointMemberRepairsOnlyUnownedExactCompletion(t *testing.T) {
 			if current.Complete {
 				t.Fatal("live completion repaired")
 			}
+			capture, readErr := ReadCheckpointCapture(ctx, f.dir, CurrentRun{SandboxID: "sid"}, g.CheckpointID, id)
+			if readErr != nil || capture == nil || capture.FileReady || capture.Lost() {
+				t.Fatalf("live writer classified as lost: %+v %v", capture, readErr)
+			}
 			claim.Close()
+			capture, readErr = ReadCheckpointCapture(ctx, f.dir, CurrentRun{SandboxID: "sid"}, g.CheckpointID, id)
+			if stale {
+				if !errors.Is(readErr, holder.ErrConflict) {
+					t.Fatalf("stale capture accepted: %+v %v", capture, readErr)
+				}
+			} else if readErr != nil || capture == nil || !capture.FileReady || capture.Lost() {
+				t.Fatalf("recovery before consumer open: %+v %v", capture, readErr)
+			}
 			for range 2 {
 				v, err := s.OpenCheckpointMember(ctx, f.dir, id, info.DiffID)
 				if stale {

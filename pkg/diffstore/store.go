@@ -47,6 +47,12 @@ func Probe(path string) (Info, error)               { return versioned.Probe(pat
 func OpenExport(ctx context.Context, path, id string, key *[32]byte) (*View, error) {
 	return versioned.OpenExport(ctx, path, id, key)
 }
+
+// InspectExport validates only the exact named version identity, never payload.
+func InspectExport(ctx context.Context, path, id string) (Info, uint64, error) {
+	return versioned.InspectExport(ctx, path, id)
+}
+
 func NewDiffID() string                                  { return versioned.NewDiffID() }
 func LockDirectory(path string) (*DirectoryOwner, error) { return versioned.LockDirectory(path) }
 func LockExistingDirectory(path string) (*DirectoryOwner, error) {

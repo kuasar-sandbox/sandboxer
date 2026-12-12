@@ -30,7 +30,13 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 func TestCheckpointFollowerSaveFailureWakesWaitersAndKeepsFrozenReads(t *testing.T) {
 	testCheckpointFollowerReplay(t, true)
 }
-func testCheckpointFollowerReplay(t *testing.T, failSave bool) {
+func TestCheckpointFollowerUnrecordedSaveFailureWakesWaiters(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires directory permission denial")
+	}
+	testCheckpointFollowerReplay(t, true, true)
+}
+func testCheckpointFollowerReplay(t *testing.T, failSave bool, failRecord ...bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	directory := t.TempDir()
@@ -211,6 +217,13 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool) {
 	if err = os.Rename(hidden, path); err != nil {
 		t.Fatal(err)
 	}
+	if len(failRecord) > 0 && failRecord[0] {
+		recordsDir := filepath.Join(directory, ".holder")
+		if err := os.Chmod(recordsDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(recordsDir, 0700)
+	}
 	unblock()
 	if failSave {
 		blocked := make(chan error, 1)
@@ -227,6 +240,12 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool) {
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+		}
+		if len(failRecord) > 0 && failRecord[0] {
+			r, err := records.Read(member.ID)
+			if err != nil || r.Error != "" {
+				t.Fatalf("fault did not block durable error record: %+v %v", r, err)
+			}
 		}
 		if _, err := pins.Root.ReadAt(ctx, old, 0); err != nil || old[11] != 'a' {
 			t.Fatalf("save failure discarded frozen input: %v", err)
