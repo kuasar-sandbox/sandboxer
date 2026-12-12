@@ -146,7 +146,13 @@ func (k *checkpointKeep) retainMemory(ctx context.Context, raw string, scope pub
 		if _, err := k.retain(ctx, descriptor.MapRef, child); err != nil {
 			return fmt.Errorf("checkpoint memory map: %w", err)
 		}
-		_, contentRecord, objectErr := memorycheckpoint.ReadObject(child.relativeDir, descriptor.MemoryID)
+		object, contentRecord, objectErr := memorycheckpoint.ReadObject(child.relativeDir, descriptor.MemoryID)
+		if objectErr == nil && object.Versioned && len(descriptor.Parents) != 0 && !contentRecord.Complete {
+			// This plan retains temporary parent files. Completion can race the
+			// later group read, so preserve the GC retry even if that read sees
+			// every member local. A fresh pass can then drop the old parents.
+			k.pendingGroups = true
+		}
 		if objectErr == nil && contentRecord.Complete {
 			version, err := memorycheckpoint.ReadVersion(contentRecord)
 			if err != nil {
