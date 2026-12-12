@@ -216,6 +216,7 @@ func (g Manifest) EnsureMembers(directory string) error {
 }
 
 type State struct {
+	SaveError  error
 	Readable   bool
 	DisksLocal bool
 	AllLocal   bool
@@ -226,7 +227,7 @@ func (g Manifest) State(directory string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	result := State{true, true, true}
+	result := State{Readable: true, DisksLocal: true, AllLocal: true}
 	ids := []string{}
 	for _, d := range g.Disks {
 		ids = append(ids, d.ID)
@@ -236,6 +237,15 @@ func (g Manifest) State(directory string) (State, error) {
 	}
 	for i, id := range ids {
 		record, err := store.Read(id)
+		if errors.Is(err, os.ErrNotExist) {
+			// Commit precedes deterministic member creation. A missing member
+			// is pending content, never evidence that the capture did not commit.
+			result.Readable, result.AllLocal = false, false
+			if i < len(g.Disks) {
+				result.DisksLocal = false
+			}
+			continue
+		}
 		if err != nil {
 			return State{}, err
 		}
@@ -243,6 +253,9 @@ func (g Manifest) State(directory string) (State, error) {
 			return State{}, holder.ErrUnavailable
 		}
 		if !record.Complete {
+			if record.Error != "" && i < len(g.Disks) {
+				result.SaveError = errors.Join(result.SaveError, fmt.Errorf("checkpoint disk %s save: %s", id, record.Error))
+			}
 			result.AllLocal = false
 			if i < len(g.Disks) {
 				result.DisksLocal = false
@@ -447,6 +460,34 @@ func CheckRunOwnership(directory, run string) error {
 		if s.RunID == run && s.Phase != "owned" {
 			return holder.ErrUnavailable
 		}
+	}
+	return nil
+}
+
+// CheckUnclaimed prevents a local reopen from bypassing an earlier live successor.
+// Writer acquisition must repeat this check under the directory owner. New v3
+// successors use ClaimSuccessor even when every member is already local.
+func CheckUnclaimed(directory, id string) error {
+	_, r, err := Read(directory, id)
+	if err != nil {
+		return err
+	}
+	if len(r.Evidence) == 0 {
+		return nil
+	}
+	var claim Successor
+	if err := json.Unmarshal(r.Evidence, &claim); err != nil {
+		return err
+	}
+	if claim.Released {
+		return nil
+	}
+	alive, err := claim.Process.Alive()
+	if err != nil {
+		return err
+	}
+	if alive {
+		return diffstore.ErrBusy
 	}
 	return nil
 }

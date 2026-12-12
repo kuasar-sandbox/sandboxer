@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
 // prepareRestoreCheckpoint pins the complete source set before acquiring the
@@ -117,4 +118,16 @@ func prepareRestoreCheckpoint(ctx context.Context, opts Options, source *openedS
 	}
 	closes = append(closes, materialized.Root.Close)
 	return opts, materialized, release, nil
+}
+
+// Bind the effective source after preparation: same-directory restoration keeps
+// its whole checkpoint predecessor; a materialized independent source has none.
+func restoredRunSourceBinding(source *openedSandboxSource, bundle *sandbox.BundleSourceBinding) *sandbox.RunSourceBinding {
+	binding := &sandbox.RunSourceBinding{SandboxRef: source.PortableRef, RuntimeRef: source.RuntimeRef, RelativeDir: source.RelativeDir, BundleSource: firstBundleSource(source.bundleSource, bundle)}
+	if source.Root.Checkpoint != nil {
+		cp := *source.Root.Checkpoint
+		cp.Disks = append([]sandboxfile.CheckpointNamedDisk(nil), cp.Disks...)
+		binding.Checkpoint = &cp
+	}
+	return binding
 }

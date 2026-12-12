@@ -413,7 +413,7 @@ func (c *Disk) writeBlockLocked(ctx context.Context, buf []byte, offset, blk int
 			return nil
 		}
 		if upper {
-			return readFullAt(c.diff, page, start)
+			return readBackendFullAt(ctx, c.diff, page, start)
 		}
 		n, err := c.readLower(ctx, page, start)
 		if err != nil {

@@ -761,13 +761,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		NetMAC:    netMAC,
 		NetnsFile: netnsFile, // non-nil → launch CH inside the tap's netns
 
-		SnapCfg:        &snapCfg,
-		PortableConfig: c0,
-		SourceBinding: &sandbox.RunSourceBinding{
-			SandboxRef: sandboxSource.PortableRef, RuntimeRef: sandboxSource.RuntimeRef,
-			RelativeDir:  sandboxSource.RelativeDir,
-			BundleSource: firstBundleSource(sandboxSource.bundleSource, bundleSource),
-		},
+		SnapCfg:         &snapCfg,
+		PortableConfig:  c0,
+		SourceBinding:   restoredRunSourceBinding(sandboxSource, bundleSource),
 		MemoryBinding:   memoryBinding,
 		ManifestCfg:     opts.ManifestCfg,
 		Fetcher:         opts.Fetcher,

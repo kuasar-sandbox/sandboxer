@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,6 +173,16 @@ func TestCheckpointGroupKeepsWholePredecessorUntilAllLocal(t *testing.T) {
 			}
 			if plan.aliases["sid.sandbox"] != filepath.Base(epath) {
 				t.Fatal("predecessor retargeted current alias")
+			}
+			for _, s := range f.stores {
+				s.Close()
+			}
+			f.owner.Close()
+			if err = storage.CleanupCheckpoint(ctx, source); !errors.Is(err, ErrCheckpointMemoryReadersBusy) {
+				t.Fatalf("unfinished %s capture lost cleanup retry: %v", blocked, err)
+			}
+			if _, err := os.Stat(f.path); err != nil {
+				t.Fatalf("predecessor carrier: %v", err)
 			}
 			if blocked == "memory" {
 				finishMemory()

@@ -82,6 +82,7 @@ func (k *checkpointKeep) retainGroup(ctx context.Context, directory, sid string,
 		}
 	}
 	if !complete {
+		k.pendingGroups = true
 		aliases := maps.Clone(k.aliases)
 		defer func() { k.aliases = aliases }()
 		for _, parent := range g.Parents {

@@ -125,6 +125,12 @@ func (d *followingDiff) markModified(ctx context.Context) error {
 	return nil
 }
 func (d *followingDiff) ReadAt(p []byte, off int64) (int, error) {
+	return d.ReadAtContext(context.Background(), p, off)
+}
+func (d *followingDiff) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.closed {
@@ -139,15 +145,18 @@ func (d *followingDiff) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, io.EOF
 	}
-	return d.spec.Upper.ReadAt(context.Background(), p, uint64(off))
+	return d.spec.Upper.ReadAt(ctx, p, uint64(off))
 }
 func (d *followingDiff) withDirectRead(n int, off int64, consume func([]byte) error) error {
+	return d.withDirectReadContext(context.Background(), n, off, consume)
+}
+func (d *followingDiff) withDirectReadContext(ctx context.Context, n int, off int64, consume func([]byte) error) error {
 	if n <= 0 || n > maxDiffScratchSize {
 		return errors.New("diffstore: unbounded following read")
 	}
 	p := make([]byte, n)
 	defer clear(p)
-	if err := readFullAt(d, p, off); err != nil {
+	if err := readBackendFullAt(ctx, d, p, off); err != nil {
 		return err
 	}
 	return consume(p)
@@ -366,11 +375,16 @@ func TakeoverDisks(ctx context.Context, owner *DirectoryOwner, disks []*Disk, ge
 	for _, e := range entries {
 		e.d.mu.Lock()
 	}
-	defer func() {
-		for i := len(entries) - 1; i >= 0; i-- {
-			entries[i].d.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			for i := len(entries) - 1; i >= 0; i-- {
+				entries[i].d.mu.Unlock()
+			}
+			locked = false
 		}
-	}()
+	}
+	defer unlock()
 	for _, e := range entries {
 		if e.d.closed || e.d.active != nil || e.d.failure != nil {
 			return errors.New("diffstore: stale takeover")
@@ -396,20 +410,18 @@ func TakeoverDisks(ctx context.Context, owner *DirectoryOwner, disks []*Disk, ge
 	}
 	for _, e := range entries {
 		e.d.active = e.b
-		e.d.once.Do(func() { close(e.d.ready) })
 	}
 	success = true
-	// Do not acquire cache.mu while holding backend locks: worker selection holds
-	// cache.mu while inspecting the backend. Wake only after dropping every mu.
-	go func() {
-		for _, e := range entries {
-			e.d.mu.RLock()
-			e.d.mu.RUnlock()
-		}
-		for _, e := range entries {
-			e.c.cache.resumeWorker(e.c)
-		}
-	}()
+	// Never take cache.mu under backend locks. Finish every worker transition
+	// before publishing readiness, so an immediate capture cannot be unpaused
+	// by a delayed wake from this takeover (including across distinct caches).
+	unlock()
+	for _, e := range entries {
+		e.c.cache.resumeWorker(e.c)
+	}
+	for _, e := range entries {
+		e.d.once.Do(func() { close(e.d.ready) })
+	}
 	return nil
 }
 

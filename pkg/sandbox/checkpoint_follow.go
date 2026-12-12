@@ -71,10 +71,17 @@ func PrepareCheckpointFollower(ctx context.Context, storage *artifact.ProcessSto
 				owner.Close()
 				return nil, nil, holder.ErrConflict
 			}
-			owner.Close()
-			return nil, nil, nil
+			ids, checkErr := pins.ReopenIDs(directory, cfg)
+			checkErr = errors.Join(checkErr, owner.Close())
+			if checkErr != nil {
+				return nil, nil, checkErr
+			}
+			if len(ids) == 0 {
+				return nil, nil, nil // An older head must be materialized.
+			}
+			// Even fully local members need an exclusive successor claim.
 		}
-		if !errors.Is(err, diffstore.ErrBusy) {
+		if err != nil && !errors.Is(err, diffstore.ErrBusy) {
 			return nil, nil, err
 		}
 	}
@@ -189,6 +196,9 @@ func (f *CheckpointFollower) takeover() error {
 		state, err := f.group.State(f.directory)
 		if err != nil {
 			return err
+		}
+		if state.SaveError != nil {
+			return state.SaveError
 		}
 		if !state.Readable {
 			return fmt.Errorf("%w: checkpoint predecessor", holder.ErrUnavailable)

@@ -25,13 +25,18 @@ owned DIFF; Hole is resolved against Base by the consumer. Clean disks need no
 dirty memfd, but still participate in version registration. All members are
 prepared before the irreversible commit. A precommit failure aborts the complete
 group. After commit the old runtime never resumes; uncertain acknowledgements
-reconcile the same operation while its inherited inputs remain protected.
+reconcile the same operation while its inherited inputs remain protected. The
+committed identity remains visible if member creation is interrupted. Normal
+opens can repair missing disk completion after the writer exits, but only from
+the exact named version and generation.
 
 A same-sandbox successor protects the group and claims an exact RunID and token.
 Before takeover, selection and filesystem preflight use the frozen view. Reads
 and partial writes resolve private cache, frozen Upper, then Base. Writes and
 DISCARD remain in private cache; workers, maintenance and direct discard bypasses
-cannot mutate the active DIFF. Full cache waits are cancellable.
+cannot mutate the active DIFF. Full cache waits and frozen Upper reads preserve
+request and runtime cancellation. Fully local reopen still checks the exclusive
+successor claim under directory ownership.
 
 Once every disk is local, the Holder drains its active readers and releases
 writers and the directory without waiting for memory. The successor acquires the
@@ -39,6 +44,9 @@ complete set, rechecks identities, head, epochs and its claim, invalidates Curre
 for changed disks, retains its private cache and enables workers. Failed successor
 evidence fences offline reset/export. Another Pause waits for this transfer
 outside capture, source and lifecycle locks; earlier memory holders do not gate it.
+Worker transitions finish before readiness is published. Disk save failures wake
+dependent callers with the member and stage; safely rolled-back space reservations
+can retry from frozen inputs, while uncertain writer failures fail takeover.
 
 ## Memory history and collection
 
@@ -66,7 +74,10 @@ unreferenced version names, never another member's shared DIFF.
 A pending group protects its entire direct predecessor until both disks and
 memory are local. Logical user checkpoint removal and retention quota remain
 separate from this temporary protection. Readers and failed retryable saves keep
-their required versions and inputs. Missing sources fail explicitly.
+their required versions and inputs. Missing sources fail explicitly. Paused cleanup
+retains retry responsibility until the group is local. Running maintenance resumes
+authorized physical deletion after a verified saver exits and continues bounded
+GC after readers release their pins, without another user operation.
 
 ## Deployment and durability
 

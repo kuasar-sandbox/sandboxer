@@ -128,3 +128,41 @@ func cleanupMemoryVersions(ctx context.Context, directory string) (retErr error)
 	}
 	return nil
 }
+
+// MaintainMemoryVersions continues already-authorized physical deletion and GC
+// while a successor runs. It never creates deletion intents from stale roots.
+// The source fence and fresh records exclude revived or concurrently changed
+// identities; live writers remain responsible for their own pending output.
+func MaintainMemoryVersions(ctx context.Context, directory string) (retErr error) {
+	if _, err := os.Stat(filepath.Join(directory, "memory", "diffs")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	guard, err := LockCheckpointSources(ctx, directory)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, guard.Close()) }()
+	records, err := holder.NewStore(directory)
+	if err != nil {
+		return err
+	}
+	list, err := records.Records()
+	if err != nil {
+		return err
+	}
+	for _, r := range list {
+		if !r.Deleting || r.Deleted || len(r.Versions) == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := records.RecoverDeletion(r.ID, records.CleanupOwned)
+		if err != nil && !errors.Is(err, holder.ErrInUse) && !errors.Is(err, holder.ErrVersionBusy) {
+			return err
+		}
+	}
+	return cleanupMemoryVersions(ctx, directory)
+}

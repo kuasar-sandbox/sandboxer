@@ -383,6 +383,11 @@ func (p *PinnedDiffCheckpoints) ReopenIDs(directory string, cfg *config.Portable
 	if !os.SameFile(current, p.identity) {
 		return nil, errors.New("checkpoint source directory identity changed")
 	}
+	if p.Group != nil {
+		if err := checkpoint.CheckUnclaimed(physical, p.Group.ID); err != nil {
+			return nil, err
+		}
+	}
 	if len(p.Refs) == 0 {
 		return nil, errors.New("checkpoint source has no pinned identities")
 	}

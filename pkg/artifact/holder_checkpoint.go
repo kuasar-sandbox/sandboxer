@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -66,6 +67,9 @@ func (s *ProcessStorage) checkpointDiskLocal(directory string, g checkpoint.Mani
 	}
 }
 func (s *ProcessStorage) recoverCheckpointDisk(ctx context.Context, directory string, g checkpoint.Manifest, d checkpoint.Disk, r holder.Record) (holder.Record, error) {
+	if r.ID != d.ID || r.Origin.Kind != "disk" || r.Origin.Ref != g.ID || r.Origin.Binding != g.CheckpointID {
+		return r, holder.ErrConflict
+	}
 	if r.Complete {
 		return r, nil
 	}
@@ -77,7 +81,7 @@ func (s *ProcessStorage) recoverCheckpointDisk(ctx context.Context, directory st
 		return r, err
 	}
 	info := view.Info()
-	if view.FrozenGeneration() != d.Generation || info.BaseID != d.Info.BaseID || info.LogicalSize != d.Info.LogicalSize || info.Encrypted != d.Info.Encrypted {
+	if info.DiffID != d.Info.DiffID || view.FrozenGeneration() != d.Generation || info.BaseID != d.Info.BaseID || info.LogicalSize != d.Info.LogicalSize || info.Encrypted != d.Info.Encrypted {
 		return r, errors.Join(holder.ErrConflict, view.Close())
 	}
 	v := checkpoint.DiskVersion{Version: 1, GroupID: g.ID, DiffID: info.DiffID, CheckpointID: g.CheckpointID, Generation: view.FrozenGeneration()}
@@ -231,10 +235,10 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 			view, err := writer.Export(ctx, g.CheckpointID)
 			if errors.Is(err, diffstore.ErrNotExist) {
 				if err = pack.Replay(ctx, writer); err != nil {
-					return holder.Completion{}, nil, err
+					return holder.Completion{}, nil, fmt.Errorf("checkpoint disk %s replay: %w", d.ID, err)
 				}
-				if err = writer.Checkpoint(ctx, g.CheckpointID); err != nil {
-					return holder.Completion{}, nil, err
+				if err = writer.CheckpointForCapture(ctx, g.CheckpointID); err != nil {
+					return holder.Completion{}, nil, fmt.Errorf("checkpoint disk %s commit named version: %w", d.ID, err)
 				}
 				view, err = writer.Export(ctx, g.CheckpointID)
 			}
@@ -272,6 +276,12 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 func (s *ProcessStorage) openCheckpointMember(ctx context.Context, directory string, g checkpoint.Manifest, d checkpoint.Disk) (*diffstore.View, error) {
 	store, err := holder.NewStore(directory)
 	if err != nil {
+		return nil, err
+	}
+	if err := store.RecoverCompletion(d.ID, func(r holder.Record) error {
+		_, err := s.recoverCheckpointDisk(ctx, directory, g, d, r)
+		return err
+	}); err != nil && !errors.Is(err, holder.ErrInUse) {
 		return nil, err
 	}
 	source, err := holder.Open(ctx, store, d.ID, s.checkpointDiskLocal(directory, g, d))

@@ -705,14 +705,14 @@ func (c *Cache) read(ctx context.Context, cow *Disk, buf []byte, offset int64) (
 		}
 		c.mu.Unlock()
 		if p == nil {
-			n, err := cow.diff.ReadAt(buf[done:done+length], pos)
+			n, err := readBackendAt(ctx, cow.diff, buf[done:done+length], pos)
 			done += n
 			if err != nil {
 				return done, err
 			}
 			continue
 		}
-		err := readFullAt(cow.diff, p.data[:], key.block*cowBlockSize)
+		err := readBackendFullAt(ctx, cow.diff, p.data[:], key.block*cowBlockSize)
 		c.mu.Lock()
 		if err == nil {
 			err = c.checkLocked(ctx)
@@ -753,7 +753,7 @@ func (c *Cache) readColdRunLocked(ctx context.Context, cow *Disk, buf []byte, of
 	}
 	c.mu.Unlock()
 	length := count * cowBlockSize
-	err := cow.diff.withDirectRead(length, offset, func(plain []byte) error {
+	err := withBackendDirectRead(ctx, cow.diff, length, offset, func(plain []byte) error {
 		// Loading entries are privately owned until publication: eviction,
 		// writes and discard cannot release or change them, and the COW's
 		// operation lifetime prevents detach. Fill from owned plaintext before

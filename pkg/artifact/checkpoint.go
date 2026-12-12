@@ -63,6 +63,7 @@ type CheckpointSource = ctl.CheckpointSource
 type checkpointKeep struct {
 	groups, groupMembers, pendingDiffs map[string]bool
 	groupActive                        map[string]bool
+	pendingGroups                      bool
 	resolveLocation                    func(string) (string, error)
 	p                                  *Publisher
 	directory                          string
@@ -715,6 +716,12 @@ func (s *ProcessStorage) CleanupCheckpoint(ctx context.Context, c Checkpoint) (r
 			// A released or aborted record may still settle an unacknowledged
 			// resource receipt after a newer capture replaced the SID locator.
 			// Only terminal BaseDir destruction collects that recovery evidence.
+			// An unfinished capture temporarily retains its whole predecessor.
+			// Keep the caller's retry owner until a fresh pass can collect those
+			// roots, including when completion raced this pass's first plan.
+			if previousKeep.pendingGroups || k.pendingGroups || refreshed.pendingGroups {
+				return ErrCheckpointMemoryReadersBusy
+			}
 			return nil
 		}
 	}

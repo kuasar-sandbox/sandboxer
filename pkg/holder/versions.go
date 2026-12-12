@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"golang.org/x/sys/unix"
 )
 
 // VersionOutput reserves one named result in a shared DIFF before any writes.
@@ -63,7 +64,7 @@ func (s *Store) cleanupVersions(r Record) error {
 		}
 		store, err := diffstore.OpenMetadata(path)
 		if err != nil {
-			return err
+			return s.classifyVersionBusy(v, err)
 		}
 		if store.Info().DiffID != v.DiffID {
 			return errors.Join(ErrConflict, store.Close())
@@ -77,9 +78,66 @@ func (s *Store) cleanupVersions(r Record) error {
 		if err == nil {
 			_, err = store.GC(context.Background(), 256)
 		}
-		if err = errors.Join(err, store.Close()); err != nil {
-			return err
+		if closeErr := store.Close(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
+		if err != nil {
+			return s.classifyVersionBusy(v, err)
 		}
 	}
 	return nil
+}
+
+// ErrVersionBusy denotes physical cleanup deferred by a verified live saver of
+// this same shared DIFF. Logical deletion remains durable and must be retried.
+var ErrVersionBusy = errors.New("holder: shared version has an active saver")
+
+func (s *Store) activeVersionSaver(v VersionOutput) (bool, error) {
+	records, err := s.Records()
+	if err != nil {
+		return false, err
+	}
+	for _, r := range records {
+		if r.Origin.Kind != "memfd" || r.Complete || r.Deleting || r.Deleted || r.Provider == nil || r.Provider.Peer == nil {
+			continue
+		}
+		same := false
+		for _, output := range r.Versions {
+			same = same || (output.Path == v.Path && output.DiffID == v.DiffID)
+		}
+		if !same {
+			continue
+		}
+		alive, err := r.Provider.Peer.Alive()
+		if err != nil {
+			return false, err
+		}
+		if !alive {
+			continue
+		}
+		writer, err := lockFile(filepath.Join(s.records, s.key(r.ID)+".writer"), unix.LOCK_EX|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if err = writer.Close(); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+func (s *Store) classifyVersionBusy(v VersionOutput, err error) error {
+	if !errors.Is(err, diffstore.ErrBusy) {
+		return err
+	}
+	active, checkErr := s.activeVersionSaver(v)
+	if checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	if active {
+		return errors.Join(ErrVersionBusy, err)
+	}
+	return err
 }

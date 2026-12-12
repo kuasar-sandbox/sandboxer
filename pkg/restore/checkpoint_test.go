@@ -119,6 +119,10 @@ func TestRestoreCheckpointSameDirectoryUsesPlanAndRealDIFF(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	binding := restoredRunSourceBinding(source, nil)
+	if binding.Checkpoint == nil || binding.Checkpoint.CheckpointID != "cp" || binding.Checkpoint == source.Root.Checkpoint {
+		t.Fatal("same-directory runtime lost its immutable predecessor binding")
+	}
 	if len(opts.checkpointReopen) != 1 || opts.checkpointReopen[0] != "root" {
 		t.Fatalf("no direct reopen: %v", opts.checkpointReopen)
 	}
@@ -166,6 +170,9 @@ func TestRestoreCheckpointDifferentDirectoryMaterializes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	if restoredRunSourceBinding(source, nil).Checkpoint != nil {
+		t.Fatal("independent materialization kept the original predecessor")
+	}
 	if len(opts.checkpointReopen) != 0 || source.Root.Checkpoint != nil {
 		t.Fatal("cross-directory restore did not materialize")
 	}

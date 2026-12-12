@@ -59,6 +59,9 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 				return nil, err
 			}
 			c.FileReady = state.AllLocal
+			if state.SaveError != nil {
+				c.SaveError = state.SaveError.Error()
+			}
 			alive, err := g.Producer.Alive()
 			if err != nil {
 				return nil, err
@@ -66,6 +69,9 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 			c.SourceUnavailable = !state.Readable && (c.RuntimeRetired || !alive)
 			for _, d := range g.Disks {
 				member, err := store.Read(d.ID)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -77,6 +83,11 @@ func readGroupCapture(directory string, producer CurrentRun, id string, attempt 
 			}
 			if g.Memory != nil {
 				member, err := store.Read(g.Memory.ID)
+				if errors.Is(err, os.ErrNotExist) {
+					// Preserve the immutable identity while EnsureMembers is pending.
+					found = c
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}

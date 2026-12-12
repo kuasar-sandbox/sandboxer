@@ -198,7 +198,7 @@ func (p *FrozenPages) Replay(ctx context.Context, store *Store) error {
 			for _, page := range p.pages[at:end] {
 				blocks = append(blocks, page.block)
 			}
-			if err := store.DiscardPages(ctx, blocks); err != nil {
+			if err := store.DiscardPagesForCapture(ctx, blocks); err != nil {
 				return err
 			}
 		} else {

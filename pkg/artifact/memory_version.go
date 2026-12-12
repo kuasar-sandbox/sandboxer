@@ -289,6 +289,9 @@ func (s *ProcessStorage) saveMemoryVersion(ctx context.Context, directory string
 		if err != nil {
 			return done, err
 		}
+		if backend != nil && backend.Info().Encrypted != (key != nil) {
+			return done, errors.Join(holder.ErrConflict, backend.Close())
+		}
 		// Reapplying the exact cumulative view is safe after an interrupted save.
 	} else if predecessor != nil {
 		version, err := memorycheckpoint.ReadVersion(*predecessor)
@@ -318,7 +321,7 @@ func (s *ProcessStorage) saveMemoryVersion(ctx context.Context, directory string
 			for _, id := range ids {
 				reused = reused || id == f.Descriptor.CheckpointID
 			}
-			if !backend.CanResume(version.CheckpointID) || reused {
+			if backend.Info().Encrypted != (key != nil) || !backend.CanResume(version.CheckpointID) || reused {
 				if err = backend.Close(); err != nil {
 					return done, err
 				}

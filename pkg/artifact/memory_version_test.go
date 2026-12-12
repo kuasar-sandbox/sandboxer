@@ -3,14 +3,18 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
@@ -305,5 +309,199 @@ func TestMemoryVersionRepeatedOverwriteReclaimsSharedBlocks(t *testing.T) {
 	}
 	if _, err := os.Stat(sharedPath); !os.IsNotExist(err) {
 		t.Fatalf("unreferenced final root was not retired: %v", err)
+	}
+}
+
+func TestMemoryVersionPolicyChangeCreatesEncryptedCumulativeOutput(t *testing.T) {
+	f := newVersionFixture(t)
+	c1, r1 := f.capture(t, "plain", "", "abcd", 3, 3, 4)
+	v1, err := memorycheckpoint.ReadVersion(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MANIFEST_KEY", strings.Repeat("31", 32))
+	encrypted, err := NewProcessStorage(&config.ManifestConfig{Crypto: manifestcrypto.Config{Local: manifestcrypto.LocalAuto}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encrypted.Close()
+	f.storage = encrypted
+	c2, r2 := f.capture(t, "encrypted", c1, "xyzw", 2, 2, 0)
+	v2, err := memorycheckpoint.ReadVersion(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2.DiffID == v1.DiffID {
+		t.Fatal("auto encryption reused plaintext output")
+	}
+	info, err := diffstore.Probe(filepath.Join(f.directory, v2.Output().Path))
+	if err != nil || !info.Encrypted {
+		t.Fatalf("new output is not encrypted: %+v %v", info, err)
+	}
+	root := f.open(t, c2)
+	defer root.Close()
+	for i, want := range []byte{'a', 'y', 0, 0} {
+		p := make([]byte, 4096)
+		if _, err := root.Memory.ReadAt(context.Background(), p, uint64(i*4096)); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(p, bytes.Repeat([]byte{want}, 4096)) {
+			t.Fatalf("page %d lost inherited/changed/zero bytes", i)
+		}
+	}
+	for i, kind := range []sparse.RunKind{sparse.Data, sparse.Data, sparse.Zero, sparse.Hole} {
+		run, err := root.Memory.RunAt(uint64(i*4096), 4096)
+		if err != nil || run.Kind() != kind {
+			t.Fatalf("page %d layout: %v %v", i, run, err)
+		}
+	}
+}
+
+func TestRunningMaintenanceReclaimsMemoryAfterLastReaderCloses(t *testing.T) {
+	f := newVersionFixture(t)
+	const pages = 512
+	bits := func() *memory.CaptureView {
+		return &memory.CaptureView{Size: pages * 4096, Materialized: bytes.Repeat([]byte{255}, pages/8), Dirty: bytes.Repeat([]byte{255}, pages/8), Released: make([]byte, pages/8)}
+	}
+	c1, r1 := f.captureMap(t, "old", "", strings.Repeat("a", pages), bits())
+	v1, err := memorycheckpoint.ReadVersion(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := v1.Open(context.Background(), f.directory, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	_, r2 := f.captureMap(t, "current", c1, strings.Repeat("b", pages), bits())
+	v2, err := memorycheckpoint.ReadVersion(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1.DiffID != v2.DiffID {
+		t.Fatal("fixture did not share DIFF")
+	}
+	p := filepath.Join(f.directory, v2.Output().Path)
+	allocated := func() int64 {
+		var st unix.Stat_t
+		if err := unix.Stat(p, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Blocks * 512
+	}
+	before := allocated()
+	// A later saver owns the same DIFF while C1 has no durable reference.
+	memoryOwner, err := diffstore.LockExistingDirectory(filepath.Join(f.directory, "memory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memoryOwner.Close()
+	writer, err := diffstore.Open(p, diffstore.Options{DiffID: v2.DiffID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	process, err := resource.IdentifyProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := holder.Record{Version: holder.Version, ID: "pending-saver", Owner: r2.Owner, Origin: holder.Origin{Kind: "memfd", Ref: "pending-saver"}, Metadata: r2.Metadata, Versions: []holder.VersionOutput{{Path: v2.Output().Path, DiffID: v2.DiffID, CheckpointID: "next"}}}
+	if err = f.records.Create(pending); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := f.records.Claim([]holder.Record{pending}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Close()
+	if err = f.records.Update(pending.ID, pending.Owner, func(r *holder.Record) error {
+		r.Provider = &holder.Provider{Ref: "@kuasar.holder." + pending.Owner, Peer: &process}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.records.MarkDeleting(r1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.records.ExecuteDeletion(context.Background(), r1.ID); !errors.Is(err, holder.ErrVersionBusy) {
+		t.Fatalf("live saver did not defer physical deletion: %v", err)
+	}
+	plans := []holderDeletion{{store: f.records, id: r1.ID}}
+	if err := executeHolderDeletion(context.Background(), plans); !errors.Is(err, ErrCheckpointMemoryReadersBusy) {
+		t.Fatalf("verified saver did not defer cleanup: %v", err)
+	}
+	plans = append(plans, holderDeletion{store: f.records, id: "missing-record"})
+	if err := executeHolderDeletion(context.Background(), plans); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCheckpointMemoryReadersBusy) {
+		t.Fatalf("deferred saver hid another cleanup error: %v", err)
+	}
+	owner, err := diffstore.LockDirectory(f.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	if err = os.MkdirAll(filepath.Join(f.directory, "diffs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	maintenance, err := diffstore.NewDirectoryMaintenance(owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer maintenance.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failures := make(chan string, 8)
+	if err = maintenance.Start(ctx, func(r diffstore.DirectoryGCResult) {
+		if r.Error != "" {
+			select {
+			case failures <- r.Error:
+			default:
+			}
+		}
+	}, func(ctx context.Context) error { return MaintainMemoryVersions(ctx, f.directory) }); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = claim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = memoryOwner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// No new cleanup operation is issued after the saver releases ownership.
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		record, err := f.records.Read(r1.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.Deleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("online deletion did not resume after saver exit")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	page := make([]byte, 4096)
+	if _, err = reader.ReadAt(ctx, page, 0); err != nil || page[0] != 'a' {
+		t.Fatalf("fixed reader lost content: %v", err)
+	}
+	if err = reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Only observe allocation; no listing, cleanup, capture or GC drives progress.
+	deadline = time.Now().Add(8 * time.Second)
+	for allocated() > before-pages*4096/2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := allocated(); after > before-pages*4096/2 {
+		t.Fatalf("online GC stalled after reader exit: before=%d after=%d", before, after)
+	}
+	select {
+	case failure := <-failures:
+		t.Fatal(failure)
+	default:
 	}
 }

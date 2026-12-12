@@ -254,6 +254,8 @@ func (h *SnapshotHandler) startCheckpointMaintenance(ctx context.Context, owner 
 		if result.Error != "" && h.Logf != nil {
 			h.Logf("checkpoint maintenance diff=%s: %s", result.DiffID, result.Error)
 		}
+	}, func(ctx context.Context) error {
+		return artifact.MaintainMemoryVersions(ctx, directory)
 	}); err != nil {
 		return errors.Join(err, m.Close())
 	}

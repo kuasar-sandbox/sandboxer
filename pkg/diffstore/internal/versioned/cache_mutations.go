@@ -9,11 +9,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// SpacePressureError is returned only by WritePagesForCache after an exhausted
-// ENOSPC/EDQUOT reservation. The failed 64-page transaction wrote no Data or
-// redo and its allocated-slot cleanup succeeded. Earlier Data batches and GC
-// assistance may have committed. The Store remains healthy; the cache must
-// either finish its bounded recovery protocol or enter its own sticky failure.
+// SpacePressureError reports an exhausted ENOSPC/EDQUOT reservation from the
+// cache or capture retry APIs. The failed transaction wrote no Data or redo
+// and its allocated-slot cleanup succeeded. Earlier batches and GC assistance
+// may have committed. The Store remains healthy; the caller retains its frozen
+// inputs and either retries safely or reports its own terminal failure.
 type SpacePressureError struct{ Err error }
 
 func (e *SpacePressureError) Error() string {
@@ -42,6 +42,16 @@ func (s *Store) WritePagesForCache(ctx context.Context, pages []Page) error {
 // pages. It never writes payload. Metadata pressure may split the window, so
 // success covers the whole window but failure can leave a committed prefix.
 func (s *Store) DiscardPages(ctx context.Context, blocks []uint64) error {
+	return s.discardPages(ctx, blocks, false)
+}
+
+// DiscardPagesForCapture preserves the immutable replay input across safely
+// rolled-back ENOSPC reservations, like CheckpointForCapture.
+func (s *Store) DiscardPagesForCapture(ctx context.Context, blocks []uint64) error {
+	return s.discardPages(ctx, blocks, true)
+}
+
+func (s *Store) discardPages(ctx context.Context, blocks []uint64, retrySpace bool) error {
 	if err := WaitInitialized(s, ctx); err != nil {
 		return err
 	}
@@ -72,7 +82,7 @@ func (s *Store) DiscardPages(ctx context.Context, blocks []uint64) error {
 			s.mu.Unlock()
 			return fmt.Errorf("diffstore: metadata-only handle cannot discard payload")
 		}
-		err := s.mutateWithRedoBudget(ctx, func(tx *transaction) error {
+		err := s.mutateWithReservationPolicy(ctx, func(tx *transaction) error {
 			tx.ctrl.Current = 0
 			for i := start; i < end; {
 				j := i + 1
@@ -90,7 +100,10 @@ func (s *Store) DiscardPages(ctx context.Context, blocks []uint64) error {
 				i = j
 			}
 			return nil
-		}, maxLogPages)
+		}, maxLogPages, retrySpace)
+		if retrySpace && s.fatal == nil && spaceReservation(err) {
+			err = &SpacePressureError{Err: err}
+		}
 		s.mu.Unlock()
 		var budget *discardRedoBudget
 		if errors.As(err, &budget) && end-start > 1 {

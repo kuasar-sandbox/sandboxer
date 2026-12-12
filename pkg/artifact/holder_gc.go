@@ -108,11 +108,22 @@ func planHolderDeletion(directory string, k *checkpointKeep) ([]holderDeletion, 
 }
 
 func executeHolderDeletion(ctx context.Context, plans []holderDeletion) error {
-	var result error
+	var result, deferred error
 	for _, plan := range plans {
-		result = errors.Join(result, plan.store.ExecuteDeletion(ctx, plan.id))
+		err := plan.store.ExecuteDeletion(ctx, plan.id)
+		if errors.Is(err, holder.ErrVersionBusy) {
+			deferred = errors.Join(deferred, err)
+		} else {
+			result = errors.Join(result, err)
+		}
 	}
-	return result
+	if result != nil {
+		return result // A deferred task must never hide another task's real error.
+	}
+	if deferred != nil {
+		return errors.Join(ErrCheckpointMemoryReadersBusy, deferred)
+	}
+	return nil
 }
 
 // CleanupHolderTasks uses the same complete retained graph and object deletion
@@ -137,8 +148,8 @@ func (s *ProcessStorage) CleanupHolderTasks(ctx context.Context, c Checkpoint) e
 		return err
 	}
 	err = executeHolderDeletion(ctx, plans)
-	if busy {
-		err = errors.Join(err, ErrCheckpointMemoryReadersBusy)
+	if busy && err == nil {
+		err = ErrCheckpointMemoryReadersBusy
 	}
 	return err
 }

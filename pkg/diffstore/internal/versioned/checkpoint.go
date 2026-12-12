@@ -32,6 +32,17 @@ func (s *Store) findCheckpoint(id string, t *transaction) (uint64, checkpoint, e
 	return 0, checkpoint{}, ErrNotExist
 }
 func (s *Store) Checkpoint(ctx context.Context, id string) error {
+	return s.checkpoint(ctx, id, false)
+}
+
+// CheckpointForCapture lets a Holder retry only a safely rolled-back space
+// reservation while retaining its immutable input. Uncertain commits and
+// rollback failures retain the ordinary sticky writer failure.
+func (s *Store) CheckpointForCapture(ctx context.Context, id string) error {
+	return s.checkpoint(ctx, id, true)
+}
+
+func (s *Store) checkpoint(ctx context.Context, id string, retrySpace bool) error {
 	if err := WaitInitialized(s, ctx); err != nil {
 		return err
 	}
@@ -48,7 +59,7 @@ func (s *Store) Checkpoint(ctx context.Context, id string) error {
 	} else if !errors.Is(err, ErrNotExist) {
 		return s.fail(err)
 	}
-	return s.mutate(ctx, func(t *transaction) error {
+	err := s.mutateWithReservationPolicy(ctx, func(t *transaction) error {
 		slot, err := t.allocate(kindCheckpoint)
 		if err != nil {
 			return err
@@ -81,7 +92,11 @@ func (s *Store) Checkpoint(ctx context.Context, id string) error {
 			return fmt.Errorf("diffstore: generation exhausted")
 		}
 		return nil
-	})
+	}, 0, retrySpace)
+	if retrySpace && s.fatal == nil && spaceReservation(err) {
+		return &SpacePressureError{Err: err}
+	}
+	return err
 }
 func (s *Store) ListCheckpoints(ctx context.Context) ([]string, error) {
 	if err := WaitInitialized(s, ctx); err != nil {

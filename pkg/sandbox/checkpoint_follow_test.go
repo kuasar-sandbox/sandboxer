@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +25,12 @@ import (
 )
 
 func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
+	testCheckpointFollowerReplay(t, false)
+}
+func TestCheckpointFollowerSaveFailureWakesWaitersAndKeepsFrozenReads(t *testing.T) {
+	testCheckpointFollowerReplay(t, true)
+}
+func testCheckpointFollowerReplay(t *testing.T, failSave bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	directory := t.TempDir()
@@ -42,6 +51,12 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 	}
 	defer disk.Close()
 	if err = disk.WaitMaterialized(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = disk.WriteAt(bytes.Repeat([]byte{'i'}, 4096), 3*4096); err != nil {
+		t.Fatal(err)
+	}
+	if err = disk.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	page := bytes.Repeat([]byte{'a'}, 4096)
@@ -94,13 +109,17 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 	unblock := func() { gateOnce.Do(func() { close(gate) }) }
 	defer unblock()
 	entered := make(chan struct{})
+	var saveEntered sync.Once
 	save := tasks[0].Save
 	tasks[0].Save = func(ctx context.Context, s sparse.Source, r holder.Record) (holder.Completion, fetch.Stream, error) {
-		close(entered)
+		saveEntered.Do(func() { close(entered) })
 		select {
 		case <-gate:
 		case <-ctx.Done():
 			return holder.Completion{}, nil, ctx.Err()
+		}
+		if failSave {
+			return holder.Completion{}, nil, fmt.Errorf("injected named checkpoint save: %w", syscall.ENOSPC)
 		}
 		return save(ctx, s, r)
 	}
@@ -159,7 +178,12 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 	if err = binding.ValidateFilesystem(ctx, nil); err != nil {
 		t.Fatal("preflight touched active DIFF", err)
 	}
-	r2, err := f.Open(ctx, binding, nil, diffstore.WithCheckpoint("root", baseID))
+	cache, err := diffstore.NewCache(2*4096, 2*4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	r2, err := f.Open(ctx, binding, nil, diffstore.WithCheckpoint("root", baseID), diffstore.WithCache(cache))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +194,7 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 	if err = r2.Discard(4096, 4096); err != nil {
 		t.Fatal(err)
 	}
-	f.Start()
+	// Delay Start until H1 has released the directory; the claim still belongs to R2.
 	short, stop := context.WithTimeout(ctx, 25*time.Millisecond)
 	if err = f.Wait(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("activated while replay blocked", err)
@@ -188,8 +212,29 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	unblock()
-	if err = f.Wait(ctx); err != nil {
-		t.Fatal("takeover", err)
+	if failSave {
+		blocked := make(chan error, 1)
+		go func() { _, err := r2.WriteAtContext(ctx, []byte{1}, 2*4096); blocked <- err }()
+		f.Start()
+		err := f.Wait(ctx)
+		if err == nil || !strings.Contains(err.Error(), member.ID) || !strings.Contains(err.Error(), "named checkpoint") {
+			t.Fatalf("missing member/stage error: %v", err)
+		}
+		select {
+		case err := <-blocked:
+			if err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("cache waiter did not receive save failure: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if _, err := pins.Root.ReadAt(ctx, old, 0); err != nil || old[11] != 'a' {
+			t.Fatalf("save failure discarded frozen input: %v", err)
+		}
+		if _, err := pins.Root.ReadAt(ctx, old, 3*4096); err != nil || !bytes.Equal(old, bytes.Repeat([]byte{'i'}, 4096)) {
+			t.Fatalf("save failure discarded inherited input: %v", err)
+		}
+		return
 	}
 	select {
 	case err = <-hDone:
@@ -198,6 +243,25 @@ func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if second, _, err := PrepareCheckpointFollower(ctx, storage, pins, directory, "sid", nil, portable); !errors.Is(err, diffstore.ErrBusy) {
+		if second != nil {
+			second.Close()
+		}
+		t.Fatalf("live claim bypassed by all-local reopen: %v", err)
+	}
+	locked, err := diffstore.LockExistingDirectory(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pins.ReopenIDs(directory, portable)
+	locked.Close()
+	if !errors.Is(err, diffstore.ErrBusy) {
+		t.Fatalf("reopen under owner bypassed claim: %v", err)
+	}
+	f.Start()
+	if err = f.Wait(ctx); err != nil {
+		t.Fatal("takeover", err)
 	}
 	if f.Owner() == nil {
 		t.Fatal("missing directory owner")

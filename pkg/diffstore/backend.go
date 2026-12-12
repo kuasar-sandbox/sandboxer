@@ -120,3 +120,38 @@ func (d *checkpointDiff) scanDirtyBlocks() ([]uint64, error) {
 
 var _ diffBackend = (*diffFile)(nil)
 var _ diffBackend = (*checkpointDiff)(nil)
+
+// Context-aware Upper reads must preserve request and Disk lifetime cancellation.
+// Local backends retain their existing direct-I/O path.
+func readBackendAt(ctx context.Context, d diffBackend, p []byte, off int64) (int, error) {
+	if r, ok := d.(interface {
+		ReadAtContext(context.Context, []byte, int64) (int, error)
+	}); ok {
+		return r.ReadAtContext(ctx, p, off)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return d.ReadAt(p, off)
+}
+func readBackendFullAt(ctx context.Context, d diffBackend, p []byte, off int64) error {
+	n, err := readBackendAt(ctx, d, p, off)
+	if n == len(p) {
+		return nil
+	}
+	if err == nil {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+func withBackendDirectRead(ctx context.Context, d diffBackend, n int, off int64, consume func([]byte) error) error {
+	if r, ok := d.(interface {
+		withDirectReadContext(context.Context, int, int64, func([]byte) error) error
+	}); ok {
+		return r.withDirectReadContext(ctx, n, off, consume)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return d.withDirectRead(n, off, consume)
+}

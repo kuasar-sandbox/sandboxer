@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
@@ -40,6 +41,11 @@ func ReadCheckpointCapture(ctx context.Context, directory string, producer Curre
 		}
 	}
 	r, err := memorycheckpoint.ReadRecord(directory, checkpointID, memoryID...)
+	if errors.Is(err, os.ErrNotExist) {
+		// Only this final lookup can prove absence. Errors reading a matched
+		// group or its members above must never become an absent capture.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

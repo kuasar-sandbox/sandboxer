@@ -674,3 +674,28 @@ func (s *Store) Records() ([]Record, error) {
 	}
 	return out, nil
 }
+
+// RecoverCompletion serializes local completion repair with the live Holder's
+// writer claim. The resolver must verify the exact immutable output; absence
+// alone never permits publishing a completion or changing ownership.
+func (s *Store) RecoverCompletion(id string, resolve func(Record) error) error {
+	f, err := lockFile(filepath.Join(s.records, s.key(id)+".writer"), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return ErrInUse
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	r, err := s.Read(id)
+	if err != nil {
+		return err
+	}
+	if r.Deleted || r.Deleting {
+		return ErrDeleted
+	}
+	if r.Complete {
+		return nil
+	}
+	return resolve(r)
+}
