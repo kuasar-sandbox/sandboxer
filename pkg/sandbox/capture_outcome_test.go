@@ -257,7 +257,9 @@ func TestCheckpointMaintenanceRejectionAfterClientTimeout(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if err := <-clientDone; err == nil || !errors.Is(client.Err(), context.DeadlineExceeded) {
+	// The socket deadline can fire before the context timer publishes Err.
+	// Check the operation's translated timeout, not timer callback ordering.
+	if err := <-clientDone; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("maintenance client did not time out: %v", err)
 	}
 	select {
