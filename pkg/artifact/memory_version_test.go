@@ -26,9 +26,11 @@ import (
 )
 
 type versionFixture struct {
-	storage   *ProcessStorage
-	directory string
-	records   *holder.Store
+	storage         *ProcessStorage
+	directory       string
+	records         *holder.Store
+	skipCompletion  bool
+	captureIdentity memorycheckpoint.CaptureIdentity
 }
 
 func newVersionFixture(t *testing.T) *versionFixture {
@@ -43,7 +45,7 @@ func newVersionFixture(t *testing.T) *versionFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &versionFixture{s, dir, records}
+	return &versionFixture{storage: s, directory: dir, records: records}
 }
 
 func (f *versionFixture) capture(t *testing.T, id, parent string, data string, materialized, dirty, released byte) (string, holder.Record) {
@@ -101,7 +103,7 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = memorycheckpoint.CommitVersionedManagedObject(f.directory, owner, d, fd, ref, e, "", "", nil, memorycheckpoint.CaptureIdentity{}); err != nil {
+	if err = memorycheckpoint.CommitVersionedManagedObject(f.directory, owner, d, fd, ref, e, "", "", nil, f.captureIdentity); err != nil {
 		t.Fatal(err)
 	}
 	task, err := f.storage.HolderMemoryTask(f.directory, owner, d.MemoryID, "local", fd)
@@ -119,8 +121,10 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if local != nil {
 		local.Close()
 	}
-	if err = f.records.Commit(d.MemoryID, owner, done); err != nil {
-		t.Fatal(err)
+	if !f.skipCompletion {
+		if err = f.records.Commit(d.MemoryID, owner, done); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = top.Close(); err != nil {
 		t.Fatal(err)

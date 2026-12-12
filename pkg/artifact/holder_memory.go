@@ -31,7 +31,7 @@ func (s *ProcessStorage) HolderMemoryTask(directory, owner, id, mode string, fil
 	if err != nil {
 		return holder.Task{}, err
 	}
-	record, err = s.recoverMemoryVersion(directory, object, record)
+	record, err = s.recoverMemoryVersion(context.Background(), directory, object, record)
 	if err != nil {
 		return holder.Task{}, err
 	}

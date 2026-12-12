@@ -230,6 +230,15 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 			return nil, err
 		}
 		owners.closers = append(owners.closers, guard)
+		if !captured.Complete {
+			recovered, err := s.recoverMemoryCompletion(ctx, directory, captured)
+			if err != nil && !errors.Is(err, holder.ErrInUse) {
+				return nil, err
+			}
+			if err == nil {
+				captured = recovered
+			}
+		}
 		objectRecord = &captured
 		resolved, err := memorycheckpoint.ResolveDescriptor(directory, *descriptor)
 		if err != nil {

@@ -77,6 +77,14 @@ func (access *ProcessStorage) readGroupCapture(ctx context.Context, directory st
 						return nil, err
 					}
 				}
+				if g.Memory != nil {
+					_, err := access.recoverMemoryCompletion(ctx, directory, *g.Memory)
+					if errors.Is(err, holder.ErrInUse) {
+						pendingWriter = true
+					} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+						return nil, err
+					}
+				}
 			}
 			state, err := g.State(directory)
 			if err != nil {

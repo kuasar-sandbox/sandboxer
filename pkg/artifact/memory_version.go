@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -375,7 +376,59 @@ func (s *ProcessStorage) saveMemoryVersion(ctx context.Context, directory string
 	return holder.Completion{Ref: version.Ref(), Evidence: evidence}, nil
 }
 
-func (s *ProcessStorage) recoverMemoryVersion(directory string, f memorycheckpoint.FrozenObject, r holder.Record) (holder.Record, error) {
+// recoverMemoryCompletion serializes completion repair with the saver and binds
+// it to the immutable object observed by the caller. An active claim remains
+// authoritative even when the saved named version is already visible.
+func (s *ProcessStorage) recoverMemoryCompletion(ctx context.Context, directory string, expected holder.Record) (holder.Record, error) {
+	if err := ctx.Err(); err != nil {
+		return expected, err
+	}
+	if expected.Complete {
+		return expected, nil
+	}
+	records, err := holder.NewStore(directory)
+	if err != nil {
+		return expected, err
+	}
+	origin, err := json.Marshal(expected.Origin)
+	if err != nil {
+		return expected, err
+	}
+	validate := func(r holder.Record) error {
+		actual, err := json.Marshal(r.Origin)
+		if err != nil {
+			return err
+		}
+		if r.ID != expected.ID || r.Origin.Kind != "memfd" || !bytes.Equal(origin, actual) {
+			return holder.ErrConflict
+		}
+		return nil
+	}
+	err = records.RecoverCompletion(expected.ID, func(r holder.Record) error {
+		if err := validate(r); err != nil {
+			return err
+		}
+		frozen, current, err := memorycheckpoint.ReadObject(directory, r.ID)
+		if err != nil {
+			return err
+		}
+		if err = validate(current); err != nil {
+			return err
+		}
+		_, err = s.recoverMemoryVersion(ctx, directory, frozen, current)
+		return err
+	})
+	if err != nil {
+		return expected, err
+	}
+	current, err := records.Read(expected.ID)
+	if err == nil {
+		err = validate(current)
+	}
+	return current, err
+}
+
+func (s *ProcessStorage) recoverMemoryVersion(ctx context.Context, directory string, f memorycheckpoint.FrozenObject, r holder.Record) (holder.Record, error) {
 	if !f.Versioned || r.Complete || len(r.Versions) == 0 {
 		return r, nil
 	}
@@ -393,7 +446,7 @@ func (s *ProcessStorage) recoverMemoryVersion(directory string, f memorycheckpoi
 	if key != nil {
 		defer clear(key[:])
 	}
-	view, err := diffstore.OpenExport(context.Background(), filepath.Join(directory, output.Path), output.CheckpointID, key)
+	view, err := diffstore.OpenExport(ctx, filepath.Join(directory, output.Path), output.CheckpointID, key)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, diffstore.ErrNotExist) {
 		return r, nil
 	}
@@ -402,7 +455,7 @@ func (s *ProcessStorage) recoverMemoryVersion(directory string, f memorycheckpoi
 	}
 	info := view.Info()
 	version := memorycheckpoint.MemoryVersion{Version: 1, MemoryID: r.ID, CheckpointID: output.CheckpointID, DiffID: output.DiffID, Generation: view.FrozenGeneration(), Size: view.Size(), BaseID: memoryBaseID(f.Baseline)}
-	err = view.Close()
+	err = errors.Join(view.Close(), ctx.Err())
 	if err != nil {
 		return r, err
 	}
