@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,4 +136,110 @@ func snapshotAdmissionSocketRequest(t *testing.T, h *SnapshotHandler, req ctl.Re
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// Use the production socket adapter and handler: an ownership wait must still
+// belong to admission, so a disconnected CLI cannot capture after takeover.
+func TestCheckpointOwnershipSocketAdmissionCancellation(t *testing.T) {
+	for _, cancelBackend := range []bool{false, true} {
+		name := "client-disconnect"
+		if cancelBackend {
+			name = "backend-stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			directory, err := os.MkdirTemp("", "owner-admit-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(directory)
+			life, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ready, entered := make(chan struct{}), make(chan struct{}, 2)
+			waitCancelled := make(chan error, 2)
+			release := sync.OnceFunc(func() { close(ready) })
+			defer release()
+			var captures, rejections atomic.Int64
+			h := &SnapshotHandler{Context: life, EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeLocal,
+				CheckpointDir: directory, runtime: &Runtime{},
+				CHProcess: func() processSignaler { captures.Add(1); return nil },
+				Disks: []SnapDiskRef{{WaitOwnership: func(ctx context.Context) error {
+					entered <- struct{}{}
+					select {
+					case <-ctx.Done():
+						waitCancelled <- ctx.Err()
+						return ctx.Err()
+					case <-ready:
+						return nil
+					}
+				}}},
+			}
+			s := &ctl.Server{Path: filepath.Join(directory, "ctl.sock"),
+				SnapshotAdmissionHandler: h.snapshotAdmission(life), SnapshotHandler: h.Handle,
+				SnapshotRejected: func(req ctl.Request) { rejections.Add(1); h.rejectedCheckpoint(req) },
+			}
+			if err := s.Listen(); err != nil {
+				t.Fatal(err)
+			}
+			served := make(chan error, 1)
+			go func() { served <- s.Serve(life) }()
+			defer func() {
+				release()
+				s.Stop()
+				select {
+				case err := <-served:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Error("ctl server retained the ownership wait")
+				}
+				if captures.Load() != 0 {
+					t.Errorf("cancelled request entered capture after takeover: %d", captures.Load())
+				}
+			}()
+			c, err := net.Dial("unix", s.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := ctl.WriteMessage(c, ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next"}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ownership wait did not start")
+			}
+			if captures.Load() != 0 {
+				t.Fatal("capture started before disk ownership")
+			}
+			if cancelBackend {
+				cancel()
+			} else {
+				c.Close()
+			}
+			select {
+			case err := <-waitCancelled:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("disconnected request continued waiting for disk ownership")
+			}
+			release()
+			s.Stop()
+			select {
+			case <-s.ResponsesDone():
+			case <-time.After(2 * time.Second):
+				t.Fatal("cancelled capture response did not finish")
+			}
+			if rejections.Load() != 1 {
+				t.Fatalf("admission rejection count = %d", rejections.Load())
+			}
+			if err := h.capture.begin(); err != nil {
+				t.Fatalf("cancelled admission changed the capture gate: %v", err)
+			}
+			h.capture.finish(false)
+		})
+	}
 }

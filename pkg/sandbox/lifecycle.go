@@ -1194,7 +1194,12 @@ func (h *SnapshotHandler) snapshotAdmission(backendCtx context.Context) func(con
 		defer cancel()
 		stop := context.AfterFunc(backendCtx, cancel)
 		defer stop()
-		return h.validateCaptureRetention(ctx, req)
+		if err := h.validateCaptureRetention(ctx, req); err != nil {
+			return err
+		}
+		// Ownership may still belong to the predecessor after early resume.
+		// Keep that wait cancellable by the socket until capture is admitted.
+		return h.waitCheckpointOwnership(ctx)
 	}
 }
 
