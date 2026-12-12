@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
@@ -119,11 +120,16 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		return nil, nil, err
 	}
 	var streams []*checkpointDiskStream
+	var sources []*live.SwitchingSource
 	var directoryOwner *checkpointInputOwner
 	var once sync.Once
 	var closeErr error
 	cleanup = func() error {
 		once.Do(func() {
+			for _, source := range sources {
+				closeErr = errors.Join(closeErr, source.Close())
+				source.WaitClosed()
+			}
 			for _, stream := range streams {
 				closeErr = errors.Join(closeErr, stream.Close())
 			}
@@ -228,7 +234,15 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		}
 		stream := &checkpointDiskStream{Source: upper, close: func() error { return errors.Join(writer.Close(), pack.Close(), directoryOwner.release()) }}
 		streams = append(streams, stream)
-		task.Prepare = func(context.Context) (fetch.Stream, holder.Metadata, error) { return stream, *r.Metadata, nil }
+		// Late remote reads may outlive disk persistence. Switch their frozen
+		// input to a pinned named version before publishing completion, then
+		// release the writer without waiting for the Holder's outer readers.
+		stable, err := live.NewSwitchingStream(upper.Size(), upper.Size(), stream)
+		if err != nil {
+			return nil, cleanup, err
+		}
+		sources = append(sources, stable)
+		task.Prepare = func(context.Context) (fetch.Stream, holder.Metadata, error) { return stable, *r.Metadata, nil }
 		task.Save = func(ctx context.Context, _ sparse.Source, record holder.Record) (holder.Completion, fetch.Stream, error) {
 			// Replay is idempotent if a transient failure interrupts a batch. If the
 			// name exists, the committed result is verified instead of replayed.
@@ -251,15 +265,22 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 			v := checkpoint.DiskVersion{Version: 1, GroupID: g.ID, DiffID: d.Info.DiffID, CheckpointID: g.CheckpointID, Generation: view.FrozenGeneration()}
 			evidence, _ := json.Marshal(v)
 			done := holder.Completion{Ref: v.Ref(), Evidence: evidence}
-			if err = view.Close(); err != nil {
-				return done, nil, err
-			}
 			candidate := record
 			candidate.Complete = true
 			candidate.LocalRef = done.Ref
 			candidate.Evidence = done.Evidence
 			fixed, err := local(ctx, candidate)
-			return done, fixed, err
+			if err != nil {
+				return done, nil, errors.Join(err, view.Close())
+			}
+			if err = stable.SwitchLocal(view); err != nil {
+				return done, nil, errors.Join(err, view.Close(), fixed.Close())
+			}
+			stable.WaitRemoteDrained()
+			if err = stream.Close(); err != nil {
+				return done, nil, errors.Join(err, fixed.Close())
+			}
+			return done, fixed, nil
 		}
 		tasks = append(tasks, task)
 	}
