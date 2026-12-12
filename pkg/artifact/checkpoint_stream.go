@@ -1,0 +1,147 @@
+package artifact
+
+import (
+	"context"
+	"io"
+	"os"
+	"sync"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+)
+
+const checkpointWindowSize = diffstore.MaxPresencePages * diffstore.PageSize
+
+// checkpointStream borrows a pinned, concurrent random-access DIFF view.
+// Only Data reads start work, so metadata walks never read payload.
+// The owner must close the stream before releasing the underlying pin.
+type checkpointStream struct {
+	sparse.Source
+	mu            sync.Mutex
+	closed        bool
+	current, next checkpointWindow
+}
+
+type checkpointWindow struct {
+	offset uint64
+	buf    []byte
+	n      int
+	err    error
+	ready  chan struct{}
+}
+
+type checkpointRun struct {
+	sparse.Run
+	stream *checkpointStream
+}
+
+func (s *checkpointStream) RunAt(off, limit uint64) (sparse.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	run, err := s.Source.RunAt(off, limit)
+	if err != nil || run.Kind() != sparse.Data {
+		return run, err
+	}
+	return checkpointRun{run, s}, nil
+}
+
+func (s *checkpointStream) ReadAt(ctx context.Context, dst []byte, off uint64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, os.ErrClosed
+	}
+	return s.Source.ReadAt(ctx, dst, off)
+}
+
+func (s *checkpointStream) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.next.ready != nil {
+		<-s.next.ready
+	}
+	clear(s.current.buf)
+	clear(s.next.buf)
+	s.current, s.next = checkpointWindow{}, checkpointWindow{}
+}
+
+func (r checkpointRun) ReadAt(ctx context.Context, dst []byte, inner uint64) (int, error) {
+	s := r.stream
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, os.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if inner > r.End()-r.Offset() || uint64(len(dst)) > r.End()-r.Offset()-inner || len(dst) == 0 {
+		return r.Run.ReadAt(ctx, dst, inner)
+	}
+	off := r.Offset() + inner
+	if w := &s.current; off >= w.offset && off+uint64(len(dst)) <= w.offset+uint64(w.n) {
+		return copy(dst, w.buf[off-w.offset:]), nil
+	}
+	if w := &s.next; w.ready != nil {
+		<-w.ready
+		w.ready = nil
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if w.offset == off {
+			if w.err != nil {
+				return 0, w.err
+			}
+			if w.n >= len(dst) {
+				s.current, s.next = s.next, s.current
+				s.prefetch(ctx, off+uint64(s.current.n))
+				return copy(dst, s.current.buf[:s.current.n]), nil
+			}
+		}
+	}
+	n, err := r.Run.ReadAt(ctx, dst, inner)
+	if err == nil && n == len(dst) && n >= 64<<10 {
+		s.prefetch(ctx, off+uint64(n))
+	}
+	return n, err
+}
+
+func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
+	if off >= s.Size() {
+		return
+	}
+	w := &s.next
+	// Reuse the two slots even across discontinuities. A Hole or Zero
+	// must not allocate a data window, or evict one we already have.
+	w.offset, w.n, w.err, w.ready = off, 0, nil, make(chan struct{})
+	go func() {
+		defer close(w.ready)
+		if w.err = ctx.Err(); w.err != nil {
+			return
+		}
+		run, err := s.Source.RunAt(off, checkpointWindowSize)
+		if err != nil {
+			w.err = err
+			return
+		}
+		if run.Kind() != sparse.Data {
+			return
+		}
+		if run.Offset() != off || run.End() <= off || run.End()-off > checkpointWindowSize {
+			w.err = io.ErrUnexpectedEOF
+			return
+		}
+		if w.buf == nil {
+			w.buf = make([]byte, checkpointWindowSize)
+		}
+		length := int(run.End() - off)
+		w.n, w.err = run.ReadAt(ctx, w.buf[:length], 0)
+		if w.err == nil && w.n != length {
+			w.err = io.ErrUnexpectedEOF
+		}
+	}()
+}
