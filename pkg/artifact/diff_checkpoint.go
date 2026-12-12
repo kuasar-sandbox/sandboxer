@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +28,8 @@ type DiffCheckpointRef = CheckpointRef
 // target writer. Views are sequential sparse sources, not active BlockCOWs.
 type PinnedDiffCheckpoints struct {
 	Directory string
+	Group     *checkpoint.Manifest
+	groupPin  io.Closer
 	Root      *diffstore.View
 	Disks     map[string]*diffstore.View
 	Refs      []DiffCheckpointRef
@@ -43,6 +48,9 @@ func (p *PinnedDiffCheckpoints) Close() error {
 		}
 		if p.Root != nil {
 			p.err = errors.Join(p.err, p.Root.Close())
+		}
+		if p.groupPin != nil {
+			p.err = errors.Join(p.err, p.groupPin.Close())
 		}
 	})
 	return p.err
@@ -73,8 +81,41 @@ func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory strin
 			retErr = errors.Join(retErr, p.Close())
 		}
 	}()
+	if cp.Holder != "" {
+		store, err := holder.NewStore(dir)
+		if err != nil {
+			return nil, err
+		}
+		opening, err := store.PinOpening()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { retErr = errors.Join(retErr, opening.Close()) }()
+		p.groupPin, _, err = store.Protect(cp.Holder)
+		if err != nil {
+			return nil, err
+		}
+		g, _, err := checkpoint.Read(dir, cp.Holder)
+		if err != nil {
+			return nil, err
+		}
+		if g.CheckpointID != cp.CheckpointID || g.Generation != cp.Generation {
+			return nil, holder.ErrConflict
+		}
+		p.Group = &g
+	}
 	open := func(id string) (*diffstore.View, error) {
-		v, err := s.openCheckpointVersion(ctx, dir, cp.CheckpointID, id)
+		var v *diffstore.View
+		var err error
+		if p.Group != nil {
+			d, e := p.Group.DiskByID(id)
+			if e != nil {
+				return nil, e
+			}
+			v, err = s.openCheckpointMember(ctx, dir, *p.Group, d)
+		} else {
+			v, err = s.openCheckpointVersion(ctx, dir, cp.CheckpointID, id)
+		}
 		if err == nil {
 			p.Refs = append(p.Refs, DiffCheckpointRef{DiffID: id, ID: cp.CheckpointID})
 		}
@@ -88,7 +129,7 @@ func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory strin
 		if _, exists := p.Disks[disk.Name]; exists {
 			return nil, errors.New("checkpoint duplicate disk name")
 		}
-		if cp.Version == 2 && disk.DiffID == "" {
+		if cp.Version >= 2 && disk.DiffID == "" {
 			continue
 		}
 		view, err := open(disk.DiffID)
@@ -96,6 +137,23 @@ func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory strin
 			return nil, err
 		}
 		p.Disks[disk.Name] = view
+	}
+	if p.Group != nil {
+		if len(p.Group.Disks) != len(p.Refs) {
+			return nil, holder.ErrConflict
+		}
+		if p.Group.Disks[0].Info.DiffID != cp.Root.DiffID {
+			return nil, holder.ErrConflict
+		}
+		for _, d := range cp.Disks {
+			if d.DiffID == "" {
+				continue
+			}
+			member, e := p.Group.DiskByID(d.DiffID)
+			if e != nil || member.Name != d.Name {
+				return nil, holder.ErrConflict
+			}
+		}
 	}
 	return p, nil
 }
@@ -256,6 +314,52 @@ func deleteDirectoryDiffCheckpoints(ctx context.Context, directory string, refs 
 	return result
 }
 
+// FrozenIDs selects only immutable group metadata. It never opens an active
+// DIFF; callers must still acquire and verify the complete writer set at takeover.
+func (p *PinnedDiffCheckpoints) FrozenIDs(directory string, cfg *config.PortableSandboxConfig) ([]string, error) {
+	if p == nil || p.Group == nil || cfg == nil || !cfg.IsCheckpoint() {
+		return nil, holder.ErrConflict
+	}
+	physical, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		return nil, err
+	}
+	if physical != p.Directory {
+		return nil, nil
+	}
+	current, err := os.Stat(physical)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(current, p.identity) {
+		return nil, holder.ErrConflict
+	}
+	ids := make([]string, 1+len(cfg.Boot.Disks))
+	for i := range ids {
+		view, base := p.Root, cfg.Boot.Root
+		if i > 0 {
+			disk := cfg.Boot.Disks[i-1]
+			if disk.Unbound() {
+				continue
+			}
+			view, base = p.Disks[disk.Name], disk.PortableRootConfig
+		}
+		if view == nil {
+			return nil, holder.ErrConflict
+		}
+		info := view.Info()
+		disk, err := p.Group.DiskByID(info.DiffID)
+		if err != nil {
+			return nil, err
+		}
+		if info.BaseID != DiffCheckpointBaseID(base) || info.BaseID != disk.Info.BaseID || info.LogicalSize != disk.Info.LogicalSize {
+			return nil, holder.ErrConflict
+		}
+		ids[i] = info.DiffID
+	}
+	return ids, nil
+}
+
 // ReopenIDs checks which pinned source writers still match the live epoch.
 // Without the target directory owner this is only a read-only candidate query:
 // it provides no stability guarantee. A caller acquiring writers must repeat
@@ -278,6 +382,11 @@ func (p *PinnedDiffCheckpoints) ReopenIDs(directory string, cfg *config.Portable
 	}
 	if !os.SameFile(current, p.identity) {
 		return nil, errors.New("checkpoint source directory identity changed")
+	}
+	if p.Group != nil {
+		if err := checkpoint.CheckUnclaimed(physical, p.Group.ID); err != nil {
+			return nil, err
+		}
 	}
 	if len(p.Refs) == 0 {
 		return nil, errors.New("checkpoint source has no pinned identities")
@@ -351,6 +460,10 @@ func cleanupDiffVersionSet(ctx context.Context, directory string, keep map[strin
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".diff")
+		if len(active) > 1 && active[1][id] {
+			found[id] = true
+			continue
+		}
 		path, err := checkpointDiffPath(directory, id)
 		if err != nil {
 			return err

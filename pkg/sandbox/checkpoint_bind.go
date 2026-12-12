@@ -15,12 +15,15 @@ func bindCheckpointDisks(refs []SnapDiskRef, disks []DiskBackend) []SnapDiskRef 
 		cow := disks[i].Cow
 		refs[i].Export = func(ctx context.Context) (snapshot.ExportView, error) { return cow.OpenActiveView(ctx) }
 		refs[i].WaitMaterialized = cow.WaitMaterialized
+		refs[i].WaitOwnership = cow.WaitOwnership
+		refs[i].CheckError = cow.CaptureError
 		manager, enabled := cow.Checkpoints()
 		if !enabled {
 			continue
 		}
 		id, _, _ := manager.CheckpointInfo()
 		refs[i].DiffID = id
+		refs[i].FreezeCheckpoint = cow.FreezeCheckpoint
 		refs[i].Checkpoint = func(ctx context.Context, id string) error { return manager.Checkpoint(ctx, diffstore.CheckpointID(id)) }
 		refs[i].DeleteCheckpoint = func(ctx context.Context, id string) error {
 			return manager.DeleteCheckpoint(ctx, diffstore.CheckpointID(id))

@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -55,6 +56,9 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 	again, err := readCurrentJSON(filepath.Join(owner.Directory, currentDisksName), &locked)
 	if err != nil || !bytes.Equal(raw, again) || set.DirectoryID != owner.Identity {
 		return out, errors.New("retained state changed during admission")
+	}
+	if err := checkpoint.CheckRunOwnership(req.Directory, req.RunID); err != nil {
+		return out, err
 	}
 	cfg, err := set.validate()
 	if err != nil {

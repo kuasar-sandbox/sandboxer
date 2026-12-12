@@ -145,6 +145,9 @@ func (r Request) DropCachesEnabled() bool {
 // MergeRefEnabled reports whether a local parent memory ref is flattened into
 // the new self artifact. A missing field means true for wire compatibility.
 func (r Request) MergeRefEnabled() bool {
+	if r.Type == TypeCheckpointSnapshotRequest {
+		return true
+	}
 	return r.MergeRef == nil || *r.MergeRef
 }
 

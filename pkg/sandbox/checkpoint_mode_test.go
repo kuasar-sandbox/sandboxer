@@ -2,6 +2,8 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"strings"
 	"testing"
 
@@ -51,5 +53,33 @@ func TestCheckpointModeOverrideRejectedBeforeCapture(t *testing.T) {
 				t.Fatalf("handler: %v", err)
 			}
 		}
+	}
+}
+
+func TestCheckpointCapacityUsesFinalCapacity(t *testing.T) {
+	for _, test := range []struct {
+		capacity      string
+		enabled, fail bool
+	}{
+		{"31GiB", true, false}, {"32GiB", true, false}, {"33GiB", true, true}, {"33GiB", false, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%t", test.capacity, test.enabled), func(t *testing.T) {
+			cfg := &config.SandboxConfig{Resources: config.ResourcesConfig{Capacity: config.CapacityConfig{CPU: 1, Memory: test.capacity}}}
+			err := ValidateCheckpointCapacity(cfg, test.enabled)
+			if (err != nil) != test.fail {
+				t.Fatalf("capacity %s: %v", test.capacity, err)
+			}
+			if !test.fail {
+				return
+			}
+			_, err = Run(context.Background(), RunOptions{Cfg: cfg, EnableCheckpoint: true})
+			if err == nil || !strings.Contains(err.Error(), "32 GiB") {
+				t.Fatalf("Run reached boot: %v", err)
+			}
+			_, err = StartRuntime(context.Background(), RuntimeSpec{EnableCheckpoint: true, Resources: cfg.Resources})
+			if err == nil || !strings.Contains(err.Error(), "32 GiB") {
+				t.Fatalf("SDK reached boot: %v", err)
+			}
+		})
 	}
 }

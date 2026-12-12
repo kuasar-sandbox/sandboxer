@@ -118,7 +118,7 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			return nil, nil, errors.New("checkpoint pinned source identity mismatch")
 		}
 		for _, disk := range root.Checkpoint.Disks {
-			if disk.DiffID == "" && root.Checkpoint.Version == 2 && pins.Disks[disk.Name] == nil {
+			if disk.DiffID == "" && root.Checkpoint.Version >= 2 && pins.Disks[disk.Name] == nil {
 				continue
 			}
 			if pins.Disks[disk.Name] == nil || pins.Disks[disk.Name].Info().DiffID != disk.DiffID {

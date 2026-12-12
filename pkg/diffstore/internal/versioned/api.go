@@ -86,6 +86,8 @@ type Store struct {
 	stats         Stats
 	fatal         error
 	closed        bool
+	frozenFlag    atomic.Bool
+	gcPaused      bool
 	closedFlag    atomic.Bool
 	retiredFlag   atomic.Bool
 	fatalFlag     atomic.Pointer[storedError]
@@ -182,6 +184,9 @@ func (s *Store) Err() error {
 func (s *Store) CanResume(id string) bool { return id != "" && s.Info().CurrentCheckpoint == id }
 
 func (s *Store) healthy(ctx context.Context) error {
+	if s.frozenFlag.Load() {
+		return ErrFrozenWriter
+	}
 	if s.closed {
 		return os.ErrClosed
 	}
@@ -211,6 +216,9 @@ func (s *Store) hook(stage string) error {
 // persists the invalidation once per checkpoint cycle, even if the mapping root
 // will not change because the forthcoming write overwrites a private data slot.
 func (s *Store) MarkModified(ctx context.Context) error {
+	if s.frozenFlag.Load() {
+		return ErrFrozenWriter
+	}
 	if s.currentFlag.Load() == 0 {
 		if err := s.Err(); err != nil {
 			return err
@@ -256,7 +264,7 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 	s.closedFlag.Store(true)
-	if s.stop != nil {
+	if s.stop != nil && !s.gcPaused {
 		close(s.stop)
 	}
 	done := s.done

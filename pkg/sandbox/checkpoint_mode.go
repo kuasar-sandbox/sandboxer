@@ -3,7 +3,9 @@ package sandbox
 import (
 	"fmt"
 
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
 // NormalizeCheckpointMode fixes the carrier of newly saved checkpoint data for
@@ -31,4 +33,24 @@ func captureMode(req ctl.Request, opts RunOptions) (string, error) {
 		return NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
 	}
 	return req.SnapshotMode()
+}
+
+// ValidateCheckpointCapacity checks the final configured capacity, including disk-only use.
+func ValidateCheckpointCapacity(cfg *config.SandboxConfig, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	if cfg == nil {
+		return fmt.Errorf("checkpoint requires sandbox configuration")
+	}
+	// Shape derivation may run before a source supplies its capacity. The
+	// final runtime and restore paths require and check that resolved value.
+	if cfg.Resources.Capacity.Memory == "" {
+		return nil
+	}
+	capacity, err := cfg.CapacityMemoryBytes()
+	if err != nil {
+		return err
+	}
+	return memorycheckpoint.ValidateCapacity(capacity)
 }

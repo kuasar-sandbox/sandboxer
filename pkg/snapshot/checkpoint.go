@@ -76,10 +76,12 @@ func captureCheckpointAtFreeze(ctx context.Context, s ExportSources, sink Artifa
 		}
 		// Backend freeze has stopped guest writes. Checkpoint drains admitted
 		// writes and joins the template's final Sync/rename before registering.
-		if err := d.Checkpoint(ctx, s.CheckpointID); err != nil {
-			return nil, fmt.Errorf("checkpoint disk %d: %w", i, err)
+		if s.FrozenCheckpoint == nil {
+			if err := d.Checkpoint(ctx, s.CheckpointID); err != nil {
+				return nil, fmt.Errorf("checkpoint disk %d: %w", i, err)
+			}
+			c.created = append(c.created, d)
 		}
-		c.created = append(c.created, d)
 		if err := d.WaitMaterialized(ctx); err != nil {
 			return nil, err
 		}
@@ -87,6 +89,12 @@ func captureCheckpointAtFreeze(ctx context.Context, s ExportSources, sink Artifa
 			refs.Root.DiffID = d.DiffID
 		} else {
 			refs.Disks = append(refs.Disks, sandboxfile.CheckpointNamedDisk{Name: s.PortableConfig.Boot.Disks[i-1].Name, DiffID: d.DiffID})
+		}
+	}
+	if s.FrozenCheckpoint != nil {
+		refs.Version, refs.Holder = 3, s.FrozenCheckpoint.ID
+		if err := s.FrozenCheckpoint.Freeze(ctx, refs, s.Diffs); err != nil {
+			return nil, err
 		}
 	}
 	source, err := sandboxfile.BuildCheckpointSource(ctx, s.PortableConfig, refs)
@@ -102,6 +110,15 @@ func captureCheckpointAtFreeze(ctx context.Context, s ExportSources, sink Artifa
 		return nil, err
 	}
 	if commitRoot {
+		if s.FrozenCheckpoint != nil {
+			if err := s.FrozenCheckpoint.Commit(&Outputs{SandboxRef: out.SandboxRef, SandboxPath: out.SandboxPath}); err != nil {
+				if errors.Is(err, ErrCaptureCommitted) {
+					c.retain = true
+					out.Committed = true
+				}
+				return out, err
+			}
+		}
 		c.retain = true
 		out.Committed = true
 		if err := sink.CommitSandbox(ctx, out.SandboxRef, out.SandboxPath); err != nil {

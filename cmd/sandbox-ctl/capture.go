@@ -111,7 +111,7 @@ func captureCommand(operation string, args []string) int {
 	if err != nil {
 		return bad(err)
 	}
-	if checkpoint && memory {
+	if checkpoint && !*resume && disk == "" {
 		req.HostRetirement, err = ctl.ParseHostRetirement(os.Getenv(ctl.HostRetirementEnvironment))
 		if err != nil {
 			return bad(err)

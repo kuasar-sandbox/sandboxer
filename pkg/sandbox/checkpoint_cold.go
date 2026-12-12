@@ -48,7 +48,18 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 		opts.checkpointReleaseSources = pins.Close
 	}
 	directory := filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint")
-	if opts.EnableCheckpoint || opts.CurrentRun != nil {
+	var follower *CheckpointFollower
+	var ids []string
+	if opts.EnableCheckpoint {
+		follower, ids, err = PrepareCheckpointFollower(ctx, storage, pins, directory, opts.SandboxID, opts.CurrentRun, opts.PortableConfig)
+		if err != nil {
+			return opts, release, err
+		}
+		if follower != nil {
+			closes = append(closes, follower.Close)
+		}
+	}
+	if (opts.EnableCheckpoint || opts.CurrentRun != nil) && follower == nil {
 		opts.checkpointOwner, err = diffstore.LockDirectory(directory)
 		if err != nil {
 			return opts, release, err
@@ -60,8 +71,7 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 			}
 		}
 	}
-	var ids []string
-	if pins != nil && opts.EnableCheckpoint {
+	if pins != nil && opts.EnableCheckpoint && follower == nil {
 		ids, err = pins.ReopenIDs(directory, opts.PortableConfig)
 		if err != nil {
 			return opts, release, err
@@ -117,6 +127,7 @@ func prepareColdCheckpoint(ctx context.Context, opts RunOptions) (_ RunOptions, 
 		opts.checkpointPlan, err = PrepareCheckpointDiskPlan(opts.Cfg, nil, directory, ids)
 		if opts.checkpointPlan != nil {
 			opts.checkpointPlan.Ordinary = !opts.EnableCheckpoint
+			opts.checkpointPlan.SetFollower(follower)
 		}
 		if err != nil {
 			return opts, release, err

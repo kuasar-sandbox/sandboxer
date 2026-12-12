@@ -33,6 +33,7 @@ type Checkpoint struct {
 	Version      int                   `json:"version"`
 	CheckpointID string                `json:"checkpoint_id"`
 	Generation   string                `json:"generation,omitempty"`
+	Holder       string                `json:"holder,omitempty"`
 	Root         CheckpointDisk        `json:"root"`
 	Disks        []CheckpointNamedDisk `json:"disks"`
 }
@@ -76,8 +77,11 @@ func validDiffID(id string) bool {
 }
 
 func (c *Checkpoint) Validate(p *config.PortableSandboxConfig) error {
-	if c == nil || (c.Version != 1 && c.Version != 2) {
+	if c == nil || (c.Version != 1 && c.Version != 2 && c.Version != 3) {
 		return errors.New("sandbox Checkpoint version is unsupported")
+	}
+	if (c.Version == 3) != (c.Holder != "") || c.Version == 3 && (c.Generation == "" || !validDiffID(c.Holder)) {
+		return errors.New("sandbox Checkpoint holder identity mismatch")
 	}
 	if err := ValidateCheckpointID(c.CheckpointID); err != nil {
 		return err

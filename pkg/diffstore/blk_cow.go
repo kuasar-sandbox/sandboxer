@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
@@ -32,6 +33,7 @@ type Disk struct {
 	base      BlockReader // optional; may be nil for no base layer
 	diff      diffBackend
 	versions  *checkpointDiff
+	following *followingDiff
 	size      int64
 	bitmapMu  sync.RWMutex
 	bitmap    []uint64 // each bit = logical presence of one 4 KiB block
@@ -49,6 +51,7 @@ type Disk struct {
 	materialCancel    context.CancelFunc
 	materialDiscard   bool
 	discardOnClose    bool
+	handedOff         atomic.Bool // published before releasing the frozen admission gate
 }
 
 const (
@@ -134,6 +137,7 @@ func attachDisk(diff diffBackend, fresh *freshDiffInit, bitmap []uint64, base Bl
 		discardOnClose: options.discardOnClose,
 	}
 	cow.versions, _ = diff.(*checkpointDiff)
+	cow.following, _ = diff.(*followingDiff)
 	cow.lifeCtx, cow.cancel = context.WithCancel(context.Background())
 	cow.cache = options.cache
 	if cow.cache == nil {
@@ -409,7 +413,7 @@ func (c *Disk) writeBlockLocked(ctx context.Context, buf []byte, offset, blk int
 			return nil
 		}
 		if upper {
-			return readFullAt(c.diff, page, start)
+			return readBackendFullAt(ctx, c.diff, page, start)
 		}
 		n, err := c.readLower(ctx, page, start)
 		if err != nil {
@@ -669,7 +673,7 @@ func (c *Disk) Discard(offset, length int64) error {
 	if err := c.markModified(ctx); err != nil {
 		return err
 	}
-	if c.versions != nil {
+	if c.checkpointCapable() {
 		for block := startBlk; block < endBlk; {
 			lock := c.blockLock(block)
 			lock.Lock()
@@ -951,7 +955,15 @@ func (c *Disk) close(discard bool) error {
 			}
 			c.materialCancel()
 		}
-		c.closeErr = errors.Join(c.closeErr, c.cache.drain(context.Background(), c))
+		pending := false
+		if c.following != nil {
+			var err error
+			pending, err = c.following.closePending()
+			c.closeErr = errors.Join(c.closeErr, err)
+		}
+		if !c.handedOff.Load() && !pending {
+			c.closeErr = errors.Join(c.closeErr, c.cache.drain(context.Background(), c))
+		}
 		c.cache.detach(c)
 		if c.ownCache {
 			c.closeErr = errors.Join(c.closeErr, c.cache.Close())

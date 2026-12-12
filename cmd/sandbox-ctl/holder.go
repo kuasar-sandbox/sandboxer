@@ -6,11 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +34,10 @@ func holderCmd(args []string) int {
 	dir := fs.String("checkpoint-dir", "", "required checkpoint directory")
 	mode := fs.String("checkpoint-mode", "local", "new output format: local or bundle")
 	manifestPath := fs.String("manifest-config", "", "storage and customer-key configuration")
+	captureID := fs.String("checkpoint-ref", "", "exact committed whole-capture ID")
+	directoryFD := fs.String("directory-from", "", "inherited directory ownership FD")
+	var diskFD holderStrings
+	fs.Var(&diskFD, "disk-from", "DIFF_ID:DATA_FD:LOCK_FD:DIRTY_FD, repeat for each pending disk")
 	var upstream, refs, memFD, memRef holderStrings
 	fs.Var(&upstream, "live-from", "one [NAME=]uds:/path, tcp:host:port or fd:N upstream")
 	fs.Var(&refs, "live-ref", "complete fixed same-source reference list; repeat for each artifact")
@@ -49,11 +55,35 @@ func holderCmd(args []string) int {
 		return 2
 	}
 	fail := func(code int, err error) int { fmt.Fprintln(os.Stderr, "holder:", err); return code }
+	var group *checkpoint.Manifest
+	if *captureID != "" {
+		directory, err := filepath.Abs(*dir)
+		if err != nil || *dir == "" {
+			return fail(2, holder.ErrProtocol)
+		}
+		g, _, err := checkpoint.Read(directory, *captureID)
+		if err != nil {
+			return fail(1, err)
+		}
+		if err = g.EnsureMembers(directory); err != nil {
+			return fail(1, err)
+		}
+		group = &g
+		if g.Memory != nil && len(memRef) == 0 {
+			memRef = holderStrings{g.Memory.ID}
+		}
+		if (g.Memory == nil) != (len(memFD) == 0 && len(memRef) == 0) || g.Memory != nil && (len(memRef) != 1 || memRef[0] != g.Memory.ID) {
+			return fail(2, holder.ErrConflict)
+		}
+	} else if *directoryFD != "" || len(diskFD) != 0 {
+		return fail(2, holder.ErrProtocol)
+	}
 	managed := *ctl != "" || *cid != "" || *from != ""
 	memory := len(memFD) != 0 || len(memRef) != 0
 	if fs.NArg() != 0 || *dir == "" || (*mode != "local" && *mode != "bundle") ||
-		memory && (len(memFD) != 1 || len(memRef) != 1 || len(upstream) != 0 || len(refs) != 0) ||
-		!memory && (len(upstream) != 1 || len(refs) == 0) ||
+		memory && ((group == nil && len(memFD) != 1 || len(memFD) > 1) || len(memRef) != 1 || len(upstream) != 0 || len(refs) != 0) ||
+		group != nil && (len(upstream) != 0 || len(refs) != 0) ||
+		!memory && group == nil && (len(upstream) != 1 || len(refs) == 0) ||
 		managed && (!memory || *ctl == "" || !resource.ValidClientID(*cid) || !resource.ValidClientID(*from) || *cid == *from) {
 		return fail(2, errors.New("choose one memfd with MEM_ID, or one Live upstream with its complete refs; resource parameters are all-or-none and memfd-only"))
 	}
@@ -65,12 +95,14 @@ func holderCmd(args []string) int {
 	var input live.Input
 	var object memorycheckpoint.FrozenObject
 	if memory {
-		n, err := strconv.Atoi(memFD[0])
-		if err != nil || n < 3 {
-			return fail(2, errors.New("--mem-from must be an inherited FD >= 3"))
+		if len(memFD) != 0 {
+			n, err := strconv.Atoi(memFD[0])
+			if err != nil || n < 3 {
+				return fail(2, errors.New("--mem-from must be an inherited FD >= 3"))
+			}
+			file = os.NewFile(uintptr(n), "holder-frozen-source")
+			defer file.Close()
 		}
-		file = os.NewFile(uintptr(n), "holder-frozen-source")
-		defer file.Close()
 		object, _, err = memorycheckpoint.ReadObject(directory, memRef[0])
 		if err != nil {
 			return fail(1, err)
@@ -87,7 +119,7 @@ func holderCmd(args []string) int {
 				return fail(2, holder.ErrConflict)
 			}
 		}
-	} else {
+	} else if group == nil {
 		input, err = live.ParseInput(upstream[0])
 		if err != nil {
 			return fail(2, err)
@@ -119,7 +151,31 @@ func holderCmd(args []string) int {
 	}
 	ctx := context.Background()
 	var tasks []holder.Task
-	if memory {
+	memoryPending := memory
+	if group != nil {
+		inputs, closeInputs, err := checkpointHolderInputs(*group, *directoryFD, diskFD, file)
+		defer closeInputs()
+		if err != nil {
+			return fail(2, err)
+		}
+		inputs.Memory = file
+		var cleanup func() error
+		tasks, cleanup, err = storage.HolderCheckpointTasks(ctx, directory, group.ID, owner, *mode, inputs)
+		if err != nil {
+			return fail(1, err)
+		}
+		defer cleanup()
+		if err = closeInputs(); err != nil {
+			return fail(1, err)
+		}
+		if memory {
+			for _, task := range tasks {
+				if task.Record.ID == memRef[0] {
+					memoryPending = !task.Record.Complete
+				}
+			}
+		}
+	} else if memory {
 		task, err := storage.HolderMemoryTask(directory, owner, memRef[0], *mode, file)
 		if err != nil {
 			return fail(1, err)
@@ -139,12 +195,36 @@ func holderCmd(args []string) int {
 			defer sources.Close()
 		}
 	}
+	var account *resource.HolderClient
+	var releaseOnce sync.Once
+	var releaseErr error
+	releaseMemory := func() error {
+		releaseOnce.Do(func() {
+			if account != nil {
+				releaseErr = account.Release(ctx)
+			}
+		})
+		return releaseErr
+	}
+	if group != nil && memoryPending {
+		for i := range tasks {
+			if tasks[i].Record.ID == memRef[0] {
+				tasks[i].Released = releaseMemory
+			}
+		}
+	}
 	runtime, err := holder.NewRuntime(store, owner, tasks, !*automatic)
 	if err != nil {
 		if errors.Is(err, holder.ErrInUse) {
 			return fail(3, err)
 		}
 		return fail(1, err)
+	}
+	if group != nil {
+		if err = runtime.PrepareSources(ctx); err != nil {
+			runtime.AbortStartup()
+			return fail(1, err)
+		}
 	}
 	if err = runtime.PrepareListener(); err != nil {
 		runtime.AbortStartup()
@@ -155,8 +235,7 @@ func holderCmd(args []string) int {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	var account *resource.HolderClient
-	if runtime.Pending != 0 && managed {
+	if runtime.Pending != 0 && managed && memoryPending {
 		account, err = resource.NewHolderClient(ctx, *ctl, owner, *from, object.Producer)
 		if err != nil {
 			runtime.AbortStartup()
@@ -182,7 +261,7 @@ func holderCmd(args []string) int {
 			time.Sleep(time.Second)
 		}
 	}
-	if runtime.Pending != 0 && !managed {
+	if runtime.Pending != 0 && (!managed || !memoryPending) {
 		attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err = resource.DetachUnmanagedHolder(attempt, owner)
 		cancel()
@@ -191,7 +270,7 @@ func holderCmd(args []string) int {
 			return fail(1, err)
 		}
 	}
-	if runtime.Pending == 0 && file != nil {
+	if (runtime.Pending == 0 || !memoryPending) && file != nil {
 		file.Close()
 	}
 	for {
@@ -217,7 +296,7 @@ func holderCmd(args []string) int {
 		file.Close()
 	}
 	if account != nil {
-		err = errors.Join(err, account.Release(ctx))
+		err = errors.Join(err, releaseMemory())
 	}
 	if err != nil {
 		return fail(1, err)
