@@ -108,6 +108,12 @@ func (h *SnapshotHandler) checkpointRuntimeOutcome(id string) string {
 		if g.runtimeOutcome == ctl.RuntimeRecovering {
 			return ctl.RuntimeRecovering
 		}
+		if !g.activeCapture && g.runtimeOutcome == ctl.RuntimeUnchanged {
+			// This exact attempt was rejected before capture dispatch. Wait for
+			// maintenance, then recheck health before reporting it unchanged.
+			// An unknown outcome would let reconciliation expire and stop it.
+			return ctl.RuntimeRecovering
+		}
 		// A different operation, e.g. a slot mutation, is using the gate.
 		return ctl.RuntimeUnknown
 	}
