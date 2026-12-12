@@ -14,10 +14,21 @@ type CaptureRecord = memorycheckpoint.CaptureRecord
 // ReadCheckpointCapture reconciles exact local disk completions before a retired
 // capture can be classified as lost. Active Holder claims remain authoritative.
 func ReadCheckpointCapture(ctx context.Context, directory string, producer CurrentRun, checkpointID string, memoryID ...string) (*CaptureRecord, error) {
+	access, err := NewProcessStorage(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer access.Close()
+	return access.ReadCheckpointCapture(ctx, directory, producer, checkpointID, memoryID...)
+}
+
+// ReadCheckpointCapture uses this storage owner's local encryption policy and
+// tenant key when repairing exact disk completions.
+func (s *ProcessStorage) ReadCheckpointCapture(ctx context.Context, directory string, producer CurrentRun, checkpointID string, memoryID ...string) (*CaptureRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if group, err := readGroupCapture(ctx, directory, producer, checkpointID, memoryID); err != nil || group != nil {
+	if group, err := s.readGroupCapture(ctx, directory, producer, checkpointID, memoryID); err != nil || group != nil {
 		return group, err
 	}
 	// A logical checkpoint name may be reused by later runs. Resolve new

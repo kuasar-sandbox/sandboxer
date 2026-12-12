@@ -227,6 +227,10 @@ func (g Manifest) State(directory string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	return g.state(store.Read)
+}
+
+func (g Manifest) state(read func(string) (holder.Record, error)) (State, error) {
 	result := State{Readable: true, DisksLocal: true, AllLocal: true}
 	ids := []string{}
 	for _, d := range g.Disks {
@@ -236,7 +240,7 @@ func (g Manifest) State(directory string) (State, error) {
 		ids = append(ids, g.Memory.ID)
 	}
 	for i, id := range ids {
-		record, err := store.Read(id)
+		record, err := read(id)
 		if errors.Is(err, os.ErrNotExist) {
 			// Commit precedes deterministic member creation. A missing member
 			// is pending content, never evidence that the capture did not commit.
@@ -249,9 +253,64 @@ func (g Manifest) State(directory string) (State, error) {
 		if err != nil {
 			return State{}, err
 		}
-		if record.Deleting || record.Deleted {
-			return State{}, holder.ErrUnavailable
+		expected := g.Memory
+		if i < len(g.Disks) {
+			disk := g.diskRecord(g.Disks[i])
+			expected = &disk
 		}
+		validate := func(r holder.Record) error {
+			a, _ := json.Marshal(expected.Origin)
+			b, _ := json.Marshal(r.Origin)
+			// Owner is a mutable writer claim; the immutable origin binds content.
+			if r.ID != expected.ID || !bytes.Equal(a, b) {
+				return holder.ErrConflict
+			}
+			if r.Deleting || r.Deleted {
+				return errors.Join(holder.ErrUnavailable, holder.ErrDeleted)
+			}
+			return nil
+		}
+		readable := false
+		for {
+			if err := validate(record); err != nil {
+				return State{}, err
+			}
+			if record.Complete {
+				readable = true
+				break
+			}
+			if record.Provider == nil || record.Provider.Peer == nil {
+				break
+			}
+			peer := *record.Provider.Peer
+			alive, err := peer.Alive()
+			if err != nil {
+				return State{}, err
+			}
+			if alive {
+				readable = true
+				break
+			}
+			// Completion is committed before the provider exits. Re-read only after
+			// observing that exit so an old pending snapshot cannot become false loss.
+			next, err := read(id)
+			if err != nil {
+				return State{}, err
+			}
+			if err = validate(next); err != nil {
+				return State{}, err
+			}
+			record = next
+			if record.Complete {
+				readable = true
+				break
+			}
+			if record.Provider == nil || record.Provider.Peer == nil || *record.Provider.Peer == peer {
+				break
+			}
+			// A replacement provider must be checked independently of its predecessor.
+		}
+		result.Readable = result.Readable && readable
 		if !record.Complete {
 			if record.Error != "" && i < len(g.Disks) {
 				result.SaveError = errors.Join(result.SaveError, fmt.Errorf("checkpoint disk %s save: %s", id, record.Error))
@@ -259,15 +318,6 @@ func (g Manifest) State(directory string) (State, error) {
 			result.AllLocal = false
 			if i < len(g.Disks) {
 				result.DisksLocal = false
-			}
-			if record.Provider == nil || record.Provider.Peer == nil {
-				result.Readable = false
-			} else {
-				alive, err := record.Provider.Peer.Alive()
-				if err != nil {
-					return State{}, err
-				}
-				result.Readable = result.Readable && alive
 			}
 		}
 	}

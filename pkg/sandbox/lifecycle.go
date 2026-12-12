@@ -1102,6 +1102,7 @@ type captureGate struct {
 	fatalPing      bool
 	mu             sync.Mutex
 	active         bool
+	activeCapture  bool
 	terminal       bool
 	changed        chan struct{}
 }
@@ -1141,6 +1142,7 @@ func (g *captureGate) finish(terminal bool) {
 
 func (g *captureGate) finishLocked(terminal bool) {
 	g.active = false
+	g.activeCapture = false
 	g.terminal = g.terminal || terminal
 	if g.changed != nil {
 		close(g.changed)

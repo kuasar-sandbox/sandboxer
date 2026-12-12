@@ -44,8 +44,17 @@ func (g *captureGate) beginCapture(id string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if err := g.beginLocked(); err != nil {
+		// A maintenance operation can outlive its caller. This request has
+		// not dispatched capture, so retain its exact rejection for later
+		// reconciliation once maintenance leaves the gate. Never overwrite
+		// an active capture or reuse proof for its possibly committed ID.
+		if g.active && !g.activeCapture && !g.terminal && id != "" && g.checkpointID != id {
+			g.checkpointID = id
+			g.runtimeOutcome = ctl.RuntimeUnchanged
+		}
 		return err
 	}
+	g.activeCapture = true
 	g.checkpointID = id
 	g.runtimeOutcome = ctl.RuntimeRecovering
 	return nil

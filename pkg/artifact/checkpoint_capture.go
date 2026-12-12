@@ -13,17 +13,12 @@ import (
 
 // readGroupCapture projects whole-capture evidence. Memory readiness alone never
 // makes a group usable, and a disk-only capture carries no fictitious MemoryID.
-func readGroupCapture(ctx context.Context, directory string, producer CurrentRun, id string, attempt []string) (*CaptureRecord, error) {
+func (access *ProcessStorage) readGroupCapture(ctx context.Context, directory string, producer CurrentRun, id string, attempt []string) (*CaptureRecord, error) {
 	if _, err := os.Stat(filepath.Join(directory, ".holder")); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
 	}
-	access, err := NewProcessStorage(nil)
-	if err != nil {
-		return nil, err
-	}
-	defer access.Close()
 	store, err := holder.NewStore(directory)
 	if err != nil {
 		return nil, err

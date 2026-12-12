@@ -171,3 +171,19 @@ func TestCheckpointRuntimeQueryDuringShutdown(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointRejectedByMaintenanceCanReconcile(t *testing.T) {
+	h := runtimeOutcomeHandler()
+	h.EnableCheckpoint, h.CheckpointMode = true, ctl.SnapshotModeLocal
+	h.CheckpointDir = t.TempDir()
+	req := ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "next", HostRetirement: &ctl.HostRetirementPermit{Version: ctl.HostRetirementVersion, SandboxID: "sid", InstanceID: "instance", RunID: "run", CheckpointID: "next", OperationID: "next"}}
+	if err := h.capture.begin(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Handle(req); !errors.Is(err, ctl.ErrCaptureRejected) {
+		t.Fatalf("capture during maintenance: %v", err)
+	}
+	checkRuntimeOutcome(t, h, "next", ctl.RuntimeUnknown)
+	h.capture.finish(false)
+	checkRuntimeOutcome(t, h, "next", ctl.RuntimeUnchanged)
+}
