@@ -85,11 +85,18 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 		}
 	}
 	d := disks[i]
-	diff := snapshot.DiskDiff{Export: d.Export, SnapshotView: d.SnapshotView, WaitReady: d.WaitReady, WaitMaterialized: d.WaitMaterialized, CheckError: d.CheckError}
+	diff := snapshot.DiskDiff{FreezeCheckpoint: d.FreezeCheckpoint, Export: d.Export, SnapshotView: d.SnapshotView, WaitReady: d.WaitReady, WaitMaterialized: d.WaitMaterialized, CheckError: d.CheckError}
 	capture := func(ctx context.Context) (*snapshot.SandboxOutput, error) {
 		if req.CheckpointID != "" {
-			if opts.runtime == nil || opts.runtime.checkpointOwner == nil {
+			if opts.runtime == nil {
+				return nil, errors.New("single-disk checkpoint requires a runtime")
+			}
+			owner := opts.runtime.checkpointDirectoryOwner()
+			if owner == nil {
 				return nil, errors.New("single-disk checkpoint requires directory ownership")
+			}
+			if err := owner.Validate(); err != nil {
+				return nil, err
 			}
 			if err := d.Checkpoint(ctx, req.CheckpointID); err != nil {
 				return nil, err
@@ -97,7 +104,7 @@ func prepareSelectedCapture(ctx context.Context, req ctl.Request, opts RunOption
 			if err := d.WaitMaterialized(ctx); err != nil {
 				return nil, errors.Join(err, d.DeleteCheckpoint(context.Background(), req.CheckpointID))
 			}
-			path, err := artifact.WriteDiskCheckpointContext(ctx, opts.runtime.checkpointOwner, opts.CurrentRun, opts.SandboxID, req.CheckpointID, d.DiffID, d.Size, disk, opts.RefLocations)
+			path, err := artifact.WriteDiskCheckpointContext(ctx, owner, opts.CurrentRun, opts.SandboxID, req.CheckpointID, d.DiffID, d.Size, disk, opts.RefLocations)
 			// Once descriptor publication is attempted, preserve the version even if
 			// the filesystem's final response is uncertain.
 			if err != nil {

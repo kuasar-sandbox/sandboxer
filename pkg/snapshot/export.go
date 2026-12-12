@@ -22,6 +22,7 @@ import (
 // memfd or CH snapshot staging fields, making calls to /vm.snapshot and memory
 // scanning structurally impossible.
 type ExportSources struct {
+	FrozenCheckpoint *FrozenCheckpointCapture
 	// FrozenCapture selects a prevalidated subset while using the same guest/backend freeze.
 	FrozenCapture    func(context.Context) (*SandboxOutput, error)
 	CheckpointID     string
@@ -59,6 +60,9 @@ type SandboxOutput struct {
 // commits E as the operation root. The entire sink read stays inside the
 // quiesced window so BlockCOW SnapshotView cannot change underneath it.
 func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resumeAfter bool) (_ *SandboxOutput, retErr error) {
+	if sources.FrozenCheckpoint != nil && (resumeAfter || sources.CheckpointID == "" || sources.FrozenCheckpoint.ID == "" || sources.FrozenCheckpoint.Freeze == nil || sources.FrozenCheckpoint.Commit == nil || sources.FrozenCheckpoint.Abort == nil) {
+		return nil, errors.New("export: incomplete frozen checkpoint capability")
+	}
 	sources.checkpointState = &checkpointCapture{id: sources.CheckpointID}
 	defer func() { retErr = errors.Join(retErr, sources.checkpointState.close()) }()
 	sinkOpen := sink != nil
@@ -101,11 +105,18 @@ func Export(ctx context.Context, sources ExportSources, sink ArtifactSink, resum
 	}
 	backendsResumed := false
 	defer func() {
-		if !backendsResumed {
+		if !backendsResumed && !(committed && sources.FrozenCheckpoint != nil) {
 			sources.Quiescer.Resume()
 		}
 	}()
 
+	if sources.FrozenCheckpoint != nil {
+		defer func() {
+			if !committed {
+				retErr = errors.Join(retErr, sources.FrozenCheckpoint.Abort())
+			}
+		}()
+	}
 	dumpStart := time.Now()
 	var out *SandboxOutput
 	var err error

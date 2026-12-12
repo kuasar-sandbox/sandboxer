@@ -211,7 +211,7 @@ assert len({(r['diff_id'], r['id']) for r in refs}) == len(refs)
 PY
 }
 assert_checkpoint() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "${3:-3}" "$CP_DIR" <<'PY'
 import json, sys, zipfile
 from checkpoint_tar import open_carrier
 with open_carrier(sys.argv[1]) as carrier:
@@ -223,7 +223,13 @@ with open_carrier(sys.argv[1]) as carrier:
     assert len(names) == len(set(names)), names
     assert set(names) == {'sandbox.runtime.cfg', 'checkpoint.json'}, names
     c = json.loads(z.read('checkpoint.json'))
-    assert c['version'] == 1 and c['checkpoint_id'] == sys.argv[2], c
+    assert c['version'] == int(sys.argv[3]) and c['checkpoint_id'] == sys.argv[2], c
+    if c['version'] == 3:
+        import hashlib, pathlib
+        group=json.loads((pathlib.Path(sys.argv[1]).parent/'.holder'/(hashlib.sha256(c['holder'].encode()).hexdigest()+'.json')).read_text())
+        manifest=group['origin']['descriptor']
+        assert manifest['generation'] == c['generation'] and manifest['checkpoint_id'] == sys.argv[2], manifest
+        assert len(manifest['disks']) == 3 and all(d['generation'] > 0 for d in manifest['disks']), manifest
     assert [d['name'] for d in c['disks']] == ['scratch', 'dataset'], c
     ids = [c['root']['diff_id']] + [d['diff_id'] for d in c['disks']]
     assert len(set(ids)) == 3, c
@@ -350,7 +356,7 @@ assert_list "$PATH_ID" ""
 
 capture export export-a --resume
 E_A="$(capture_path export-a sandbox "$CP_DIR")"
-assert_checkpoint "$E_A" export-a
+assert_checkpoint "$E_A" export-a 1
 capture snapshot snapshot-b
 finish_capture
 S_B="$(capture_path snapshot-b snapshot "$CP_DIR")"
@@ -624,6 +630,14 @@ PY
     PIN_E="$(capture_path "pins-cold-source-$policy" sandbox "$CP_DIR")"
     start "pins-from-$policy" "$PIN_PATH" --config "$WORK/restore.yaml" --from "$PIN_E" --enable-checkpoint "${CRYPTO_ARGS[@]}"
     assert_no_restore_pins "$CP_DIR"
+    # Disk ownership can move before memory completion. The direct predecessor
+    # remains protected until the successor is entirely local.
+    python3 - "$CP_DIR" "pins-cold-source-$policy" <<'PY'
+from holder_records import capture, wait_complete
+import sys
+r=capture(sys.argv[1],checkpoint_id=sys.argv[2])
+wait_complete(sys.argv[1],[r["memory_id"]])
+PY
     "$BIN/sandbox-ctl" checkpoint delete --path-id "$PIN_PATH" --run-root "$RUN_ROOT" \
         --checkpoint "pins-source-$policy" --sources '{"retain":[]}' --json >"$OUT/delete-pins-source-$policy.json"
     # An active source is a durable root. A pinned reader cannot authorize its

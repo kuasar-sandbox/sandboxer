@@ -33,6 +33,7 @@ type DeriveRuntimeOptions struct {
 	// whose writer filenames do not use SandboxID. Explicit checkpoint DIFFs
 	// require a known directory. These values are retained in RuntimeSpec.
 	BaseRoot, SandboxID, PathID string
+	frozenCheckpoint            bool // capacity comes from the frozen group, never the active writer
 }
 
 // DeriveRuntimeSpec derives a host-bound cold configuration using storage and
@@ -104,6 +105,9 @@ func DeriveRuntimeSpecWithOptions(ctx context.Context, cfg *config.SandboxConfig
 			return RuntimeSpec{}, fmt.Errorf("Sandbox source binding: %w", err)
 		}
 	}
+	if err := ValidateCheckpointCapacity(clone, opts.EnableCheckpoint); err != nil {
+		return RuntimeSpec{}, err
+	}
 	var checkpointSizes []int64
 	var pins *artifact.PinnedDiffCheckpoints
 	if source := opts.Launch.SourceBinding; source != nil && source.Checkpoint != nil {
@@ -118,7 +122,7 @@ func DeriveRuntimeSpecWithOptions(ctx context.Context, cfg *config.SandboxConfig
 		}
 	}
 	if opts.EnableCheckpoint {
-		if err := deriveCheckpointTargets(clone, opts, pins); err != nil {
+		if err := deriveCheckpointTargets(clone, &opts, pins); err != nil {
 			return RuntimeSpec{}, fmt.Errorf("derive checkpoint shape: %w", err)
 		}
 	}
@@ -161,7 +165,7 @@ func normalizeDeriveRuntimeOptions(opts DeriveRuntimeOptions) (DeriveRuntimeOpti
 // capacity. A current same-directory source can instead reuse its exact DIFF,
 // whose capacity takes precedence over a template. This is a read-only hint:
 // prepareColdCheckpoint repeats ReopenIDs while holding directory ownership.
-func deriveCheckpointTargets(cfg *config.SandboxConfig, opts DeriveRuntimeOptions, pins *artifact.PinnedDiffCheckpoints) error {
+func deriveCheckpointTargets(cfg *config.SandboxConfig, opts *DeriveRuntimeOptions, pins *artifact.PinnedDiffCheckpoints) error {
 	var directory string
 	var reopen []string
 	if opts.PathID != "" {
@@ -175,7 +179,23 @@ func deriveCheckpointTargets(cfg *config.SandboxConfig, opts DeriveRuntimeOption
 				if !info.IsDir() {
 					return errors.New("checkpoint target is not a directory")
 				}
-				reopen, err = pins.ReopenIDs(directory, opts.Launch.PortableConfig)
+				if pins.Group != nil {
+					reopen, err = pins.FrozenIDs(directory, opts.Launch.PortableConfig)
+					if err == nil && len(reopen) != 0 {
+						// While H owns the directory, even a capacity probe would
+						// be an unauthorized read of its active DIFF.
+						owner, lockErr := diffstore.LockExistingDirectory(directory)
+						if lockErr == nil {
+							reopen, err = pins.ReopenIDs(directory, opts.Launch.PortableConfig)
+							err = errors.Join(err, owner.Close())
+						} else if !errors.Is(lockErr, diffstore.ErrBusy) {
+							err = lockErr
+						}
+						opts.frozenCheckpoint = len(reopen) != 0
+					}
+				} else {
+					reopen, err = pins.ReopenIDs(directory, opts.Launch.PortableConfig)
+				}
 				if err != nil {
 					return err
 				}
@@ -285,6 +305,10 @@ func deriveBoundRuntimeSpec(ctx context.Context, cfg *config.SandboxConfig, opts
 			} else {
 				diffURI = DefaultDiskDiffURI(defaultBaseDir, opts.SandboxID, fmt.Sprintf("disk%d", index-1))
 			}
+		}
+		if opts.frozenCheckpoint {
+			d.WritableCapacity = checkpointSizes[index]
+			return d, nil
 		}
 		capacity, err := runtimeWritableCapacity(ctx, diffURI, template, baseSize, diskStorage, launch.RefLocations, diffOpts)
 		d.WritableCapacity = capacity

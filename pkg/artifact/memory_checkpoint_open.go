@@ -24,6 +24,7 @@ import (
 type memoryGraphOwner struct {
 	mu          sync.Mutex // file-switch callbacks can register directories during traversal
 	closers     []io.Closer
+	opening     map[string]io.Closer
 	pins        []io.Closer
 	pool        *checkpointFilePool
 	directories map[string]bool
@@ -31,8 +32,18 @@ type memoryGraphOwner struct {
 	err         error
 }
 
+func (g *memoryGraphOwner) closeOpening() error {
+	var err error
+	for _, pin := range g.opening {
+		err = errors.Join(err, pin.Close())
+	}
+	g.opening = nil
+	return err
+}
+
 func (g *memoryGraphOwner) Close() error {
 	g.once.Do(func() {
+		g.err = errors.Join(g.err, g.closeOpening())
 		for i := len(g.closers) - 1; i >= 0; i-- {
 			if g.closers[i] != nil {
 				g.err = errors.Join(g.err, g.closers[i].Close())
@@ -173,6 +184,9 @@ func (s *ProcessStorage) OpenSnapshot(ctx context.Context, stream fetch.Stream, 
 			parent.parents = append(parent.parents, node)
 			continue
 		}
+		if err := owners.closeOpening(); err != nil {
+			return nil, err
+		}
 		transferred = true
 		return snapshotfile.ResolveLocal(stream, root.metadata, node.values, view, owners)
 	}
@@ -194,17 +208,29 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 		return nil, err
 	}
 	opts.LocalDirectory = directory
+	var objectRecord *holder.Record
 	unified := descriptor.Version == memorycheckpoint.ObjectVersion
 	if unified {
 		store, err := holder.NewStore(directory)
 		if err != nil {
 			return nil, err
 		}
-		guard, _, err := store.Protect(descriptor.MemoryID)
+		if owners.opening == nil {
+			owners.opening = make(map[string]io.Closer)
+		}
+		if owners.opening[directory] == nil {
+			pin, err := store.PinOpening()
+			if err != nil {
+				return nil, err
+			}
+			owners.opening[directory] = pin
+		}
+		guard, captured, err := store.Protect(descriptor.MemoryID)
 		if err != nil {
 			return nil, err
 		}
 		owners.closers = append(owners.closers, guard)
+		objectRecord = &captured
 		resolved, err := memorycheckpoint.ResolveDescriptor(directory, *descriptor)
 		if err != nil {
 			return nil, err
@@ -233,6 +259,26 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	cfg, err := canonicalMemoryConfig(metadata.SnapshotConfig)
 	if err != nil {
 		return nil, err
+	}
+	if objectRecord != nil && objectRecord.Complete {
+		version, err := memorycheckpoint.ReadVersion(*objectRecord)
+		if err != nil {
+			return nil, err
+		}
+		if version != nil {
+			if version.CheckpointID != descriptor.CheckpointID || version.Size != descriptor.Size || version.BaseID != memoryBaseID(cfg.FromRefs) {
+				return nil, holder.ErrConflict
+			}
+			view, err := s.openMemoryVersion(ctx, directory, *objectRecord)
+			if err != nil {
+				return nil, err
+			}
+			owners.closers = append(owners.closers, view)
+			resolved := *descriptor
+			resolved.Parents, resolved.WorkingSet = nil, false
+			metadata.LocalCheckpoint = &resolved
+			return &memoryOpenFrame{descriptor: &resolved, metadata: metadata, config: cfg, identity: filepath.Join(directory, descriptor.MemoryID), options: opts, top: view, candidates: view}, nil
+		}
 	}
 	openCarrier := func(ctx context.Context, raw string, objectCarrier bool) (fetch.Stream, error) {
 		ref, err := manifest.ParseRef(raw)
@@ -266,7 +312,7 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	var backing io.Closer
 	var backingReader io.ReaderAt
 	var backingMap *memory.CaptureView
-	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openObjectFile, SkipDirectoryPin: true}
+	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openObjectFile, SkipDirectoryPin: true, Local: s.projectedMemoryLocal(directory, *descriptor, openObjectFile)}
 	if unified {
 		opened, openErr := memorycheckpoint.OpenObject(ctx, *descriptor, options)
 		err = openErr

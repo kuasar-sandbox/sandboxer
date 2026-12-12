@@ -237,7 +237,7 @@ sandbox-ctl publish \
 
 匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
-`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。磁盘 checkpoint create 只固定 DIFF 版本，不接受 `mode`；发布时生成磁盘 payload 才使用本次 mode。内存 Holder 使用实例启动时固定的 checkpoint-mode 保存真实内存载体，后续 publish 继承它；同次物化的 E 仍使用 publish mode。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
+`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。命名整机终态捕获将整组磁盘及可选内存交给 [Checkpoint Holder](checkpoint-holder_zh.md)；单盘及纯磁盘 resume 捕获仍同步固定版本。捕获不接受 `mode`；启动时的 checkpoint-mode 选择小型 E/S 载体，新建本地内存历史使用共享的版本化 DIFF。发布为新物化的 payload 选择载体，已有文件载体仍保留原格式。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
 <a id="reference-rewriting"></a>
 
@@ -451,7 +451,7 @@ resolver 不试探其他来源。精确匹配的完整本地绑定或有效本�
 `ProcessStorage.RequiredLiveSources` 查询已知引用所需的来源，不连接外部端点、不创建接收任务；
 仅能在线读取的根在实际打开后可能揭示更多来源。
 
-实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，统一控制新 memfd 转储、Live 接收和后续 BindDisk。
+实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，控制小型 checkpoint 描述、Live 接收和后续 BindDisk。新命名内存 checkpoint 使用累计 DIFF 版本，不受这一载体选择影响。
 显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
 没有第二个启用开关。run 进程退出后，独立 Holder 进程继续完成保留的 Live 任务。各层独立切换到本地，新读不等旧读排空。
 全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
@@ -868,7 +868,7 @@ Top-level Sandbox E direct EROFS layout:
 
 `checkpoint.json` 是 canonical JSON，包含 `version`、`checkpoint_id`、可选的
 `generation`、`root: {diff_id}` 和 `disks: [{name,diff_id}, ...]`。
-Reader 接受元数据版本 1 和 2：portable config 包含槽位时，捕获写版本 2，否则写版本 1。
+Reader 接受元数据版本 1、2、3。整机终态捕获写版本 3，必须包含稳定 generation 和 holder 组 ID；同步捕获在 portable config 包含槽位时写版本 2，否则写版本 1。
 数据盘列表按名称与全部 portable 数据盘精确对应，包括未绑定槽位。名称和非空 DiffID
 在图中必须唯一；未绑定槽位的 `diff_id` 为空，根盘及所有已绑定数据盘必须有 DiffID。
 捕获 ID 为 1–128 字节 UTF-8，不能包含控制字符；DiffID 为 1–128 个 ASCII 字母、
@@ -945,7 +945,7 @@ Snapshot ZIP 与 config 同样 strict、bounded、canonical。`config.json` 和 
 
 命名本地快速捕获使用严格格式：零长度内存前缀，随后依次为 `config.json`、
 `state.json`、`snapshot.cfg` 和 `memory.checkpoint.json`。描述版本 2 只保存版本和
-MEM_ID。精确的 `.holder/<MEM_ID>.json` 内容记录持有不可变逻辑容量、内容标识的
+MEM_ID。精确的 `.holder/<sha256(MEM_ID)>.json` 内容记录持有不可变逻辑容量、内容标识的
 M/D/R 位图、角色、有序内部父层、工作集选择、捕获身份及已提交 S/E 对。外部
 `from_refs` 后缀仍在 `snapshot.cfg` 中。ID 不复用，reader 不扫描并猜测最新或唯一匹配。
 
@@ -956,7 +956,7 @@ provider 改变不改变内容身份，也不在 S 中复制可变元数据。�
 
 同一个 RecordStore 在短元数据锁下发布 provider、完成证据、错误、自有暂存路径和
 单调删除事实。更新核对当前 owner；payload I/O 和等待在锁外执行。完成记录直接打开
-准确的普通本地制品，不联系上游、不重新转储，也不扫描 payload 推断完成。
+准确的累计内存 DIFF 版本（或旧文件载体），不联系上游、不重新转储，也不扫描 payload 推断完成。新命名 checkpoint 固定归并本地历史，接受并忽略 merge_ref=false；普通快照保留原策略。
 已提交输出缺失或损坏明确报错。未完成 provider 不可用不是内容完成证明。
 
 冻结对象提交后，启动失败会保留唯一的 memfd 及其资源责任，并以有上限的退避
@@ -973,6 +973,8 @@ provider 改变不改变内容身份，也不在 S 中复制可变元数据。�
 内容记录不保存资源余额、释放 ACK 或 RAMReleased。协调器把 CID 账户保存在
 checkpoint 目录之外。旧描述版本 1 和旧已完成捕获记录仅在普通文件读取边界适配；
 成套升级前必须排空旧活动责任。
+
+整组就绪、所有权、退役、共享内存版本及升级回退要求见 [Checkpoint Holder](checkpoint-holder_zh.md)。
 
 本地 tarstream 和 Bundle 捕获都能承载该描述。Bundle 薄适配器先提交小型描述和位图，
 后台再提交 payload，各自使用普通不可变 Bundle 与既有 `file://...bundle@manifest:<key>`

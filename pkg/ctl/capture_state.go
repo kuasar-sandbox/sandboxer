@@ -11,7 +11,7 @@ import (
 )
 
 const HostRetirementVersion = 1
-const CheckpointLifecycleVersion = 2
+const CheckpointLifecycleVersion = 3
 const HostRetirementEnvironment = "SANDBOX_CHECKPOINT_RETIREMENT"
 const TypeCaptureStateRequest = "capture_state_request"
 const TypeCaptureStateResponse = "capture_state_response"
@@ -81,6 +81,7 @@ type CaptureStateQuery struct {
 }
 
 type CaptureState struct {
+	DiskRetentionSupported *bool `json:"disk_retention_supported,omitempty"`
 	// An operation query must echo all four IDs, even for RuntimeUnknown.
 	CheckpointID     string `json:"checkpoint_id,omitempty"`
 	RuntimeOutcome   string `json:"runtime_outcome,omitempty"`
@@ -94,6 +95,7 @@ type CaptureState struct {
 	MemoryID           string `json:"memory_id,omitempty"`
 	Epoch              uint64 `json:"epoch,omitempty"`
 	Pending            bool   `json:"pending"`
+	DisksPending       bool   `json:"disks_pending,omitempty"`
 }
 
 func (q CaptureStateQuery) Validate() error {

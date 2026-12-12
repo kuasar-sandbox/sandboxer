@@ -213,6 +213,9 @@ type ExportView interface {
 }
 
 func (c *Disk) checkpointBackend() (*checkpointDiff, error) {
+	if c.following != nil {
+		return c.following.backend()
+	}
 	backend := c.versions
 	if backend == nil {
 		return nil, ErrCheckpointUnsupported
@@ -222,6 +225,9 @@ func (c *Disk) checkpointBackend() (*checkpointDiff, error) {
 
 // CheckpointInfo returns the immutable identity used by the shared disk plan.
 func (c *Disk) CheckpointInfo() (diffID, baseID string, enabled bool) {
+	if c.following != nil {
+		return c.following.spec.DiffID, c.following.spec.BaseID, true
+	}
 	d, err := c.checkpointBackend()
 	if err != nil {
 		return "", "", false
@@ -247,6 +253,9 @@ func (c *Disk) CanResumeCheckpoint(id CheckpointID) bool {
 // Ready, so ongoing guest writes cannot starve entry to this boundary. The
 // worker and materializer never take opMu, and can finish Drain/publication.
 func (c *Disk) Checkpoint(ctx context.Context, id CheckpointID) error {
+	if err := c.WaitOwnership(ctx); err != nil {
+		return err
+	}
 	d, err := c.checkpointBackend()
 	if err != nil {
 		return err

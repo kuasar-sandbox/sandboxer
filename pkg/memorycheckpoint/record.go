@@ -44,6 +44,7 @@ type HolderDirectoryIdentity struct {
 }
 
 type CaptureRecord struct {
+	GroupID           string         `json:"group_id,omitempty"`
 	RuntimeClientID   string         `json:"runtime_client_id,omitempty"`
 	HolderClientID    string         `json:"holder_client_id,omitempty"`
 	SourceUnavailable bool           `json:"source_unavailable,omitempty"`
@@ -70,6 +71,12 @@ type CaptureRecord struct {
 
 func (r CaptureRecord) Validate() error {
 	if r.Version == ObjectCaptureVersion {
+		if r.GroupID != "" {
+			if !validID(r.GroupID) || !validCheckpointID(r.CheckpointID) || !r.Committed || r.SandboxRef == "" || r.RAMReleased || (r.MemoryID == "") != (r.SnapshotRef == "") {
+				return errors.New("invalid checkpoint group projection")
+			}
+			return nil
+		}
 		if !validCheckpointID(r.CheckpointID) || !validID(r.MemoryID) || !r.Committed || r.SnapshotRef == "" || r.SandboxRef == "" || r.RAMReleased {
 			return errors.New("invalid unified capture projection")
 		}

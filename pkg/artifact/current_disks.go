@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -370,6 +371,9 @@ func (s *ProcessStorage) resetCurrentDisks(ctx context.Context, directory string
 	}
 	if set.Run != run || set.DirectoryID != owner.Identity {
 		return "", errors.New("current disks belong to a different object or run")
+	}
+	if err := checkpoint.CheckRunOwnership(directory, run.RunID); err != nil {
+		return "", err
 	}
 	p, err := set.validate()
 	if err != nil {

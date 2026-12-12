@@ -66,6 +66,7 @@ type message struct {
 	Provider   *Provider `json:"provider,omitempty"`
 	Metadata   *Metadata `json:"metadata,omitempty"`
 	Code       string    `json:"code,omitempty"`
+	SaveError  string    `json:"save_error,omitempty"`
 }
 
 func writeFrame(w io.Writer, m message, body []byte) error {
@@ -163,7 +164,7 @@ func readHeader(r io.Reader) (message, error) {
 	allowed := map[string]bool{"type": true}
 	var required []string
 	switch m.Type {
-	case "open", "delete":
+	case "open", "delete", "save-status":
 		required = []string{"version", "artifact_id"}
 		if m.Version != Version || m.ArtifactID == "" {
 			return m, ErrProtocol
@@ -192,6 +193,8 @@ func readHeader(r io.Reader) (message, error) {
 		if m.Code == "" {
 			return m, ErrProtocol
 		}
+	case "save-state":
+		allowed["save_error"] = true
 	case "deleted":
 	default:
 		return m, ErrProtocol

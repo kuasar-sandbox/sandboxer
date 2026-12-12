@@ -2,6 +2,7 @@ package diffstore
 
 import (
 	"context"
+	"os"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
 )
@@ -46,8 +47,22 @@ func Probe(path string) (Info, error)               { return versioned.Probe(pat
 func OpenExport(ctx context.Context, path, id string, key *[32]byte) (*View, error) {
 	return versioned.OpenExport(ctx, path, id, key)
 }
+
 func NewDiffID() string                                  { return versioned.NewDiffID() }
 func LockDirectory(path string) (*DirectoryOwner, error) { return versioned.LockDirectory(path) }
 func LockExistingDirectory(path string) (*DirectoryOwner, error) {
 	return versioned.LockExistingDirectory(path)
+}
+
+var ErrFrozenWriter = versioned.ErrFrozenWriter
+
+func AdoptWriter(path string, data, lock *os.File, opts Options) (*Store, error) {
+	return versioned.AdoptWriter(path, data, lock, opts)
+}
+func AdoptDirectory(path, identity string, file *os.File) (*DirectoryOwner, error) {
+	return versioned.AdoptDirectory(path, identity, file)
+}
+
+func NewFrozenView(source ExportView, info Info, capture string, physical uint64) (*View, error) {
+	return versioned.NewFrozenView(source, info, capture, physical)
 }

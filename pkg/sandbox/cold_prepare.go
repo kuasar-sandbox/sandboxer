@@ -216,7 +216,7 @@ func preflightColdArtifacts(
 				if writer == "" {
 					writer = defaultURI
 				}
-				base, _, template, err := openColdDiskSource(ctx, *entry, writer, storage, locations, opts...)
+				base, _, template, err := openColdPlannedSource(ctx, *entry, writer, storage, locations, plan, i+1, opts...)
 				if err != nil {
 					return nil, fmt.Errorf("preflight %q: %w", entry.Name, err)
 				}
@@ -315,6 +315,9 @@ func preflightExt4WithBase(ctx context.Context, base diffstore.BlockReader, root
 	var cowOptions []diffstore.DiskOption
 	if len(checkpointBindings) > 0 && checkpointBindings[0] != nil {
 		b := checkpointBindings[0]
+		if b.Follower != nil {
+			return b.ValidateFilesystem(ctx, base)
+		}
 		cowOptions = append(cowOptions, diffstore.WithCheckpoint(b.DiffID, b.BaseID))
 	}
 	if codec != nil {

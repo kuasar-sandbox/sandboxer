@@ -19,6 +19,8 @@ import (
 // fixed-version pin. It creates no activity bitmap, plaintext cache or writer.
 // Empty-ID views require the caller to keep the active DIFF quiescent.
 type View struct {
+	external   FrozenSource
+	capture    string
 	mu         sync.Mutex
 	file, lock *os.File
 	info       Info
@@ -59,6 +61,9 @@ func (v *View) Close() error {
 		return nil
 	}
 	v.closed = true
+	if v.external != nil {
+		return v.external.Close()
+	}
 	err := errors.Join(v.file.Close(), v.lock.Close())
 	v.cache = nil
 	v.overlay = nil
@@ -276,6 +281,9 @@ func (v *View) RunAt(off, limit uint64) (sparse.Run, error) {
 	if limit == 0 {
 		return nil, fmt.Errorf("diffstore: zero run limit")
 	}
+	if v.external != nil {
+		return v.external.RunAt(off, limit)
+	}
 	end := v.Size()
 	if limit < end-off {
 		end = off + limit
@@ -317,6 +325,9 @@ func (v *View) ReadAt(ctx context.Context, p []byte, off uint64) (int, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if v.external != nil {
+		return v.external.ReadAt(ctx, p, off)
 	}
 	if off > v.Size() {
 		return 0, io.EOF
@@ -390,3 +401,20 @@ func (v *View) ReadAt(ctx context.Context, p []byte, off uint64) (int, error) {
 	}
 	return done, nil
 }
+
+type FrozenSource interface {
+	sparse.Source
+	io.Closer
+}
+
+// NewFrozenView wraps a protected immutable Upper whose physical named version
+// may still be preparing. The capture identity is fixed before publication and
+// survives the source's internal switch to a local version.
+func NewFrozenView(source FrozenSource, info Info, capture string, physical uint64) (*View, error) {
+	if source == nil || info.LogicalSize <= 0 || source.Size() != uint64(info.LogicalSize) || info.DiffID == "" || info.CurrentCheckpoint == "" || capture == "" {
+		return nil, fmt.Errorf("diffstore: invalid frozen source identity")
+	}
+	return &View{external: source, info: info, capture: capture, generation: physical}, nil
+}
+
+func (v *View) FrozenCaptureGeneration() string { return v.capture }

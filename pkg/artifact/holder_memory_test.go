@@ -23,8 +23,17 @@ import (
 )
 
 func TestHolderMemoryBothCarriersPreserveSparseViewAndShortDescriptor(t *testing.T) {
+	testHolderMemoryCarriers(t, false)
+}
+func TestVersionedHolderMemoryBothCarriersPreserveProjection(t *testing.T) {
+	testHolderMemoryCarriers(t, true)
+}
+func testHolderMemoryCarriers(t *testing.T, versioned bool) {
 	for _, mode := range []string{"local", "bundle"} {
 		for _, working := range []bool{false, true} {
+			if versioned && working {
+				continue
+			}
 			t.Run(mode+"/working="+map[bool]string{false: "false", true: "true"}[working], func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -77,7 +86,12 @@ func TestHolderMemoryBothCarriersPreserveSparseViewAndShortDescriptor(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err = memorycheckpoint.CommitObject(directory, owner, d, fd, snapshotRef, "manifest://"+strings.Repeat("a", 64)); err != nil {
+				if versioned {
+					err = memorycheckpoint.CommitVersionedManagedObject(directory, owner, d, fd, snapshotRef, "manifest://"+strings.Repeat("a", 64), "", "", nil, memorycheckpoint.CaptureIdentity{})
+				} else {
+					err = memorycheckpoint.CommitObject(directory, owner, d, fd, snapshotRef, "manifest://"+strings.Repeat("a", 64))
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 				task, err := storage.HolderMemoryTask(directory, owner, d.MemoryID, mode, fd)
