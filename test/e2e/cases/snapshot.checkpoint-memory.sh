@@ -391,11 +391,31 @@ hold_payload_failure second "$OUT/resumed.log"
 FIRST_MEMORY="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["memory_id"])' "$OUT/first-record.json")"
 SECOND_MEMORY="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["memory_id"])' "$OUT/second-record.json")"
 # Removing a parent backend is forbidden while the child is a durable root.
-if "$BIN/sandbox-ctl" checkpoint delete --checkpoint-dir "$CP_DIR" --producer-id "$SID" \
+# A retired disk saver may briefly own the directory before this offline check
+# reaches the source graph. Retry only that exact busy error, and still require
+# the durable-source rejection while both memory payloads remain blocked.
+python3 - "$OUT" "$FIRST_MEMORY" \
+    "$BIN/sandbox-ctl" checkpoint delete --checkpoint-dir "$CP_DIR" --producer-id "$SID" \
     --checkpoint first --memory-id "$FIRST_MEMORY" --manifest-config "$WORK/publish.yaml" \
-    --sources "$(cat "$OUT/keep-second.json")" >"$OUT/referenced-delete.json" 2>"$OUT/referenced-delete.stderr"; then
-    e2e_fail "referenced parent was revoked"
-fi
+    --sources "$(cat "$OUT/keep-second.json")" <<'PY_REFERENCED_DELETE'
+import json,pathlib,subprocess,sys,time
+out=pathlib.Path(sys.argv[1]); memory_id=sys.argv[2]
+deadline=time.monotonic()+30
+busy='checkpoint deletion incomplete: diffstore: owner or reader busy; retry the following exact references using --diff-id/--memory-id'
+while True:
+    remaining=deadline-time.monotonic()
+    assert remaining>0,'referenced-parent check remained busy for 30 seconds'
+    result=subprocess.run(sys.argv[3:],capture_output=True,text=True,timeout=remaining)
+    (out/'referenced-delete.json').write_text(result.stdout)
+    (out/'referenced-delete.stderr').write_text(result.stderr)
+    assert result.returncode==1,('referenced parent was revoked or delete failed unexpectedly',result.returncode,result.stderr)
+    if 'durable source' in result.stderr:
+        break
+    lines=result.stderr.splitlines()
+    assert len(lines)==2 and lines[0]==busy,result.stderr
+    assert json.loads(lines[1])==[{'memory_id':memory_id,'id':'first'}],result.stderr
+    time.sleep(.2)
+PY_REFERENCED_DELETE
 assert_contains "$OUT/referenced-delete.stderr" "durable source"
 
 # Restore an older branch while both obligations exist. The current locator
