@@ -55,15 +55,10 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 	_, needsTarIdentity := p.target.(*locationPublishTarget)
 	needsTarIdentity = needsTarIdentity && p.outputFormat(format) == "local"
 	if !known && needsTarIdentity {
-		_, encoded, err := tarstream.WriteTo(ctx, io.Discard, payload, source)
+		digest, err = plainCarrierDigest(ctx, payload, source)
 		if err != nil {
 			return "", err
 		}
-		decoded, err := hex.DecodeString(encoded)
-		if err != nil || len(decoded) != len(digest) {
-			return "", errors.New("frozen source: invalid canonical identity")
-		}
-		copy(digest[:], decoded)
 		known = true
 	}
 	// The private graph address is an operation-local handle. Only a tarstream
@@ -87,4 +82,20 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 	p.transientLocations[location] = true
 	p.frozenSources[ref.String()] = &preparedFrozenSource{Source: source, payload: payload, digest: digest, hasDigest: known, format: format}
 	return ref.String(), nil
+}
+
+// A carrier's keyed filename depends only on its canonical plaintext digest.
+// Encoding encrypted records for the discard pass would waste the ciphertext.
+func plainCarrierDigest(ctx context.Context, payload string, source sparse.Source) ([32]byte, error) {
+	var digest [32]byte
+	_, encoded, err := tarstream.WriteTo(ctx, io.Discard, payload, source)
+	if err != nil {
+		return digest, err
+	}
+	decoded, err := hex.DecodeString(encoded)
+	if err != nil || len(decoded) != len(digest) {
+		return digest, errors.New("invalid canonical tarstream identity")
+	}
+	copy(digest[:], decoded)
+	return digest, nil
 }
