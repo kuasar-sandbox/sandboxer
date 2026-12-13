@@ -1472,8 +1472,9 @@ func (r *Runtime) cleanupResources() (retErr error) {
 		<-committed.ownershipDone
 	}
 	retErr = errors.Join(retErr, r.releaseCheckpointProducer())
-	if f := r.spec.checkpointPlan.Following(); f != nil {
-		f.Stop()
+	follower := r.spec.checkpointPlan.Following()
+	if follower != nil {
+		follower.Stop()
 	}
 	if r.checkpointMaintenanceClose != nil {
 		retErr = errors.Join(retErr, r.checkpointMaintenanceClose())
@@ -1505,6 +1506,11 @@ func (r *Runtime) cleanupResources() (retErr error) {
 	}
 	if r.checkpointCleanup != nil {
 		retErr = errors.Join(retErr, r.checkpointCleanup())
+	} else if follower != nil {
+		// Run prepares the follower outside Launch. Its deferred Close waits
+		// for physical teardown, but the next resume can start at retirement.
+		// Release the claim and directory lock now that the disks are closed.
+		retErr = errors.Join(retErr, follower.Close())
 	}
 	// Automatic diffs are the only reason an otherwise-empty baseDir may have
 	// been created. Preserve retained files by using non-recursive Remove.

@@ -29,6 +29,9 @@ import (
 func TestCheckpointFollowerRunsAndPreflightsBeforeReplay(t *testing.T) {
 	testCheckpointFollowerReplay(t, false)
 }
+func TestCheckpointFollowerRetiresBeforePhysicalCleanup(t *testing.T) {
+	testCheckpointFollowerReplay(t, false, followerReplayOptions{retireWithMemory: true})
+}
 func TestCheckpointFollowerSaveFailureWakesWaitersAndKeepsFrozenReads(t *testing.T) {
 	testCheckpointFollowerReplay(t, true)
 }
@@ -52,6 +55,7 @@ func TestCheckpointFollowerSymlinkDirectory(t *testing.T) {
 type followerReplayOptions struct {
 	symlink               string
 	localBeforeFollow     bool
+	retireWithMemory      bool
 	failRecord            bool
 	statusDelay           time.Duration
 	persistentStatusDelay bool
@@ -500,6 +504,52 @@ func testCheckpointFollowerReplay(t *testing.T, failSave bool, options ...follow
 	}
 	if _, err = pins.Root.ReadAt(ctx, old, 0); err != nil || old[11] != 'a' {
 		t.Fatal("old checkpoint changed after takeover", err)
+	}
+	if opts.retireWithMemory {
+		testFollowerRetirement(t, ctx, plan, r2)
+	}
+}
+
+func testFollowerRetirement(t *testing.T, ctx context.Context, plan *CheckpointDiskPlan, disk *diffstore.Disk) {
+	t.Helper()
+	// Run prepares the cold follower outside Launch. Its deferred Close runs
+	// only after WaitRun joins physical cleanup, which can outlive retirement.
+	f := plan.Following()
+	exited := make(chan struct{})
+	r := &Runtime{
+		spec:       RuntimeSpec{checkpointPlan: plan},
+		disks:      []runtimeOwnedDisk{{cow: disk}},
+		exitDone:   make(chan struct{}),
+		memorySave: &checkpointMemorySave{directory: f.directory, chExited: exited, cleanupDone: make(chan struct{})},
+	}
+	defer func() {
+		close(exited)
+		if err := r.WaitMemorySave(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	go r.finishExit(ExitResult{})
+	select {
+	case <-r.exitDone:
+		if r.exit.Err != nil {
+			t.Fatal(r.exit.Err)
+		}
+	case <-ctx.Done():
+		t.Fatal("retirement waited for physical cleanup")
+	}
+	if err := checkpoint.CheckSuccessor(f.directory, f.group.ID, f.claim); !errors.Is(err, holder.ErrStale) {
+		t.Errorf("retired runtime kept its successor claim: %v", err)
+	}
+	next, err := diffstore.LockExistingDirectory(f.directory)
+	if err != nil {
+		t.Fatal("immediate resume could not acquire the checkpoint directory", err)
+	}
+	defer next.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal("deferred follower cleanup", err)
+	}
+	if err := next.Validate(); err != nil {
+		t.Fatal("deferred cleanup affected the next owner", err)
 	}
 }
 
