@@ -24,7 +24,9 @@ def read_capture(path):
                 holder=(raw.get('provider') or {}).get('peer'), holder_cid=raw['owner'],
                 runtime_cid=frozen.get('source_client_id', ''),
                 provider=raw.get('provider'), save_error=raw.get('error', ''),
-                capture_path=str(path), origin=raw['origin'])
+                capture_path=str(path), origin=raw['origin'],
+                memory_version=raw.get('evidence') if frozen.get('versioned') else None,
+                versions=raw.get('versions', []))
 
 
 def captures(directory):

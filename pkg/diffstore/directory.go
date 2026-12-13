@@ -380,7 +380,7 @@ func (m *DirectoryMaintenance) Sweep(ctx context.Context, report func(DirectoryG
 
 // Start enables independent startup and periodic maintenance. Merely creating
 // a metadata manager, listing, or deleting never schedules GC.
-func (m *DirectoryMaintenance) Start(ctx context.Context, report func(DirectoryGCResult)) error {
+func (m *DirectoryMaintenance) Start(ctx context.Context, report func(DirectoryGCResult), maintenance ...func(context.Context) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closing {
@@ -396,6 +396,11 @@ func (m *DirectoryMaintenance) Start(ctx context.Context, report func(DirectoryG
 		for {
 			if err := m.Sweep(ctx, report); err != nil && ctx.Err() == nil && report != nil {
 				report(DirectoryGCResult{State: "error", Error: err.Error()})
+			}
+			for _, maintain := range maintenance {
+				if err := maintain(ctx); err != nil && ctx.Err() == nil && report != nil {
+					report(DirectoryGCResult{State: "error", Error: err.Error()})
+				}
 			}
 			timer := time.NewTimer(time.Second)
 			select {

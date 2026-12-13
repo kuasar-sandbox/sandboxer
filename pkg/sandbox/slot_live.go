@@ -88,7 +88,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	defer cancel()
 	stop := context.AfterFunc(r.lifeCtx, cancel)
 	defer stop()
-	if !r.spec.EnableCheckpoint || r.checkpointOwner == nil {
+	if !r.spec.EnableCheckpoint || (r.checkpointDirectoryOwner() == nil && r.spec.checkpointPlan.Following() == nil) {
 		return fmt.Errorf("%w: Live bind requires checkpoint ownership", ctl.ErrDiskUnsupported)
 	}
 	if r.diskSnapshot == nil || r.diskBackends == nil || r.diskStorage == nil {
@@ -99,6 +99,9 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 		return fmt.Errorf("%w: expected run changed", ctl.ErrDiskConflict)
 	}
 	h := r.diskSnapshot
+	if err := h.waitCheckpointOwnership(ctx); err != nil {
+		return err
+	}
 	if err := h.capture.begin(); err != nil {
 		return fmt.Errorf("%w: %w", ctl.ErrDiskBusy, err)
 	}
@@ -120,7 +123,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			if r.diskInventory[old.slot].generation != old.committedGeneration {
 				return fmt.Errorf("%w: committed slot generation changed", ctl.ErrDiskConflict)
 			}
-			if err := syncDiskDirectory(r.checkpointOwner.Directory); err != nil {
+			if err := syncDiskDirectory(r.checkpointDirectoryOwner().Directory); err != nil {
 				return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
 			}
 			return nil
@@ -247,7 +250,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	}
 	access := baseAccess
 	if len(inputs) != 0 {
-		directory := filepath.Join(r.checkpointOwner.Directory, ".live", "binds", req.AttemptID)
+		directory := filepath.Join(r.checkpointDirectoryOwner().Directory, ".live", "binds", req.AttemptID)
 		var refs []string
 		for _, raw := range append([]string{req.Disk.Base}, req.Disk.BaseFromRefs...) {
 			ref, parseErr := manifest.ParseRef(raw)
@@ -312,12 +315,12 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			leave()
 			return nil, nil, err
 		}
-		if err := access.RetainLiveAccess(r.checkpointOwner); err != nil {
+		if err := access.RetainLiveAccess(r.checkpointDirectoryOwner()); err != nil {
 			leave()
 			return nil, nil, err
 		}
 		// Import only the exact saved identities for subsequent capture/restore.
-		view, closer, err := r.diskStorage.OpenCheckpointLiveAccess(context.Background(), r.checkpointOwner.Directory)
+		view, closer, err := r.diskStorage.OpenCheckpointLiveAccess(context.Background(), r.checkpointDirectoryOwner().Directory)
 		if err != nil {
 			leave()
 			return nil, nil, err
@@ -361,7 +364,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 		r.mu.Unlock()
 	}
 	if r.spec.CurrentRun != nil {
-		if err := syncDiskDirectory(r.checkpointOwner.Directory); err != nil {
+		if err := syncDiskDirectory(r.checkpointDirectoryOwner().Directory); err != nil {
 			return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
 		}
 	}

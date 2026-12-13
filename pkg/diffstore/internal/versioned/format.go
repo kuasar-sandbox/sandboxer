@@ -417,6 +417,10 @@ func openStore(path string, o Options, metadata bool) (*Store, error) {
 		lock.Close()
 		return nil, err
 	}
+	return openOwnedStore(f, lock, lockPath, o, metadata)
+}
+
+func openOwnedStore(f, lock *os.File, lockPath string, o Options, metadata bool) (*Store, error) {
 	fail := func(err error) (*Store, error) { f.Close(); lock.Close(); return nil, err }
 	b, err := readFull(f, 0)
 	if err != nil {

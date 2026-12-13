@@ -69,6 +69,7 @@ type Options struct {
 	CheckpointMode      string                   // local|bundle for newly saved checkpoint data
 	CurrentRun          *artifact.CurrentRun
 	checkpointPlan      *sandbox.CheckpointDiskPlan
+	checkpointFollower  *sandbox.CheckpointFollower
 	checkpointReopen    []string
 	checkpointOwner     *diffstore.DirectoryOwner
 	SnapshotPath        string                 // file path; mutually exclusive with SnapshotManifestKey
@@ -340,6 +341,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		opts.checkpointPlan, err = sandbox.PrepareCheckpointDiskPlan(&snapCfg, bases, filepath.Join(sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), opts.checkpointReopen)
 		if opts.checkpointPlan != nil {
 			opts.checkpointPlan.Ordinary = !opts.EnableCheckpoint
+			opts.checkpointPlan.SetFollower(opts.checkpointFollower)
 		}
 		if err != nil {
 			return -1, err
@@ -442,6 +444,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	declaredCap, err := snapCfg.CapacityMemoryBytes()
 	if err != nil {
 		return -1, fmt.Errorf("referenced Sandbox capacity: %w", err)
+	}
+	if err := sandbox.ValidateCheckpointCapacity(&snapCfg, opts.EnableCheckpoint); err != nil {
+		return -1, err
 	}
 	if declaredCap != snapCap {
 		return -1, fmt.Errorf("snapshot Capacity mismatch: CH memory zones=%d Sandbox=%d", snapCap, declaredCap)
@@ -682,6 +687,10 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		}
 	}
 
+	if f := opts.checkpointPlan.Following(); f != nil {
+		f.Start()
+		defer f.Stop()
+	}
 	// Network: when the snapshot has a virtio-net device, re-acquire its host
 	// side for this restore. tapfd mode re-runs
 	// the configured handoff (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#persistent-provider-socket-normative, idempotent) for a fresh queue
@@ -752,13 +761,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		NetMAC:    netMAC,
 		NetnsFile: netnsFile, // non-nil → launch CH inside the tap's netns
 
-		SnapCfg:        &snapCfg,
-		PortableConfig: c0,
-		SourceBinding: &sandbox.RunSourceBinding{
-			SandboxRef: sandboxSource.PortableRef, RuntimeRef: sandboxSource.RuntimeRef,
-			RelativeDir:  sandboxSource.RelativeDir,
-			BundleSource: firstBundleSource(sandboxSource.bundleSource, bundleSource),
-		},
+		SnapCfg:         &snapCfg,
+		PortableConfig:  c0,
+		SourceBinding:   restoredRunSourceBinding(sandboxSource, bundleSource),
 		MemoryBinding:   memoryBinding,
 		ManifestCfg:     opts.ManifestCfg,
 		Fetcher:         opts.Fetcher,
@@ -1039,7 +1044,7 @@ func reconstructDisk(ctx context.Context, opts Options, diffCustomerKey [32]byte
 	if opts.LocalCodec != nil {
 		cowOptions = append(cowOptions, diffstore.WithDiffEncryption(diffCustomerKey, opts.LocalRequired))
 	}
-	cow, err := diffstore.OpenDisk(diffPath, baseReader, diffInit, cowOptions...)
+	cow, err := opts.checkpointPlan.OpenDisk(ctx, diffPath, baseReader, diffInit, cowOptions...)
 	if err != nil {
 		return fail(fmt.Errorf("%s: open BlockCOW: %w", diskKey, err))
 	}
@@ -1597,6 +1602,14 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 		scheme, diffPath, ok := config.SchemeAndPath(diffURI)
 		if !ok || scheme != "file" {
 			return fmt.Errorf("%s writable diff invalid URI: %s", field, diffURI)
+		}
+		if opts.checkpointPlan.Following() != nil {
+			for _, b := range opts.checkpointPlan.Disks {
+				if b.Path == diffPath {
+					return b.ValidateFilesystem(ctx, base)
+				}
+			}
+			return errors.New("restore preflight disk absent from following plan")
 		}
 		var cowOptions []diffstore.DiskOption
 		if opts.checkpointPlan != nil {

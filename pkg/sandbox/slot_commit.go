@@ -131,7 +131,7 @@ func (r *Runtime) retainSlotTopology(ctx context.Context, cfg *config.SandboxCon
 	if h.SourceBinding != nil {
 		parent = h.SourceBinding.SandboxRef
 	}
-	return retainCurrentDiskPlan(ctx, r.diskStorage.UpdateCurrentDisks, r.checkpointOwner, r.spec.CurrentRun, cfg, c0, parent, plan, caps, locations, RunOptions{
+	return retainCurrentDiskPlan(ctx, r.diskStorage.UpdateCurrentDisks, r.checkpointDirectoryOwner(), r.spec.CurrentRun, cfg, c0, parent, plan, caps, locations, RunOptions{
 		SourceBinding: h.SourceBinding, BundleReader: h.BundleReader, BundleFetcher: h.BundleFetcher, Fetcher: h.Fetcher,
 	})
 }

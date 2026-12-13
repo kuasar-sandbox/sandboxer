@@ -32,6 +32,8 @@ type FrozenObject struct {
 	SourceClientID   string                   `json:"source_client_id,omitempty"`
 	ControllerSocket string                   `json:"controller_socket,omitempty"`
 	Capture          CaptureIdentity          `json:"capture"`
+	Versioned        bool                     `json:"versioned,omitempty"`
+	Baseline         []string                 `json:"baseline,omitempty"`
 }
 
 type CaptureIdentity struct {
@@ -40,6 +42,12 @@ type CaptureIdentity struct {
 }
 
 func (f FrozenObject) Validate() error {
+	if f.Versioned && (f.Descriptor.WorkingSet || f.Descriptor.Size > MaxCapacity || len(f.Baseline) > 64) {
+		return holder.ErrConflict
+	}
+	if !f.Versioned && len(f.Baseline) != 0 {
+		return holder.ErrConflict
+	}
 	if (f.SourceClientID == "") != (f.ControllerSocket == "") || f.SourceClientID != "" && !resource.ValidClientID(f.SourceClientID) {
 		return errors.New("memory checkpoint: incomplete managed source identity")
 	}
@@ -58,32 +66,15 @@ func CommitObject(directory, owner string, d Descriptor, file *os.File, snapshot
 // Managed identity is immutable routing information, never a quota or a
 // settlement fact. It prevents omitting the required resource wrapper.
 func CommitManagedObject(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, capture ...CaptureIdentity) error {
-	if d.Version != Version || d.Validate() != nil || file == nil {
-		return errors.New("memory checkpoint: invalid object commit")
-	}
-	producer, err := resource.IdentifyProcess(os.Getpid())
-	if err != nil {
-		return err
-	}
-	var st unix.Stat_t
-	if err = unix.Fstat(int(file.Fd()), &st); err != nil {
-		return err
-	}
-	f := FrozenObject{Descriptor: d, Producer: producer, Device: uint64(st.Dev), Inode: st.Ino, SnapshotRef: snapshotRef, SandboxRef: sandboxRef, Captured: true}
-	f.SourceClientID, f.ControllerSocket = sourceCID, controller
-	if len(capture) > 1 {
-		return holder.ErrProtocol
-	}
-	if len(capture) == 1 {
-		f.Capture = capture[0]
-	}
-	if err = f.Validate(); err != nil {
-		return err
-	}
-	if err = ValidateInherited(file, f); err != nil {
-		return err
-	}
-	description, err := json.Marshal(f)
+	return commitManagedObject(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, false, nil, capture...)
+}
+
+func CommitVersionedManagedObject(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, baseline []string, capture CaptureIdentity) error {
+	return commitManagedObject(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, true, baseline, capture)
+}
+
+func commitManagedObject(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, versioned bool, baseline []string, capture ...CaptureIdentity) error {
+	r, err := prepareManagedRecord(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, versioned, baseline, capture...)
 	if err != nil {
 		return err
 	}
@@ -91,8 +82,41 @@ func CommitManagedObject(directory, owner string, d Descriptor, file *os.File, s
 	if err != nil {
 		return err
 	}
+	return store.Create(r)
+}
+func prepareManagedRecord(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, versioned bool, baseline []string, capture ...CaptureIdentity) (holder.Record, error) {
+	if d.Version != Version || d.Validate() != nil || file == nil {
+		return holder.Record{}, errors.New("memory checkpoint: invalid object commit")
+	}
+	producer, err := resource.IdentifyProcess(os.Getpid())
+	if err != nil {
+		return holder.Record{}, err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(int(file.Fd()), &st); err != nil {
+		return holder.Record{}, err
+	}
+	f := FrozenObject{Descriptor: d, Producer: producer, Device: uint64(st.Dev), Inode: st.Ino, SnapshotRef: snapshotRef, SandboxRef: sandboxRef, Captured: true}
+	f.SourceClientID, f.ControllerSocket = sourceCID, controller
+	f.Versioned, f.Baseline = versioned, append([]string(nil), baseline...)
+	if len(capture) > 1 {
+		return holder.Record{}, holder.ErrProtocol
+	}
+	if len(capture) == 1 {
+		f.Capture = capture[0]
+	}
+	if err = f.Validate(); err != nil {
+		return holder.Record{}, err
+	}
+	if err = ValidateInherited(file, f); err != nil {
+		return holder.Record{}, err
+	}
+	description, err := json.Marshal(f)
+	if err != nil {
+		return holder.Record{}, err
+	}
 	metadata := holder.Metadata{Role: "memory", Entry: "memory", Size: d.Size, PayloadSize: d.Size}
-	return store.Create(holder.Record{Version: holder.Version, ID: d.MemoryID, Owner: owner, Origin: holder.Origin{Kind: "memfd", Ref: d.MemoryID, Descriptor: description}, Metadata: &metadata})
+	return holder.Record{Version: holder.Version, ID: d.MemoryID, Owner: owner, Origin: holder.Origin{Kind: "memfd", Ref: d.MemoryID, Descriptor: description}, Metadata: &metadata}, nil
 }
 
 func ReadObject(directory, id string) (FrozenObject, holder.Record, error) {
@@ -247,9 +271,13 @@ func OpenObject(ctx context.Context, d Descriptor, opts OpenOptions) (*ObjectBac
 	if err != nil {
 		return nil, err
 	}
-	source, err := holder.Open(ctx, store, d.MemoryID, func(ctx context.Context, r holder.Record) (fetch.Stream, error) {
-		return opts.OpenFile(ctx, r.LocalRef)
-	})
+	local := opts.Local
+	if local == nil {
+		local = func(ctx context.Context, r holder.Record) (fetch.Stream, error) {
+			return opts.OpenFile(ctx, r.LocalRef)
+		}
+	}
+	source, err := holder.Open(ctx, store, d.MemoryID, local)
 	if err != nil {
 		return nil, err
 	}
@@ -258,4 +286,10 @@ func OpenObject(ctx context.Context, d Descriptor, opts OpenOptions) (*ObjectBac
 		return nil, holder.ErrConflict
 	}
 	return &ObjectBacking{Map: view, Reader: objectReader{source}, source: source}, nil
+}
+
+// VersionedRecord prepares immutable member evidence without committing it. A
+// whole checkpoint commits its manifest before installing this projection.
+func VersionedRecord(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, baseline []string, capture CaptureIdentity) (holder.Record, error) {
+	return prepareManagedRecord(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, true, baseline, capture)
 }

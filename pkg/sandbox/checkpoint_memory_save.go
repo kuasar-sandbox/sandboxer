@@ -35,6 +35,7 @@ type checkpointResourceHooks interface {
 }
 
 type checkpointMemorySave struct {
+	group                                        *frozenCheckpointGroup
 	hooks                                        checkpointResourceHooks
 	parents, external                            []string
 	file                                         *os.File
@@ -99,7 +100,7 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err != nil || !retain {
 		return nil, err
 	}
-	parents, external, err := checkpointMemoryParents(ctx, opts, !req.MergeRefEnabled())
+	parents, external, err := checkpointMemoryParents(ctx, opts, false)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: memory history: %w", err)
 	}
@@ -213,7 +214,11 @@ func (s *checkpointMemorySave) abort() error {
 	if s.hooks != nil {
 		s.hooks.AbortBudgetFreeze()
 	}
-	return errors.Join(s.file.Close(), s.releasePreparation())
+	var groupErr error
+	if s.group != nil {
+		groupErr = s.group.abort()
+	}
+	return errors.Join(groupErr, closeFrozenSource(s.file), s.releasePreparation())
 }
 func (s *checkpointMemorySave) releasePreparation() error {
 	if s.preparation == nil {
@@ -226,6 +231,11 @@ func (s *checkpointMemorySave) releasePreparation() error {
 func (s *checkpointMemorySave) capture(opts RunOptions, parents []string, working bool) *snapshot.FrozenMemoryCapture {
 	return &snapshot.FrozenMemoryCapture{
 		Build: func(ctx context.Context, sink snapshot.ArtifactSink, configJSON, stateJSON, snapshotConfig []byte, view *memory.CaptureView) (sparse.Source, uint64, error) {
+			cfg, err := snapshot.ParseConfig(snapshotConfig)
+			if err != nil {
+				return nil, 0, err
+			}
+			s.external = append([]string(nil), cfg.FromRefs...)
 			top, _, err := snapshot.CaptureMemory(zeroReader{}, view, working)
 			if err != nil {
 				return nil, 0, err
@@ -277,7 +287,7 @@ func (s *checkpointMemorySave) capture(opts RunOptions, parents []string, workin
 					return err
 				}
 			}
-			err := memorycheckpoint.CommitManagedObject(opts.checkpointDir, s.holderID, s.descriptor, s.file, out.SnapshotRef, out.SandboxRef, sourceCID, controller, s.captureIdentity)
+			err := memorycheckpoint.CommitVersionedManagedObject(opts.checkpointDir, s.holderID, s.descriptor, s.file, out.SnapshotRef, out.SandboxRef, sourceCID, controller, s.external, s.captureIdentity)
 			if err != nil {
 				return err
 			}
@@ -339,7 +349,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 				return err
 			}
 			probe, cancel := context.WithTimeout(context.Background(), time.Second)
-			recovered, recoverErr := holder.RecoverReady(probe, store, []string{s.memoryID}, s.process.PID())
+			recovered, recoverErr := holder.RecoverReady(probe, store, s.captureIDs(), s.process.PID())
 			cancel()
 			if recoverErr == nil && recovered.Complete {
 				return closeFrozenSource(s.file)
@@ -365,13 +375,20 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 		default:
 		}
 	}
-	args := []string{"--checkpoint-dir", opts.checkpointDir, "--checkpoint-mode", mode, "--mem-from", "3", "--mem-ref", s.memoryID, "--json"}
+	args := []string{"--checkpoint-dir", opts.checkpointDir, "--checkpoint-mode", mode, "--json"}
+	if s.group == nil {
+		args = append(args, "--mem-from", "3", "--mem-ref", s.memoryID)
+	}
+	args, files, err := s.holderInputs(args)
+	if err != nil {
+		return err
+	}
 	if s.managed() {
 		args = append(args, "--resource-ctl", s.hooks.ControllerSocket(), "--resource-id", s.holderID, "--resource-from", s.hooks.ClientID())
 	}
 	process := s.process
 	if process == nil {
-		process, err = storage.StartHolder(s.executable, args, []*os.File{s.file}, os.Stderr)
+		process, err = storage.StartHolder(s.executable, args, files, os.Stderr)
 		if err != nil {
 			return err
 		}
@@ -408,7 +425,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 				return errors.Join(err, storeErr)
 			}
 			probe, cancel := context.WithTimeout(context.Background(), time.Second)
-			recovered, recoverErr := holder.RecoverReady(probe, store, []string{s.memoryID}, process.PID())
+			recovered, recoverErr := holder.RecoverReady(probe, store, s.captureIDs(), process.PID())
 			cancel()
 			if recoverErr == nil && (recovered.Complete || !s.managed() || recovered.Provider.Ref == "@kuasar.holder."+s.holderID) {
 				return closeFrozenSource(s.file)
@@ -443,6 +460,9 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 // existing R/H cleanup dependency; launching a new resource owner would require
 // a second debit from an already retiring R.
 func (s *checkpointMemorySave) finishExitedHolder(storage *artifact.ProcessStorage, mode string) error {
+	if s.group != nil {
+		return s.finishExitedGroup(storage, mode)
+	}
 	file, err := memorycheckpoint.ReadOnlyMemfd(int(s.file.Fd()))
 	if err != nil {
 		return err
@@ -540,18 +560,27 @@ func (s *checkpointMemorySave) retire() error {
 		if err != nil {
 			return err
 		}
-		record, err := store.Read(s.memoryID)
-		if err != nil {
-			return err
+		ids := []string{}
+		if s.group != nil {
+			ids = append(ids, s.group.manifest.ID)
 		}
-		if record.Deleted || record.Deleting {
-			return nil
+		if s.memoryID != "" {
+			ids = append(ids, s.memoryID)
 		}
-		err = store.Update(s.memoryID, record.Owner, func(r *holder.Record) error { r.ExecutionRetired = true; return nil })
-		if errors.Is(err, holder.ErrDeleting) || errors.Is(err, holder.ErrDeleted) {
-			return nil
+		for _, id := range ids {
+			record, err := store.Read(id)
+			if err != nil {
+				return err
+			}
+			if record.Deleted || record.Deleting {
+				continue
+			}
+			err = store.Update(id, record.Owner, func(r *holder.Record) error { r.ExecutionRetired = true; return nil })
+			if err != nil && !errors.Is(err, holder.ErrDeleting) && !errors.Is(err, holder.ErrDeleted) {
+				return err
+			}
 		}
-		return err
+		return nil
 	})
 }
 
@@ -586,6 +615,9 @@ func frozenRetirement(r *Runtime, process processSignaler, lock *os.File, releas
 	return sync.OnceValue(func() error {
 		r.markPhysicalRetirement()
 		r.markExiting()
+		if err := r.releaseCheckpointProducer(); err != nil {
+			return err
+		}
 		r.mu.Lock()
 		stopBackends := r.stopFrozenBackends
 		resetTaps := r.resetFrozenTaps
@@ -638,8 +670,26 @@ func (h *SnapshotHandler) captureState(ctx context.Context, q ctl.CaptureStateQu
 		return state, nil
 	}
 	if q.ForCapture {
+		if ready := h.checkpointOwnershipReady; ready != nil {
+			select {
+			case <-ready:
+				if h.checkpointOwnershipErr != nil {
+					return state, h.checkpointOwnershipErr
+				}
+			default:
+				state.DisksPending = true
+			}
+		}
+		if state.DisksPending && !q.NoWaitForPreviousMemorySave {
+			if err := h.waitCheckpointOwnership(ctx); err != nil {
+				return state, err
+			}
+			state.DisksPending = false
+		}
 		supported := checkpointMemoryRetentionSupported(RunOptions{EnableCheckpoint: h.EnableCheckpoint, runtime: h.runtime})
 		state.RetentionSupported = &supported
+		diskSupported := h.EnableCheckpoint && h.runtime != nil && (h.runtime.checkpointDirectoryOwner() != nil || h.runtime.spec.checkpointPlan.Following() != nil)
+		state.DiskRetentionSupported = &diskSupported
 		return state, nil
 	}
 	if h.CheckpointDir == "" {
@@ -670,6 +720,9 @@ func checkpointMemoryParents(ctx context.Context, opts RunOptions, working bool)
 	b := opts.MemoryBinding
 	all := prependRef(b.SnapshotRef, b.FromRefs)
 	parents, err = checkpointPrefix(ctx, all, b.RuntimeRef, b.RelativeDir, opts, true)
+	if err == nil {
+		parents, err = checkpointVersionParents(ctx, parents, opts)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -132,7 +133,13 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			if err := sink.CommitSnapshot(ctx, rootRef, rootPath); err != nil {
 				t.Fatal(err)
 			}
-			backing, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
+			storage, err := artifact.NewProcessStorageWithLocalAccess(cfg, func() ([32]byte, error) { return key, nil }, opts.LocalCodec, opts.LocalRequired)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer storage.Close()
+			readerOptions := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open, Local: storage.MemoryCheckpointLocal(directory, *metadata.LocalCheckpoint)}
+			backing, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, readerOptions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -173,26 +180,21 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			if err != nil || !r.Complete {
 				t.Fatalf("unfinished object: %+v %v", r, err)
 			}
-			ref, err := manifest.ParseRef(r.LocalRef)
-			if err != nil || ref.Scheme != manifest.RefSchemeFile {
-				t.Fatalf("nonlocal payload: %s %v", r.LocalRef, err)
+			version, err := memorycheckpoint.ReadVersion(r)
+			if err != nil || version == nil {
+				t.Fatalf("missing named memory version: %v", err)
 			}
-			if (mode == ctl.SnapshotModeBundle) != (ref.DigestScheme == "manifest" && filepath.Ext(ref.Path) == ".bundle") {
-				t.Fatalf("encoding ignored: %s", r.LocalRef)
+			info, err := diffstore.Probe(filepath.Join(directory, version.Output().Path))
+			if err != nil || info.Encrypted != tc.encrypted {
+				t.Fatalf("wrong memory encryption: %+v %v", info, err)
 			}
-			if tc.encrypted && mode == ctl.SnapshotModeLocal {
-				// Inspect encryption even without a digest hint in the ref.
-				plainRef := ref
-				plainRef.DigestScheme, plainRef.Digest = "", ""
-				plain, err := artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), plainRef, cfg, func() ([32]byte, error) { return key, nil }, nil, nil, false)
-				if plain != nil {
-					plain.Close()
-				}
-				if !errors.Is(err, tarstream.ErrCodecRequired) {
-					t.Fatalf("plaintext holder payload: %v", err)
+			if tc.encrypted {
+				_, err := version.Open(ctx, directory, nil, false)
+				if !errors.Is(err, diffstore.ErrEncryptionRequired) {
+					t.Fatalf("plaintext reader accepted encrypted memory: %v", err)
 				}
 			}
-			fresh, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
+			fresh, err := memorycheckpoint.OpenObject(ctx, *metadata.LocalCheckpoint, readerOptions)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -24,6 +24,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/pkg/chapi"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 )
 
@@ -37,8 +38,9 @@ type Quiescer interface {
 
 // Sources gathers the inputs Take needs.
 type Sources struct {
-	FrozenMemory *FrozenMemoryCapture
-	MemoryLayout MemoryLayout // standalone callers with an existing stable layout
+	FrozenCheckpoint *FrozenCheckpointCapture
+	FrozenMemory     *FrozenMemoryCapture
+	MemoryLayout     MemoryLayout // standalone callers with an existing stable layout
 	// CaptureMemory collects CH logs then freezes M/D/R after snapshot writes.
 	CaptureMemory    func(context.Context) (*memory.CaptureView, error)
 	MemoryWorkingSet bool
@@ -99,6 +101,7 @@ type Sources struct {
 // re-export), is the parent's already-resolved, scheme-qualified local overlay
 // ref this disk's delta is flattened onto (replace, not stack).
 type DiskDiff struct {
+	FreezeCheckpoint func(context.Context) (*diffstore.FrozenDisk, error)
 	DiffID           string
 	Checkpoint       func(context.Context, string) error
 	DeleteCheckpoint func(context.Context, string) error
@@ -150,6 +153,9 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	}()
 	if s.FrozenMemory != nil && (resumeAfter || s.CaptureMemory == nil || s.FrozenMemory.Build == nil || s.FrozenMemory.Commit == nil) {
 		return nil, errors.New("snapshot: incomplete frozen memory capability")
+	}
+	if s.FrozenCheckpoint != nil && (resumeAfter || s.CheckpointID == "" || s.FrozenCheckpoint.ID == "" || s.FrozenCheckpoint.Freeze == nil || s.FrozenCheckpoint.Commit == nil || s.FrozenCheckpoint.Abort == nil) {
+		return nil, errors.New("snapshot: incomplete frozen checkpoint capability")
 	}
 	checkpointState := &checkpointCapture{id: s.CheckpointID}
 	defer func() { retErr = errors.Join(retErr, checkpointState.close()) }()
@@ -271,6 +277,13 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 
 	// T2b: quiesce backends (steady state before the dump).
 	s.Quiescer.Quiesce()
+	if s.FrozenCheckpoint != nil {
+		defer func() {
+			if !frozenCommitted {
+				retErr = errors.Join(retErr, s.FrozenCheckpoint.Abort())
+			}
+		}()
+	}
 	if err := checkDiskCapture(ctx, s.Diffs); err != nil {
 		return nil, err
 	}
@@ -278,7 +291,7 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	// T3: capture all disks once and emit Sandbox E while the same CH/backend
 	// freeze remains held. E is a dependency, not yet the operation root.
 	dumpStart := time.Now()
-	sandboxOut, err := captureSandboxAtFreeze(ctx, ExportSources{
+	sandboxOut, err := captureSandboxAtFreeze(ctx, ExportSources{FrozenCheckpoint: s.FrozenCheckpoint,
 		CheckpointID: s.CheckpointID, checkpointState: checkpointState,
 		SandboxID: s.SandboxID, PortableConfig: s.PortableConfig,
 		ParentSandboxRef: s.ParentSandboxRef, Diffs: s.Diffs,
@@ -428,7 +441,16 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	}
 	snapshotRef.Runtime = runtimeIdentity
 	out.SnapshotRef = snapshotRef.String()
-	if s.FrozenMemory != nil {
+	if s.FrozenCheckpoint != nil {
+		if err := s.FrozenCheckpoint.Commit(out); err != nil {
+			if errors.Is(err, ErrCaptureCommitted) {
+				frozenCommitted = true
+				checkpointState.retain = true
+			}
+			return nil, err
+		}
+		frozenCommitted = true
+	} else if s.FrozenMemory != nil {
 		if err := s.FrozenMemory.Commit(out); err != nil {
 			if errors.Is(err, ErrFrozenMemoryCommitted) {
 				frozenCommitted = true

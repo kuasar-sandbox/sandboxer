@@ -96,8 +96,32 @@ func (s *Service) serve(conn *net.UnixConn) {
 	if err != nil {
 		return
 	}
-	if m.Type != "open" && m.Type != "delete" {
+	if m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
+		return
+	}
+	if m.Type == "save-status" {
+		r, err := s.store.Read(m.ArtifactID)
+		if err == nil && (r.Deleted || r.Deleting) {
+			err = ErrDeleted
+		}
+		if err == nil && !r.Complete && (r.Provider == nil || r.Provider.Ref != s.provider.Ref || r.Provider.Peer == nil || *r.Provider.Peer != *s.provider.Peer) {
+			err = ErrStale
+		}
+		if err != nil {
+			_ = writeFrame(conn, message{Type: "error", Code: errorCode(err)}, nil)
+			return
+		}
+		failure := ""
+		if !r.Complete {
+			failure = r.Error
+			if backend, ok := s.backend.(interface{ SaveError(string) string }); ok {
+				if current := backend.SaveError(r.ID); current != "" {
+					failure = current
+				}
+			}
+		}
+		_ = writeFrame(conn, message{Type: "save-state", SaveError: failure}, nil)
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})

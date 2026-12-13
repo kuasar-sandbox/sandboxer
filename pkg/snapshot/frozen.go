@@ -6,6 +6,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
+	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
 // FrozenMemoryCapture is an internal lifecycle capability: Build writes only
@@ -34,4 +35,13 @@ func ValidateMemoryPayload(ctx context.Context, source sparse.Source) error {
 		return errors.Join(ErrFrozenMemoryGeometry, err)
 	}
 	return nil
+}
+
+// FrozenCheckpointCapture owns the complete disk set at one capture boundary.
+// Commit must report ErrCaptureCommitted whenever its decision may have applied.
+type FrozenCheckpointCapture struct {
+	ID     string
+	Freeze func(context.Context, *sandboxfile.Checkpoint, []DiskDiff) error
+	Commit func(*Outputs) error
+	Abort  func() error
 }

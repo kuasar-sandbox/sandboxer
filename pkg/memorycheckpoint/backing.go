@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"golang.org/x/sys/unix"
 	"io"
@@ -17,6 +18,7 @@ type OpenOptions struct {
 	SkipDirectoryPin bool
 	Directory        string
 	OpenFile         func(context.Context, string) (fetch.Stream, error)
+	Local            holder.LocalOpener
 }
 
 // TopBacking normalizes a completed pre-Holder checkpoint at the read boundary.

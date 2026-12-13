@@ -145,7 +145,7 @@ func TestSelectedCaptureUsesActualLocalDiskSources(t *testing.T) {
 }
 
 func TestSelectedCheckpointRollsBackOnlyBeforeRootSubmission(t *testing.T) {
-	for _, stage := range []string{"descriptor validation", "root submission", "success"} {
+	for _, stage := range []string{"descriptor validation", "root submission", "success", "after takeover", "closed owner"} {
 		t.Run(stage, func(t *testing.T) {
 			dir := t.TempDir()
 			owner, err := diffstore.LockDirectory(dir)
@@ -164,6 +164,11 @@ func TestSelectedCheckpointRollsBackOnlyBeforeRootSubmission(t *testing.T) {
 			},
 				Checkpoint: func(context.Context, string) error { pinned = true; return nil }, WaitMaterialized: func(context.Context) error { return nil }, DeleteCheckpoint: func(context.Context, string) error { pinned = false; return nil }}
 			switch stage {
+			case "closed owner":
+				owner.Close()
+			case "after takeover":
+				opts.runtime.checkpointOwner = nil
+				opts.runtime.spec.checkpointPlan = &CheckpointDiskPlan{Follower: &CheckpointFollower{owner: owner}}
 			case "descriptor validation":
 				opts.CurrentRun = &artifact.CurrentRun{SandboxID: "other", InstanceID: "instance", RunID: "run"}
 			case "root submission":
@@ -181,7 +186,7 @@ func TestSelectedCheckpointRollsBackOnlyBeforeRootSubmission(t *testing.T) {
 			}
 			out, err := capture(t.Context())
 			switch stage {
-			case "descriptor validation":
+			case "descriptor validation", "closed owner":
 				if err == nil || errors.Is(err, snapshot.ErrCaptureCommitted) || pinned || out != nil {
 					t.Fatalf("pre-submit outcome=%+v, err=%v, pinned=%v", out, err, pinned)
 				}
@@ -196,7 +201,7 @@ func TestSelectedCheckpointRollsBackOnlyBeforeRootSubmission(t *testing.T) {
 				if e != nil || string(data) != "foreign" {
 					t.Fatalf("replaced descriptor: %q, %v", data, e)
 				}
-			case "success":
+			case "success", "after takeover":
 				if err != nil || !pinned || out == nil || !out.Committed {
 					t.Fatalf("committed outcome=%+v, err=%v, pinned=%v", out, err, pinned)
 				}

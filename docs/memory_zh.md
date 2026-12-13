@@ -219,7 +219,11 @@ Hole+Absent 继承父层，Hole+Released 或 Loaded 表示显式 Zero。Loaded �
 重置 handler 状态。Zero 在本地合并、tarstream、Bundle/ingest、发布和恢复中保持
 不透明。不需要全 RAM 物化、新 ZIP 条目或累计 dirty 日志。见[捕获布局实现](../pkg/uffd/capture_layout.go)。
 
-CH 具备累计日志时，默认 `merge_ref=true` 捕获相对实例固定运行基线 B 的变化，并吸收
+新命名内存 checkpoint 固定归并可合并历史，忽略 merge_ref=false。checkpoint 模式
+按最终容量校验 32 GiB 上限（含等号）。异步可读性、版本化历史、归属与回收见
+[整机检查点 Holder](checkpoint-holder_zh.md)。
+
+普通快照中，CH 具备累计日志时，默认 `merge_ref=true` 捕获相对实例固定运行基线 B 的变化，并吸收
 可合并本地历史。`merge_ref=false` 保留完整当前工作集和必要显式 Zero，把可合并本地历史
 裁剪成独立 H。带 dirty 元数据的单本地父与多父遵守相同裁剪规则；没有该元数据的
 单个 legacy/all-dirty 父可直接复用为 H。没有可合并本地前缀时保留原 memory refs，不新建 H。
