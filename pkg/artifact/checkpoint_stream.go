@@ -2,6 +2,7 @@ package artifact
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -132,7 +133,7 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 	go func() {
 		defer close(w.ready)
 		defer cancel()
-		if w.err = ctx.Err(); w.err != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		run, err := s.Source.RunAt(off, checkpointWindowSize)
@@ -152,6 +153,12 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 		}
 		length := int(run.End() - off)
 		w.n, w.err = run.ReadAt(ctx, w.buf[:length], 0)
+		// Cancellation belongs to the caller that started the prefetch.
+		// Leave a cache miss so the next caller can use its own context.
+		if cause := ctx.Err(); cause != nil && errors.Is(w.err, cause) {
+			w.n, w.err = 0, nil
+			return
+		}
 		if w.err == nil && w.n != length {
 			w.err = io.ErrUnexpectedEOF
 		}
