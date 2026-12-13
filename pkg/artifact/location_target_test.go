@@ -159,7 +159,7 @@ func TestLocationTargetFreshPublicationWritesSharedFinalOnce(t *testing.T) {
 
 	oldUmask := unix.Umask(0o077)
 	t.Cleanup(func() { unix.Umask(oldUmask) })
-	refRaw, err := target.Put(context.Background(), RoleOverlay, source)
+	refRaw, err := target.publishTestSource(context.Background(), RoleOverlay, source)
 	unix.Umask(oldUmask)
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +220,7 @@ func TestLocationTargetReusesValidFinalWithoutWriting(t *testing.T) {
 	target := locationTestTarget(directory, nil, false)
 	target.fs = fs
 	body := bytes.Repeat([]byte{0x51}, 256*1024)
-	first, err := target.Put(context.Background(), RoleSandbox, locationTestSource(t, body))
+	first, err := target.publishTestSource(context.Background(), RoleSandbox, locationTestSource(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestLocationTargetReusesValidFinalWithoutWriting(t *testing.T) {
 	}
 	writesBefore := fs.written.Load()
 
-	second, err := target.Put(context.Background(), RoleSandbox, locationTestSource(t, body))
+	second, err := target.publishTestSource(context.Background(), RoleSandbox, locationTestSource(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestLocationTargetRetriesInProgressFinal(t *testing.T) {
 	aResult := make(chan result, 1)
 	aSource := locationTestSource(t, body)
 	go func() {
-		ref, err := a.Put(context.Background(), RoleSnapshot, aSource)
+		ref, err := a.publishTestSource(context.Background(), RoleSnapshot, aSource)
 		aResult <- result{ref: ref, err: err}
 	}()
 	select {
@@ -327,7 +327,7 @@ func TestLocationTargetRetriesInProgressFinal(t *testing.T) {
 	bResult := make(chan result, 1)
 	bSource := locationTestSource(t, body)
 	go func() {
-		ref, err := b.Put(context.Background(), RoleSnapshot, bSource)
+		ref, err := b.publishTestSource(context.Background(), RoleSnapshot, bSource)
 		bResult <- result{ref: ref, err: err}
 	}()
 	select {
@@ -374,7 +374,7 @@ func TestLocationTargetPreservesAbandonedInvalidFinal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+	_, err = target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 	if err == nil || !strings.Contains(err.Error(), "cleanup/repair is required before retry") {
 		t.Fatalf("invalid-final error = %v", err)
 	}
@@ -407,7 +407,7 @@ func TestLocationTargetPreservesExistingFinalOnOperationalErrors(t *testing.T) {
 			fs.openErr = &os.PathError{Op: "open", Path: path, Err: operationalErr}
 			target.fs = fs
 			started := time.Now()
-			_, err = target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+			_, err = target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 			if !errors.Is(err, operationalErr) {
 				t.Fatalf("operational error = %v, want %v", err, operationalErr)
 			}
@@ -435,7 +435,7 @@ func TestLocationTargetExistingRetryHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, err := target.Put(ctx, RoleOverlay, locationTestSource(t, body))
+	_, err := target.publishTestSource(ctx, RoleOverlay, locationTestSource(t, body))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("retry cancellation error = %v, want context deadline", err)
 	}
@@ -476,7 +476,7 @@ func TestLocationTargetPreservesSymlinkAndNonRegularFinals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body)); err == nil {
+			if _, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body)); err == nil {
 				t.Fatalf("%s final was accepted", kind)
 			}
 			after, err := os.Lstat(path)
@@ -612,7 +612,7 @@ func TestLocationTargetCleansOnlyOwnedPartialFinal(t *testing.T) {
 					return errInjectedLocationFailure
 				}
 			}
-			_, err := target.Put(ctx, RoleOverlay, source)
+			_, err := target.publishTestSource(ctx, RoleOverlay, source)
 			if cancel != nil {
 				cancel()
 			}
@@ -657,7 +657,7 @@ func TestLocationTargetOwnedCleanupPreservesReplacementInode(t *testing.T) {
 		}}
 	}
 	target.fs = fs
-	if _, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body)); err == nil {
+	if _, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body)); err == nil {
 		t.Fatal("injected write failure was ignored")
 	}
 	entries, err := os.ReadDir(directory)
@@ -681,7 +681,7 @@ func TestLocationTargetCryptoCollisionsFailClosed(t *testing.T) {
 		t.Run(collision, func(t *testing.T) {
 			directory := t.TempDir()
 			target := locationTestTarget(directory, codec, false)
-			refRaw, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+			refRaw, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -722,7 +722,7 @@ func TestLocationTargetCryptoCollisionsFailClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+			_, err = target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 			if err == nil || !strings.Contains(err.Error(), "cleanup/repair is required before retry") {
 				t.Fatalf("%s collision error = %v", collision, err)
 			}
@@ -799,3 +799,8 @@ func TestLocalSinksRetainAtomicRenameCommit(t *testing.T) {
 var _ locationFileSystem = (*trackingLocationFileSystem)(nil)
 var _ sparse.Source = (*failingLocationSource)(nil)
 var _ sparse.Run = (*failingLocationRun)(nil)
+
+// Exercise preparation through the same provider boundary as Publisher.
+func (t *locationPublishTarget) publishTestSource(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
+	return (&Publisher{target: t}).put(ctx, role, source, "")
+}

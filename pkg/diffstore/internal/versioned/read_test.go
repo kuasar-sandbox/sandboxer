@@ -396,3 +396,103 @@ func TestActiveReadRetriesInterruptedSyscall(t *testing.T) {
 		t.Fatalf("interrupted read: n=%d err=%v calls=%d equal=%v", n, err, calls, bytes.Equal(got, want))
 	}
 }
+
+func TestExportFragmentedVersionRead(t *testing.T) {
+	for _, key := range []*[32]byte{nil, {7, 1, 9}} {
+		s, _ := newTestStore(t, 32, key)
+		want := make([]byte, 32*PageSize)
+		// Reverse the physical order across several batches, leaving a hole.
+		for i := 31; i >= 0; i-- {
+			if i == 13 {
+				continue
+			}
+			data := pageFor(uint64(i), byte(i+1))
+			if _, err := s.WriteAt(data, int64(i*PageSize)); err != nil {
+				t.Fatal(err)
+			}
+			copy(want[i*PageSize:], data)
+		}
+		if err := s.Checkpoint(ctx, "fragmented"); err != nil {
+			t.Fatal(err)
+		}
+		view, err := s.Export(ctx, "fragmented")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		if _, err := s.WriteAt(pageFor(3, 99), 3*PageSize); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(want)-54)
+		n, err := view.ReadAt(ctx, got, 37)
+		if err != nil || n != len(got) || !bytes.Equal(got, want[37:len(want)-17]) {
+			t.Fatalf("fragmented export encrypted=%v: n=%d err=%v", key != nil, n, err)
+		}
+	}
+}
+
+func TestExportFragmentedReadShortIOKeepsPrefix(t *testing.T) {
+	s, _ := newTestStore(t, 4, &[32]byte{7, 1, 9})
+	// Place page 1 last, so a short read in the second span cannot prevent
+	// the final span from obtaining valid data.
+	putPages(t, s, []uint64{0, 2, 3, 1}, 19)
+	if err := s.Checkpoint(ctx, "fragmented"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.Export(ctx, "fragmented")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	var pages [4]uint64
+	for i := range pages {
+		slot, err := lookup(view, view.root, uint64(i))
+		if err != nil || slot == 0 {
+			t.Fatalf("lookup %d: %v, slot %d", i, err, slot)
+		}
+		pages[i] = slotPage(slot)
+	}
+	if pages[1] <= max(pages[0], pages[2], pages[3]) {
+		t.Fatalf("fixture needs logical page 1 last, got %v", pages)
+	}
+	if err := s.file.Truncate(int64(pages[1]) * PageSize); err != nil {
+		t.Fatal(err)
+	}
+	got := bytes.Repeat([]byte{0xee}, 4*PageSize)
+	n, err := view.ReadAt(ctx, got, 37)
+	if n != PageSize-37 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short read: %d, %v", n, err)
+	}
+	if !bytes.Equal(got[:n], pageFor(0, 19)[37:]) || !bytes.Equal(got[n:], bytes.Repeat([]byte{0xee}, len(got)-n)) {
+		t.Fatal("read changed bytes outside the completed prefix")
+	}
+}
+func TestExportReadShortIOWithinSpan(t *testing.T) {
+	for _, key := range []*[32]byte{nil, {3, 7, 2}} {
+		s, want := denseReadFixture(t, 64, key)
+		if err := s.Checkpoint(ctx, "dense"); err != nil {
+			t.Fatal(err)
+		}
+		view, err := s.Export(ctx, "dense")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		first, err := lookup(view, view.root, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.file.Truncate(int64(slotPage(first)+2)*PageSize + 137); err != nil {
+			t.Fatal(err)
+		}
+		const offset = 33
+		buf := bytes.Repeat([]byte{0xee}, 4*PageSize)
+		n, err := view.ReadAt(ctx, buf, offset)
+		if n != 2*PageSize-offset || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("encrypted=%t: returned %d bytes, %v", key != nil, n, err)
+		}
+		if !bytes.Equal(buf[:n], want[offset:offset+n]) || !bytes.Equal(buf[n:], bytes.Repeat([]byte{0xee}, len(buf)-n)) {
+			t.Fatal("short read did not preserve exactly the complete-page prefix")
+		}
+	}
+}

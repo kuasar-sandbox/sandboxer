@@ -143,16 +143,31 @@ func TestRaceCommittedMemoryRetriesHolderBeforeCleanup(t *testing.T) {
 				}
 				return artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), ref, nil, nil, nil, nil, false)
 			}
-			backing, err := memorycheckpoint.OpenObject(ctx, save.descriptor, memorycheckpoint.OpenOptions{Directory: directory, OpenFile: open})
+			storage, err := artifact.NewProcessStorageWithLocalAccess(nil, nil, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := backing.Reader.ReadAt(b[:], 0); err != nil || b[0] != 0x6b {
-				t.Fatalf("unreadable committed object after cleanup: %v %x", err, b)
+			defer storage.Close()
+			readerOptions := memorycheckpoint.OpenOptions{
+				Directory: directory, OpenFile: open, Local: storage.MemoryCheckpointLocal(directory, save.descriptor),
 			}
-			if err := backing.Close(); err != nil {
-				t.Fatal(err)
+			checkReadable := func() {
+				t.Helper()
+				backing, err := memorycheckpoint.OpenObject(ctx, save.descriptor, readerOptions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := backing.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				var got [1]byte
+				if _, err := backing.Reader.ReadAt(got[:], 0); err != nil || got[0] != 0x6b {
+					t.Fatalf("unreadable committed object after cleanup: %v %x", err, got)
+				}
 			}
+			checkReadable()
 			select {
 			case <-save.process.Done():
 				if err := save.process.ExitError(); err != nil {
@@ -161,6 +176,8 @@ func TestRaceCommittedMemoryRetriesHolderBeforeCleanup(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
+			// The Holder has exited; this read must reopen the completed local version.
+			checkReadable()
 		})
 	}
 }

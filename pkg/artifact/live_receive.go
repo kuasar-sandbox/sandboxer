@@ -191,7 +191,7 @@ func validateLiveLocalMetadata(ctx context.Context, metadata live.Metadata, sour
 	payload := source.Size()
 	switch metadata.Role {
 	case "E":
-		root, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+		root, err := sandboxfile.Open(ctx, borrowSource(source))
 		if err != nil {
 			return err
 		}
@@ -204,7 +204,7 @@ func validateLiveLocalMetadata(ctx context.Context, metadata live.Metadata, sour
 			return err
 		}
 	case "S":
-		root, err := snapshotfile.Open(ctx, borrowedMemorySource{source})
+		root, err := snapshotfile.Open(ctx, borrowSource(source))
 		if err != nil {
 			return err
 		}
@@ -217,7 +217,7 @@ func validateLiveLocalMetadata(ctx context.Context, metadata live.Metadata, sour
 			return err
 		}
 	case "image":
-		image, err := sandboxfile.OpenEROFSArtifact(ctx, borrowedMemorySource{source})
+		image, err := sandboxfile.OpenEROFSArtifact(ctx, borrowSource(source))
 		if err != nil {
 			return err
 		}

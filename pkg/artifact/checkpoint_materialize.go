@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 )
 
@@ -141,6 +142,17 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if err != nil {
 		return nil, nil, err
 	}
+	// Do not bind a local publication policy to Live, Store or Bundle.
+	_, location := p.target.(*locationPublishTarget)
+	tarDisk := location && p.live == nil && p.outputFormat("") == "local"
+	diskContent := func(view *diffstore.View) sparse.Source {
+		if !tarDisk {
+			return view
+		}
+		content := pins.content(view)
+		closes = append(closes, func() error { content.close(); return nil })
+		return content
+	}
 	refs := make([]string, len(graph.Boot.Disks))
 	for i, disk := range graph.Boot.Disks {
 		if disk.Unbound() {
@@ -161,7 +173,7 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			raw, err = p.registerFrozenSource(ctx, RoleOverlay, source)
 			graph.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
 		} else {
-			var source sparse.Source = pins.Disks[disk.Name]
+			source := diskContent(pins.Disks[disk.Name])
 			if p.live != nil {
 				source = &liveFrozenSource{Source: source, identity: identity}
 			}
@@ -180,11 +192,11 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if err != nil {
 		return nil, nil, err
 	}
-	source, err := sandboxfile.BuildSourceContext(ctx, pins.Root, nil, runtime)
+	source, err := sandboxfile.BuildSourceContext(ctx, diskContent(pins.Root), nil, runtime)
 	if err != nil {
 		return nil, nil, err
 	}
-	materialized, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+	materialized, err := sandboxfile.Open(ctx, borrowSource(source))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -197,7 +209,7 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 // A checkpoint on a maximum-depth pure block graph must materialize the
 // complete view. The checkpoint owner retains the pinned top stream.
 func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, disk config.PortableDiskConfig, top fetch.Stream) (_ fetch.Stream, retErr error) {
-	streams := []fetch.Stream{borrowedMemorySource{top}}
+	streams := []fetch.Stream{borrowSource(top)}
 	defer func() {
 		if retErr != nil {
 			for _, stream := range streams[1:] {

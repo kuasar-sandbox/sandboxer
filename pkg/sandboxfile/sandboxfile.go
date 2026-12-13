@@ -122,9 +122,9 @@ func Open(ctx context.Context, stream fetch.Stream) (*Root, error) {
 	}
 
 	owner := &streamOwner{stream: stream}
-	full := &sectionStream{owner: owner, base: 0, size: stream.Size()}
+	full := newSection(owner, stream.Size())
 	payload := &payloadStream{
-		sectionStream: &sectionStream{owner: owner, base: 0, size: archive.base},
+		sectionStream: newSection(owner, archive.base),
 		imageConfig:   append([]byte(nil), imageConfig...),
 	}
 	return &Root{
@@ -270,9 +270,9 @@ func OpenFlattenedEROFS(ctx context.Context, stream fetch.Stream) (*FlattenedIma
 	}
 	owner := &streamOwner{stream: stream}
 	return &FlattenedImage{
-		FullStream: &sectionStream{owner: owner, size: stream.Size()},
+		FullStream: newSection(owner, stream.Size()),
 		Payload: &payloadStream{
-			sectionStream: &sectionStream{owner: owner, size: base},
+			sectionStream: newSection(owner, base),
 			imageConfig:   append([]byte(nil), imageConfig...),
 		},
 		ImageConfig: append([]byte(nil), imageConfig...), ArchiveBase: base, owner: owner,
@@ -300,7 +300,7 @@ func OpenEROFSArtifact(ctx context.Context, stream fetch.Stream) (*FlattenedImag
 		imageConfig = provider.ImageConfigBytes()
 	}
 	payload := &payloadStream{
-		sectionStream: &sectionStream{owner: owner, size: erofsSize},
+		sectionStream: newSection(owner, erofsSize),
 		imageConfig:   append([]byte(nil), imageConfig...),
 	}
 	full := fetch.Stream(payload)
@@ -312,7 +312,7 @@ func OpenEROFSArtifact(ctx context.Context, stream fetch.Stream) (*FlattenedImag
 		if erofsSize > math.MaxUint64-uint64(len(tail)) {
 			return nil, errors.Join(errors.New("flattened image logical size overflow"), owner.Close())
 		}
-		source, err := tailzip.Append(payload, tail, tailzip.Options{})
+		source, err := carrier.AppendZIP(payload, tail)
 		if err != nil {
 			return nil, errors.Join(err, owner.Close())
 		}
@@ -401,7 +401,7 @@ func BuildSourceContext(ctx context.Context, payload sparse.Source, imageConfig,
 	if payload.Size() > math.MaxUint64-uint64(len(tail)) {
 		return nil, errors.New("sandbox build logical size overflow")
 	}
-	return tailzip.Append(payload, tail, tailzip.Options{})
+	return carrier.AppendZIP(payload, tail)
 }
 
 // BuildZIP returns the sole canonical Sandbox ZIP encoding.
@@ -757,7 +757,11 @@ func prepareEROFSBuildPayload(ctx context.Context, source sparse.Source) (sparse
 	if err != nil {
 		return nil, 0, readerr.Mark(err, false)
 	}
-	return &prefetchedSource{inner: source, prefix: prefix, runs: runs}, erofsSize, nil
+	view := &prefetchedSource{inner: source, prefix: prefix, runs: runs}
+	if _, native := source.(carrier.TarStreamProvider); native {
+		return &providerPrefetch{view}, erofsSize, nil
+	}
+	return carrier.WithInfo(view, carrier.Of(view)), erofsSize, nil
 }
 
 type streamOwner struct {
@@ -779,9 +783,13 @@ func (o *streamOwner) Close() error {
 }
 
 type sectionStream struct {
+	carrier.Section
 	owner *streamOwner
-	base  uint64
-	size  uint64
+}
+
+func newSection(owner *streamOwner, length uint64) *sectionStream {
+	view := tailzip.Section{Source: owner.stream, Length: length}
+	return &sectionStream{Section: carrier.BindSection(view), owner: owner}
 }
 
 // payloadStream retains metadata that belongs beside, but never inside, the
@@ -809,10 +817,10 @@ func (s *payloadStream) Digest() (string, string) {
 func (s *payloadStream) PayloadCommitment() (uint64, [32]byte, bool) {
 	provider, ok := s.owner.stream.(tarstream.IdentityProvider)
 	if !ok {
-		return s.size, [32]byte{}, false
+		return s.Size(), [32]byte{}, false
 	}
 	size, digest, ok := provider.PayloadCommitment()
-	return size, digest, ok && size == s.size
+	return size, digest, ok && size == s.Size()
 }
 
 func (s *payloadStream) TarStreamDigest(name string) ([32]byte, bool) {
@@ -820,7 +828,7 @@ func (s *payloadStream) TarStreamDigest(name string) ([32]byte, bool) {
 	if !ok {
 		return [32]byte{}, false
 	}
-	digest, err := tarstream.ComposeDigest(name, s.size, size, payload, nil)
+	digest, err := tarstream.ComposeDigest(name, s.Size(), size, payload, nil)
 	return digest, err == nil
 }
 
@@ -835,44 +843,13 @@ func (s *payloadStream) RootManifestKey() (store.ContentKey, bool) {
 
 func (s *sectionStream) ArtifactCarrier() carrier.Info {
 	info := carrier.Of(s.owner.stream)
-	if s.base != 0 || s.size != s.owner.stream.Size() {
+	if s.Base != 0 || s.Size() != s.owner.stream.Size() {
 		info.Exact = nil
 	}
 	return info
 }
 
-func (s *sectionStream) Size() uint64 { return s.size }
 func (s *sectionStream) Close() error { return s.owner.Close() }
-
-func (s *sectionStream) TarStreamDigest(name string) ([32]byte, bool) {
-	if s.base != 0 || s.owner == nil || s.owner.stream == nil || s.size != s.owner.stream.Size() {
-		return [32]byte{}, false
-	}
-	provider, ok := s.owner.stream.(tarstream.IdentityProvider)
-	if !ok {
-		return [32]byte{}, false
-	}
-	return provider.TarStreamDigest(name)
-}
-
-func (s *sectionStream) PayloadCommitment() (uint64, [32]byte, bool) {
-	if s.base != 0 {
-		return s.size, [32]byte{}, false
-	}
-	provider, ok := s.owner.stream.(tarstream.IdentityProvider)
-	if !ok {
-		return s.size, [32]byte{}, false
-	}
-	size, digest, ok := provider.PayloadCommitment()
-	return size, digest, ok && size == s.size
-}
-
-func (s *sectionStream) RunAt(offset, limit uint64) (sparse.Run, error) {
-	return (tailzip.Section{Source: s.owner.stream, Base: s.base, Length: s.size}).RunAt(offset, limit)
-}
-func (s *sectionStream) ReadAt(ctx context.Context, b []byte, offset uint64) (int, error) {
-	return (tailzip.Section{Source: s.owner.stream, Base: s.base, Length: s.size}).ReadAt(ctx, b, offset)
-}
 
 type appendedStream struct {
 	sparse.Source
@@ -891,4 +868,20 @@ func (s *appendedStream) TarStreamDigest(name string) ([32]byte, bool) {
 		return provider.TarStreamDigest(name)
 	}
 	return [32]byte{}, false
+}
+
+func (s *appendedStream) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
+	return carrier.Prepare(ctx, name, s.Source)
+}
+
+type providerPrefetch struct{ *prefetchedSource }
+
+func (s *providerPrefetch) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
+	inner, err := carrier.Prepare(ctx, name, s.inner)
+	if err != nil {
+		return nil, err
+	}
+	view := *s.prefetchedSource
+	view.inner = inner
+	return tarstream.Prepare(ctx, name, &view, 0)
 }

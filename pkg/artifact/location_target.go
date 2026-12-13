@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -120,9 +121,14 @@ func newLocationPublishTarget(location, directory string, codec tarstream.Codec,
 }
 
 func (t *locationPublishTarget) Put(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
-	if source == nil {
-		return "", fmt.Errorf("publish location %s: source is nil", role)
+	prepared, ok := source.(*tarstream.Prepared)
+	if !ok || prepared == nil {
+		return "", tarstream.ErrInvalidDigest
 	}
+	return t.putPrepared(ctx, role, prepared)
+}
+
+func (t *locationPublishTarget) putPrepared(ctx context.Context, role LogicalRole, source *tarstream.Prepared) (string, error) {
 	if t.required && t.codec == nil {
 		return "", fmt.Errorf("publish location %s: required policy has no codec", role)
 	}
@@ -131,19 +137,10 @@ func (t *locationPublishTarget) Put(ctx context.Context, role LogicalRole, sourc
 		return "", err
 	}
 
-	// The caller keeps an immutable, repeatable source alive. Carrier-derived
-	// views retain the fast identity path; new Manifest/layered sources are
-	// streamed to a discard sink before their sole final-path write.
-	var scheme, digest string
-	known := false
-	if identity, ok := source.(tarstream.IdentityProvider); ok {
-		_, known = identity.TarStreamDigest(payload)
+	if source == nil || source.Name() != payload {
+		return "", tarstream.ErrInvalidDigest
 	}
-	if known {
-		scheme, digest, err = tarstream.CarrierDigest(payload, source, t.writeOptions()...)
-	} else {
-		scheme, digest, err = tarstream.WriteTo(ctx, io.Discard, payload, source, t.writeOptions()...)
-	}
+	scheme, digest, err := source.CarrierDigest(t.writeOptions()...)
 	if err != nil {
 		return "", fmt.Errorf("publish location %s: carrier identity: %w", role, err)
 	}
@@ -209,30 +206,61 @@ func (t *locationPublishTarget) publishFresh(
 	created locationWriteFile,
 	destination string,
 	payload string,
-	source sparse.Source,
+	source *tarstream.Prepared,
 	scheme string,
 	digest string,
 ) error {
+	var planned int64
 	return t.commitFreshLocationFile(
 		created,
 		destination,
 		func(file locationWriteFile) error {
-			writtenScheme, writtenDigest, err := tarstream.WriteTo(ctx, file, payload, source, t.writeOptions()...)
+			plan, err := source.Plan(ctx, t.writeOptions()...)
 			if err != nil {
+				return fmt.Errorf("plan final: %w", err)
+			}
+			planned = plan.Size()
+			counter := &locationWriteCounter{dst: file}
+			buffer := bufio.NewWriterSize(counter, 256<<10)
+			if err := plan.WriteTo(ctx, buffer); err != nil {
 				return fmt.Errorf("write final: %w", err)
 			}
-			if writtenScheme != scheme || writtenDigest != digest {
-				return errors.New("write final: logical source changed between identity and publication")
+			if err := buffer.Flush(); err != nil {
+				return fmt.Errorf("flush final: %w", err)
 			}
-			return nil
+			if counter.written != planned {
+				return fmt.Errorf("write final: wrote %d of %d bytes: %w", counter.written, planned, io.ErrShortWrite)
+			}
+			return ctx.Err()
 		},
 		func(file locationReadFile, info os.FileInfo) error {
+			if info.Size() != planned {
+				return fmt.Errorf("%w: final size %d, expected %d", errLocationFinalMismatch, info.Size(), planned)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// The declared identity is not a verification of the written data.
 			if err := t.validateOpenedFinal(ctx, file, info, payload, source.Size(), scheme, digest); err != nil {
 				return fmt.Errorf("validate final: %w", err)
 			}
 			return nil
 		},
 	)
+}
+
+type locationWriteCounter struct {
+	dst     io.Writer
+	written int64
+}
+
+func (c *locationWriteCounter) Write(b []byte) (int, error) {
+	n, err := c.dst.Write(b)
+	c.written += int64(n)
+	if n != len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 func (t *locationPublishTarget) commitFreshLocationFile(
@@ -501,7 +529,7 @@ func (t *locationPublishTarget) validateOpenedFinal(ctx context.Context, file lo
 		// Plaintext at the keyed final name must never satisfy reuse.
 		options = append([]tarstream.ReadOption{tarstream.WithCodec(t.codec, true)}, options...)
 	}
-	source, name, err := tarstream.SourceFrom(file, payload, options...)
+	source, name, err := tarstream.SourceFromContext(ctx, file, payload, options...)
 	if err != nil {
 		return classifyLocationContentError(err)
 	}

@@ -55,14 +55,14 @@ func directRead(f *os.File, n int, off int64) ([]byte, error) {
 	var result []byte
 	err := withDirectBuffer(n, func(b []byte) error {
 		m, err := directio.RetryInterruptedIO(unix.Pread, int(f.Fd()), b, off)
-		if err != nil {
-			return err
+		// A data reader can return complete pages before a short read. A
+		// partial page cannot be decrypted or delivered as a complete page.
+		complete := max(m, 0) / PageSize * PageSize
+		result = append([]byte(nil), b[:complete]...)
+		if err == nil && m != len(b) {
+			err = io.ErrUnexpectedEOF
 		}
-		if m != len(b) {
-			return io.ErrUnexpectedEOF
-		}
-		result = append([]byte(nil), b...)
-		return nil
+		return err
 	})
 	return result, err
 }

@@ -23,7 +23,7 @@ func TestLocationTargetFreshPublicationReopensFinal(t *testing.T) {
 	target.fs = fs
 	body := bytes.Repeat([]byte("fresh-publish-reread"), 64*1024)
 
-	if _, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body)); err != nil {
+	if _, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body)); err != nil {
 		t.Fatal(err)
 	}
 	if !closed {
@@ -83,7 +83,7 @@ func TestLocationTargetFreshPublicationRejectsReplacedFinal(t *testing.T) {
 		}}
 	}
 
-	_, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+	_, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 	if !errors.Is(err, errLocationFinalVanished) {
 		t.Fatalf("replaced-final error = %v, want %v", err, errLocationFinalVanished)
 	}
@@ -124,7 +124,7 @@ func TestLocationTargetFreshPublicationPreservesReplacementAfterClose(t *testing
 		}}
 	}
 
-	_, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+	_, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 	if !errors.Is(err, errLocationFinalVanished) {
 		t.Fatalf("close replacement error = %v, want %v", err, errLocationFinalVanished)
 	}
@@ -160,7 +160,7 @@ func TestLocationTargetValidationFailurePreservesReplacement(t *testing.T) {
 		return errInjectedLocationFailure
 	}
 
-	_, err := target.Put(context.Background(), RoleOverlay, locationTestSource(t, body))
+	_, err := target.publishTestSource(context.Background(), RoleOverlay, locationTestSource(t, body))
 	if !errors.Is(err, errInjectedLocationFailure) {
 		t.Fatalf("validation replacement error = %v", err)
 	}

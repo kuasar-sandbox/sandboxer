@@ -7,6 +7,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
 
@@ -35,15 +36,8 @@ func PortableMemoryLayer(ctx context.Context, root *snapshotfile.Root) (fetch.St
 	if err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
-	return &portableMemoryStream{Source: source, root: root}, nil
+	return carrier.WithOwner(source, root), nil
 }
-
-type portableMemoryStream struct {
-	sparse.Source
-	root *snapshotfile.Root
-}
-
-func (s *portableMemoryStream) Close() error { return s.root.Close() }
 
 // A bitmap can describe only full pages. Legacy partial-byte dirty runs are
 // preserved exactly by omitting the optional bitmap (all explicit dirty).

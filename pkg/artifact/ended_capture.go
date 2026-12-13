@@ -216,7 +216,7 @@ func (s *ProcessStorage) ExportEnded(ctx context.Context, req EndedCaptureReques
 	if err != nil {
 		return out, err
 	}
-	root, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+	root, err := sandboxfile.Open(ctx, borrowSource(source))
 	if err != nil {
 		return out, err
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
@@ -631,4 +632,90 @@ func (r kindRun) ReadAt(ctx context.Context, buffer []byte, inner uint64) (int, 
 		return len(buffer), nil
 	}
 	return r.source.ReadAt(ctx, buffer, r.offset+inner)
+}
+
+type countedEROFSReader struct {
+	*bytes.Reader
+	read int
+}
+
+func (r *countedEROFSReader) ReadAt(p []byte, offset int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, offset)
+	r.read += n
+	return n, err
+}
+
+func TestPreparedEROFSReplaysBuildPrefix(t *testing.T) {
+	ctx := t.Context()
+	body := fakeEROFS()
+	r := &countedEROFSReader{Reader: bytes.NewReader(body)}
+	src, err := sparse.NewSource(r, uint64(len(body)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known, err := tarstream.Prepare(ctx, "sandbox", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.read = 0
+	logical, err := BuildSourceContext(ctx, carrier.WithOwner(known, nil), []byte("{}"), erofsPortableBytes(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := carrier.Prepare(ctx, "sandbox", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := prepared.Plan(ctx)
+	if err != nil || r.read != erofsBuildProbeBytes {
+		t.Fatalf("construction and planning read %d bytes: %v", r.read, err)
+	}
+	if err := plan.WriteTo(ctx, io.Discard); err != nil || r.read != len(body) {
+		t.Fatalf("construction through write read %d bytes, want %d: %v", r.read, len(body), err)
+	}
+}
+
+func TestEROFSFallbackReusesPreparedPayload(t *testing.T) {
+	ctx := t.Context()
+	body := fakeEROFS()
+	cfg := erofsPortableBytes(t)
+	counted := func(b []byte) (sparse.Source, *countedEROFSReader) {
+		r := &countedEROFSReader{Reader: bytes.NewReader(b)}
+		src, err := sparse.NewSource(r, uint64(len(b)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src, r
+	}
+	build := func(payload sparse.Source, image string) sparse.Source {
+		view, err := BuildSourceContext(ctx, payload, []byte(image), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	raw, r := counted(body)
+	a := build(raw, "{}")
+	for range 2 {
+		if _, err := carrier.Prepare(ctx, "sandbox", a); err != nil || r.read != len(body) {
+			t.Fatalf("raw EROFS read %d bytes including its probe, error %v", r.read, err)
+		}
+	}
+	wire := make([]byte, a.Size())
+	if _, err := a.ReadAt(ctx, wire, 0); err != nil {
+		t.Fatal(err)
+	}
+	full, openedReads := counted(wire)
+	root, err := Open(ctx, &closeStream{Source: full})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	a, b := build(root.Payload, "{}"), build(root.Payload, "{ }")
+	openedReads.read = 0
+	for _, view := range []sparse.Source{a, a, b} {
+		if _, err := carrier.Prepare(ctx, "sandbox", view); err != nil || openedReads.read != len(body) {
+			t.Fatalf("rebuilt EROFS read %d payload bytes, error %v", openedReads.read, err)
+		}
+	}
 }

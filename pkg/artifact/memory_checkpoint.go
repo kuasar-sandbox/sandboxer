@@ -67,14 +67,10 @@ func SnapshotParentViewEqual(declared, actual []string) bool {
 	return true
 }
 
-type borrowedMemorySource struct{ sparse.Source }
-
-func (borrowedMemorySource) Close() error { return nil }
-
 func layerMemorySources(sources ...sparse.Source) sparse.Source {
 	layers := make([]fetch.Stream, len(sources))
 	for i, source := range sources {
-		layers[i] = borrowedMemorySource{source}
+		layers[i] = borrowSource(source)
 	}
 	return fetch.NewLayered(layers...)
 }

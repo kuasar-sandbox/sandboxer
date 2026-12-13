@@ -121,7 +121,7 @@ func (c *LocalDiskCapture) Capture(ctx context.Context, input DiskCaptureSource)
 	}
 	p := newPublisher(c.storage, input.RefLocations, nil, nil)
 	scope := publishScope{relativeDir: input.Directory, fetcher: c.storage.Fetcher()}
-	layers, err := p.openDiskLayers(ctx, input.Disk, scope, borrowedMemorySource{input.Upper})
+	layers, err := p.openDiskLayers(ctx, input.Disk, scope, borrowSource(input.Upper))
 	if err != nil {
 		return out, err
 	}

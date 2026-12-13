@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"io"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
@@ -137,15 +138,8 @@ func ResolveLocal(stream fetch.Stream, metadata *Metadata, memory sparse.Source,
 		memory.Size() != metadata.LocalCheckpoint.Size || view.Descriptor.MemoryID != metadata.LocalCheckpoint.MemoryID {
 		return nil, errors.Join(errors.New("memory checkpoint: invalid resolved view"), owner.Close())
 	}
-	return &Root{FullStream: &sectionStream{owner: owner, size: stream.Size()},
-		Memory: &ownedSourceStream{Source: memory, owner: owner}, ConfigJSON: metadata.ConfigJSON,
+	return &Root{FullStream: newSection(owner, stream.Size()),
+		Memory: carrier.WithOwner(memory, owner), ConfigJSON: metadata.ConfigJSON,
 		StateJSON: metadata.StateJSON, SnapshotConfig: metadata.SnapshotConfig,
 		ArchiveBase: metadata.ArchiveBase, LocalCheckpoint: view, owner: owner}, nil
 }
-
-type ownedSourceStream struct {
-	sparse.Source
-	owner *streamOwner
-}
-
-func (s *ownedSourceStream) Close() error { return s.owner.Close() }

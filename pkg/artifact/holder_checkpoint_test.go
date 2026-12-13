@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
@@ -180,6 +181,17 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer view.Close()
+	pins := &PinnedDiffCheckpoints{Root: view}
+	content := pins.content(view)
+	defer content.close()
+	prepared, err := content.PrepareTarStream(ctx, "overlay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := prepared.Plan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	identity := liveDiffIdentity(g.Generation, g.CheckpointID, view)
 	if identity.Anchor == "" {
 		t.Fatal("preparing disk has no Live identity")
@@ -294,6 +306,18 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatal("save failed to drain readers")
 	}
 	check()
+	// A plan borrowed before replay must still encode the original sparse
+	// payload after the Holder switches backends and its successor writes.
+	var fromPlan, measured bytes.Buffer
+	if err := plan.WriteTo(ctx, &fromPlan); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tarstream.WriteTo(ctx, &measured, "overlay", view); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fromPlan.Bytes(), measured.Bytes()) {
+		t.Fatal("prepared carrier changed across Holder replay")
+	}
 	state, err = g.State(directory)
 	if err != nil || !state.AllLocal || !state.DisksLocal {
 		t.Fatal("incorrect completed state", state, err)
