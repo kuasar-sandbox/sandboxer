@@ -196,8 +196,22 @@ func (s *ProcessStorage) memoryHistory(ctx context.Context, directory string, f 
 }
 
 func copyMemoryPages(ctx context.Context, store *diffstore.Store, source sparse.Source) error {
-	buf := make([]byte, diffstore.MaxBatchPages*diffstore.PageSize)
+	const pageSize = diffstore.PageSize
+	buf := make([]byte, diffstore.MaxBatchPages*pageSize)
 	defer clear(buf)
+	// WritePages accepts discontiguous blocks. Keep partial batches across
+	// holes, which leave the inherited contents untouched.
+	pages := make([]diffstore.Page, 0, diffstore.MaxBatchPages)
+	flush := func() error {
+		if len(pages) == 0 {
+			return nil
+		}
+		if err := store.WritePages(ctx, pages); err != nil {
+			return err
+		}
+		pages = pages[:0]
+		return nil
+	}
 	for off := uint64(0); off < source.Size(); {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -206,31 +220,36 @@ func copyMemoryPages(ctx context.Context, store *diffstore.Store, source sparse.
 		if err != nil {
 			return err
 		}
-		if run == nil || run.Offset() != off || run.End() <= off || run.End() > source.Size() || off%4096 != 0 || run.End()%4096 != 0 {
+		if run == nil || run.Offset() != off || run.End() <= off || run.End() > source.Size() || off%pageSize != 0 || run.End()%pageSize != 0 {
 			return holder.ErrConflict
 		}
 		switch run.Kind() {
 		case sparse.Hole:
 		case sparse.Zero:
+			if err = flush(); err != nil {
+				return err
+			}
 			if err = store.Discard(ctx, int64(off), int64(run.End()-off)); err != nil {
 				return err
 			}
 		case sparse.Data:
 			for at := off; at < run.End(); {
-				n := min(uint64(len(buf)), run.End()-at)
-				read, err := source.ReadAt(ctx, buf[:n], at)
+				dst := buf[len(pages)*pageSize:]
+				n := min(uint64(len(dst)), run.End()-at)
+				read, err := source.ReadAt(ctx, dst[:n], at)
 				if err != nil && !(err == io.EOF && uint64(read) == n) {
 					return err
 				}
 				if uint64(read) != n {
 					return io.ErrUnexpectedEOF
 				}
-				pages := make([]diffstore.Page, 0, n/4096)
-				for i := uint64(0); i < n; i += 4096 {
-					pages = append(pages, diffstore.Page{Block: (at + i) / 4096, Data: buf[i : i+4096]})
+				for i := uint64(0); i < n; i += pageSize {
+					pages = append(pages, diffstore.Page{Block: (at + i) / pageSize, Data: dst[i : i+pageSize]})
 				}
-				if err = store.WritePages(ctx, pages); err != nil {
-					return err
+				if len(pages) == cap(pages) {
+					if err = flush(); err != nil {
+						return err
+					}
 				}
 				at += n
 			}
@@ -239,7 +258,7 @@ func copyMemoryPages(ctx context.Context, store *diffstore.Store, source sparse.
 		}
 		off = run.End()
 	}
-	return nil
+	return flush()
 }
 
 func (s *ProcessStorage) saveMemoryVersion(ctx context.Context, directory string, f memorycheckpoint.FrozenObject, top sparse.Source, record holder.Record, open func(context.Context, string) (fetch.Stream, error)) (done holder.Completion, retErr error) {
