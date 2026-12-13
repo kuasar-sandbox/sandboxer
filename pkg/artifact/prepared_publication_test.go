@@ -340,14 +340,19 @@ func TestOwnedSnapshotHonorsPreparationRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	fs := newTrackingLocationFileSystem()
+	target := locationTestTarget(t.TempDir(), nil, false)
+	target.fs = fs
+	publisher := &Publisher{target: target}
 	payload.read.Store(0)
 	for _, source := range []sparse.Source{root.FullStream, rebuilt} {
-		if _, err := carrier.Prepare(ctx, "snapshot", source); !errors.Is(err, refused) {
-			t.Fatalf("preparation error: %v", err)
+		selected := carrier.WithInfo(source, carrier.Info{Format: "tarstream"})
+		if ref, err := publisher.PublishLayer(ctx, RoleSnapshot, selected); ref != "" || !errors.Is(err, refused) {
+			t.Fatalf("published ref %q, preparation error %v", ref, err)
 		}
 	}
-	if n := payload.read.Load(); n != 0 {
-		t.Fatalf("refusal read %d payload bytes", n)
+	if n := payload.read.Load(); n != 0 || fs.creates.Load() != 0 {
+		t.Fatalf("refusal read %d payload bytes and created %d files", n, fs.creates.Load())
 	}
 }
 
