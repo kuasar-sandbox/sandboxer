@@ -529,7 +529,7 @@ func (t *locationPublishTarget) validateOpenedFinal(ctx context.Context, file lo
 		// Plaintext at the keyed final name must never satisfy reuse.
 		options = append([]tarstream.ReadOption{tarstream.WithCodec(t.codec, true)}, options...)
 	}
-	source, name, err := tarstream.SourceFrom(file, payload, options...)
+	source, name, err := tarstream.SourceFromContext(ctx, file, payload, options...)
 	if err != nil {
 		return classifyLocationContentError(err)
 	}

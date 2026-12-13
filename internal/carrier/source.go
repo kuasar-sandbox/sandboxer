@@ -35,15 +35,21 @@ func Inherit(source, origin sparse.Source) sparse.Source {
 	return WithInfo(source, info)
 }
 func WithInfo(source sparse.Source, info Info) sparse.Source {
-	return &sourceInfo{Source: source, info: info}
+	view := bindSource(source, info)
+	return &view
 }
 func Stream(stream fetch.Stream, info Info) fetch.Stream {
-	return &OwnedStream{sourceInfo: sourceInfo{Source: stream, info: info}, owner: stream}
+	return &OwnedStream{sourceInfo: bindSource(stream, info), owner: stream}
 }
 
 type sourceInfo struct {
 	sparse.Source
-	info Info
+	info     Info
+	provider TarStreamProvider
+}
+
+func bindSource(source sparse.Source, info Info) sourceInfo {
+	return sourceInfo{Source: source, info: info, provider: Frozen(source)}
 }
 
 func (s *sourceInfo) ArtifactCarrier() Info { return s.info }
@@ -54,6 +60,13 @@ func (s *sourceInfo) TarStreamDigest(name string) ([32]byte, bool) {
 	return [32]byte{}, false
 }
 func (s *sourceInfo) PayloadCommitment() (uint64, [32]byte, bool) {
+	// A prefix can borrow a completed measurement without preparing the
+	// whole legacy stream just to identify a smaller section.
+	if legacy, ok := s.provider.(*frozen); ok {
+		if ready := legacy.ready.Load(); ready != nil {
+			return ready.PayloadCommitment()
+		}
+	}
 	if p, ok := s.Source.(tarstream.IdentityProvider); ok {
 		return p.PayloadCommitment()
 	}
@@ -68,7 +81,7 @@ type OwnedStream struct {
 
 // WithOwner preserves the source identity and provenance. A nil owner borrows the view.
 func WithOwner(source sparse.Source, owner io.Closer) *OwnedStream {
-	return &OwnedStream{sourceInfo: sourceInfo{Source: source, info: Of(source)}, owner: owner}
+	return &OwnedStream{sourceInfo: bindSource(source, Of(source)), owner: owner}
 }
 
 func (s *OwnedStream) ResolvedPath() string {

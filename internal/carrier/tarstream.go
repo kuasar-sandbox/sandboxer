@@ -2,6 +2,7 @@ package carrier
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
@@ -27,7 +28,7 @@ func Frozen(src sparse.Source) TarStreamProvider {
 type frozen struct {
 	src   sparse.Source
 	gate  chan struct{}
-	ready *tarstream.Prepared
+	ready atomic.Pointer[tarstream.Prepared]
 }
 
 func (v *frozen) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
@@ -41,28 +42,32 @@ func (v *frozen) PrepareTarStream(ctx context.Context, name string) (*tarstream.
 		return nil, err
 	}
 	src := v.src
-	if v.ready != nil {
-		if v.ready.Name() == name {
-			return v.ready, nil
+	if ready := v.ready.Load(); ready != nil {
+		if ready.Name() == name {
+			return ready, nil
 		}
-		src = v.ready // Reuse the payload, even when the requested name changes.
+		src = ready // Reuse the payload, even when the requested name changes.
 	}
 	p, err := tarstream.Prepare(ctx, name, src, 0)
 	if err == nil {
-		v.ready = p
+		v.ready.Store(p)
 	}
 	return p, err
 }
 
 // Prepare validates a provider result before it can be used by a derived view.
 func Prepare(ctx context.Context, name string, src sparse.Source) (*tarstream.Prepared, error) {
+	return prepareWith(ctx, name, src, Frozen(src))
+}
+
+func prepareWith(ctx context.Context, name string, src sparse.Source, provider TarStreamProvider) (*tarstream.Prepared, error) {
 	if src == nil || name == "" {
 		return nil, tarstream.ErrInvalidDigest
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p, err := Frozen(src).PrepareTarStream(ctx, name)
+	p, err := provider.PrepareTarStream(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +78,7 @@ func Prepare(ctx context.Context, name string, src sparse.Source) (*tarstream.Pr
 }
 
 func (s *sourceInfo) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
-	return Prepare(ctx, name, s.Source)
+	return prepareWith(ctx, name, s.Source, s.provider)
 }
 
 // AppendZIP keeps the payload producer available until the final view is

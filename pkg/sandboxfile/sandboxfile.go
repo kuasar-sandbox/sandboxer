@@ -892,7 +892,13 @@ func (s *appendedStream) PrepareTarStream(ctx context.Context, name string) (*ta
 
 func (s *prefetchedSource) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
 	if _, ok := s.inner.(carrier.TarStreamProvider); ok {
-		return carrier.Prepare(ctx, name, s.inner)
+		inner, err := carrier.Prepare(ctx, name, s.inner)
+		if err != nil {
+			return nil, err
+		}
+		view := *s
+		view.inner = inner
+		return tarstream.Prepare(ctx, name, &view, 0)
 	}
 	return tarstream.Prepare(ctx, name, s, 0)
 }

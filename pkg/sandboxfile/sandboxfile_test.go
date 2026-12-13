@@ -13,6 +13,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
 
@@ -631,4 +632,45 @@ func (r kindRun) ReadAt(ctx context.Context, buffer []byte, inner uint64) (int, 
 		return len(buffer), nil
 	}
 	return r.source.ReadAt(ctx, buffer, r.offset+inner)
+}
+
+type countedEROFSReader struct {
+	*bytes.Reader
+	read int
+}
+
+func (r *countedEROFSReader) ReadAt(p []byte, offset int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, offset)
+	r.read += n
+	return n, err
+}
+
+func TestPreparedEROFSReplaysBuildPrefix(t *testing.T) {
+	ctx := t.Context()
+	body := fakeEROFS()
+	r := &countedEROFSReader{Reader: bytes.NewReader(body)}
+	src, err := sparse.NewSource(r, uint64(len(body)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known, err := tarstream.Prepare(ctx, "sandbox", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.read = 0
+	logical, err := BuildSourceContext(ctx, carrier.WithOwner(known, nil), []byte("{}"), erofsPortableBytes(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := carrier.Prepare(ctx, "sandbox", logical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := prepared.Plan(ctx)
+	if err != nil || r.read != erofsBuildProbeBytes {
+		t.Fatalf("construction and planning read %d bytes: %v", r.read, err)
+	}
+	if err := plan.WriteTo(ctx, io.Discard); err != nil || r.read != len(body) {
+		t.Fatalf("construction through write read %d bytes, want %d: %v", r.read, len(body), err)
+	}
 }

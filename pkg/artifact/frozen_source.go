@@ -17,12 +17,7 @@ func borrowSource(source sparse.Source) *carrier.OwnedStream {
 
 type preparedFrozenSource struct {
 	*carrier.OwnedStream
-	provider carrier.TarStreamProvider
-	format   string
-}
-
-func (s *preparedFrozenSource) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
-	return s.provider.PrepareTarStream(ctx, name)
+	format string
 }
 
 // registerFrozenSource makes a logical view available to the graph planner.
@@ -58,6 +53,6 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 		p.frozenSources = make(map[string]fetch.Stream)
 	}
 	p.transientLocations[location] = true
-	p.frozenSources[ref.String()] = &preparedFrozenSource{OwnedStream: borrowSource(source), provider: carrier.Frozen(source), format: format}
+	p.frozenSources[ref.String()] = &preparedFrozenSource{OwnedStream: borrowSource(source), format: format}
 	return ref.String(), nil
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -438,7 +439,8 @@ func TestPortableMemoryPayloadBoundary(t *testing.T) {
 		if size == 4096 {
 			raw = publishSource(t, bytes.Repeat([]byte{0x53}, int(size)))
 		}
-		root := &snapshotfile.Root{Memory: borrowSource(raw), ConfigJSON: []byte("{}"), StateJSON: []byte("{}"), SnapshotConfig: []byte("{}"), LocalCheckpoint: &snapshotfile.LocalCheckpointView{Dirty: raw}}
+		counted := &failingLocationSource{inner: raw, fail: ^uint64(0)}
+		root := &snapshotfile.Root{Memory: borrowSource(struct{ sparse.Source }{counted}), ConfigJSON: []byte("{}"), StateJSON: []byte("{}"), SnapshotConfig: []byte("{}"), LocalCheckpoint: &snapshotfile.LocalCheckpointView{Dirty: raw}}
 		inner, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, root.SnapshotConfig)
 		if err != nil {
 			t.Fatal(err)
@@ -471,6 +473,11 @@ func TestPortableMemoryPayloadBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		counted.read.Store(0)
+		reused, err := pub.PublishLayer(ctx, RoleSnapshot, portable)
+		if err != nil || reused != ref || counted.read.Load() != 0 {
+			t.Fatalf("repeated publish returned %q, read %d source bytes: %v", reused, counted.read.Load(), err)
+		}
 		mr, err := manifest.ParseRef(ref)
 		if err != nil {
 			t.Fatal(err)
@@ -494,5 +501,72 @@ func TestPortableMemoryPayloadBoundary(t *testing.T) {
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestOwnedSnapshotReusesPreparedPayload(t *testing.T) {
+	ctx := t.Context()
+	raw := &failingLocationSource{inner: publishSource(t, []byte("abcdef")), fail: ^uint64(0)}
+	full, err := snapshotfile.BuildSource(raw, []byte("{}"), []byte("{}"), []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := NewProcessStorage(plaintextRefConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := OpenOwnedSnapshot(ctx, storage, borrowSource(full), SnapshotOpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	rebuilt, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, []byte("{ }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.read.Store(0)
+	for _, view := range []sparse.Source{root.FullStream, root.FullStream, rebuilt} {
+		if _, err := carrier.Prepare(ctx, "snapshot", view); err != nil {
+			t.Fatal(err)
+		}
+		if n := raw.read.Load(); n != raw.Size() {
+			t.Fatalf("read %d payload bytes, want %d", n, raw.Size())
+		}
+	}
+}
+
+func TestPublishLayerReusesOversizedLegacyOverlay(t *testing.T) {
+	// Written by Accelerator 95776915855b with a single Hole of 1 TiB + 4096 bytes.
+	const digest = "adc20e0700f709f4baaf66bec75d5022cd0817ded3eba5453a3c70c75e2001ca"
+	wire, err := os.ReadFile("testdata/legacy-large-hole.tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, _, err := tarstream.SourceAt(bytes.NewReader(wire), int64(len(wire)), "overlay", tarstream.WithExpectedDigest("digest", digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, digest+".overlay")
+	if err := os.WriteFile(path, wire, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pub := &Publisher{target: locationTestTarget(dir, nil, false)}
+	ref, err := pub.PublishLayer(t.Context(), RoleOverlay, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := manifest.ParseRef(ref)
+	if err != nil || got.Digest != digest || got.Path != filepath.Base(path) {
+		t.Fatalf("unexpected reused reference %q: %v", ref, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ref, err = pub.PublishLayer(t.Context(), RoleOverlay, src); ref != "" || err == nil || !strings.Contains(err.Error(), "presence limit") {
+		t.Fatalf("fresh creation returned ref %q, error %v", ref, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed fresh creation left a destination: %v", err)
 	}
 }
