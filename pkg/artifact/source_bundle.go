@@ -227,7 +227,7 @@ func (p *bundleSourcePlan) encode(ctx context.Context, dst io.Writer) error {
 		return err
 	}
 	keys := make([]store.ContentKey, 0, len(p.layers))
-	copied := make(map[carrier.ExactManifest]bool)
+	copies := writer.NewCopySession()
 	for _, layer := range p.layers {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -235,11 +235,8 @@ func (p *bundleSourcePlan) encode(ctx context.Context, dst io.Writer) error {
 		if exact := layer.exact; exact.Reader != nil {
 			// Repeated references preserve their positions. Distinct readers
 			// must each prove their own complete physical closure.
-			if !copied[exact] {
-				if err := writer.CopyManifestFromBundle(ctx, exact.Key, exact.Reader); err != nil {
-					return err
-				}
-				copied[exact] = true
+			if err := copies.CopyManifest(ctx, exact.Key, exact.Reader); err != nil {
+				return err
 			}
 			keys = append(keys, exact.Key)
 			continue

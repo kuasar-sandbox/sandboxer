@@ -8,6 +8,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"io"
 )
 
 type ExactManifest struct {
@@ -37,7 +38,7 @@ func WithInfo(source sparse.Source, info Info) sparse.Source {
 	return &sourceInfo{Source: source, info: info}
 }
 func Stream(stream fetch.Stream, info Info) fetch.Stream {
-	return &streamInfo{sourceInfo: sourceInfo{Source: stream, info: info}, owner: stream}
+	return &OwnedStream{sourceInfo: sourceInfo{Source: stream, info: info}, owner: stream}
 }
 
 type sourceInfo struct {
@@ -59,9 +60,27 @@ func (s *sourceInfo) PayloadCommitment() (uint64, [32]byte, bool) {
 	return s.Size(), [32]byte{}, false
 }
 
-type streamInfo struct {
+// OwnedStream forwards a logical source unchanged and releases its owner on Close.
+type OwnedStream struct {
 	sourceInfo
-	owner fetch.Stream
+	owner io.Closer
 }
 
-func (s *streamInfo) Close() error { return s.owner.Close() }
+// WithOwner preserves the source identity and provenance. A nil owner borrows the view.
+func WithOwner(source sparse.Source, owner io.Closer) *OwnedStream {
+	return &OwnedStream{sourceInfo: sourceInfo{Source: source, info: Of(source)}, owner: owner}
+}
+
+func (s *OwnedStream) ResolvedPath() string {
+	if p, ok := s.Source.(interface{ ResolvedPath() string }); ok {
+		return p.ResolvedPath()
+	}
+	return ""
+}
+
+func (s *OwnedStream) Close() error {
+	if s.owner == nil {
+		return nil
+	}
+	return s.owner.Close()
+}

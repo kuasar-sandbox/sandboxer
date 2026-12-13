@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
-	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
 
@@ -24,39 +24,18 @@ func OpenOwnedSnapshot(ctx context.Context, storage *ProcessStorage, stream fetc
 		}
 		return nil, errors.Join(errors.New("owned snapshot requires storage and stream"), err)
 	}
-	owned := &storageSnapshotStream{Stream: stream, storage: storage}
-	return storage.OpenSnapshot(ctx, owned, opts)
+	owner := &storageSnapshotOwner{stream: stream, storage: storage}
+	return storage.OpenSnapshot(ctx, carrier.WithOwner(stream, owner), opts)
 }
 
-type storageSnapshotStream struct {
-	fetch.Stream
+type storageSnapshotOwner struct {
+	stream  fetch.Stream
 	storage *ProcessStorage
 	once    sync.Once
 	err     error
 }
 
-func (s *storageSnapshotStream) ResolvedPath() string {
-	if opened, ok := s.Stream.(interface{ ResolvedPath() string }); ok {
-		return opened.ResolvedPath()
-	}
-	return ""
-}
-
-func (s *storageSnapshotStream) Close() error {
-	s.once.Do(func() { s.err = errors.Join(s.Stream.Close(), s.storage.Close()) })
+func (s *storageSnapshotOwner) Close() error {
+	s.once.Do(func() { s.err = errors.Join(s.stream.Close(), s.storage.Close()) })
 	return s.err
-}
-
-func (s *storageSnapshotStream) TarStreamDigest(name string) ([32]byte, bool) {
-	if provider, ok := s.Stream.(tarstream.IdentityProvider); ok {
-		return provider.TarStreamDigest(name)
-	}
-	return [32]byte{}, false
-}
-
-func (s *storageSnapshotStream) PayloadCommitment() (uint64, [32]byte, bool) {
-	if provider, ok := s.Stream.(tarstream.IdentityProvider); ok {
-		return provider.PayloadCommitment()
-	}
-	return s.Size(), [32]byte{}, false
 }

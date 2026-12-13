@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -57,7 +60,7 @@ func TestProviderFullStreamAndTail(t *testing.T) {
 			t.Fatal(err)
 		}
 		exact := &carrier.ExactManifest{}
-		tagged := carrier.Stream(borrowedMemorySource{opened}, carrier.Info{Format: "bundle", Exact: exact})
+		tagged := carrier.Stream(borrowSource(opened), carrier.Info{Format: "bundle", Exact: exact})
 		var full, payload sparse.Source
 		if entry == "snapshot" {
 			root, err := snapshotfile.Open(ctx, tagged)
@@ -120,7 +123,7 @@ func TestProviderFailureStopsBeforeIO(t *testing.T) {
 	}
 	disk := &checkpointContent{checkpointStream: &checkpointStream{Source: src}, pin: &pinnedPayload{gate: make(chan struct{}, 1)}}
 	defer disk.close()
-	for _, view := range []sparse.Source{disk, src, carrier.WithInfo(src, carrier.Info{}), borrowedMemorySource{src}, p.frozenSources[raw]} {
+	for _, view := range []sparse.Source{disk, src, carrier.WithInfo(src, carrier.Info{}), borrowSource(src), p.frozenSources[raw]} {
 		if _, err := p.PublishLayer(ctx, RoleOverlay, view); !errors.Is(err, refused) {
 			t.Fatal(err)
 		}
@@ -130,7 +133,7 @@ func TestProviderFailureStopsBeforeIO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := sandboxfile.Open(ctx, borrowedMemorySource{upper})
+	root, err := sandboxfile.Open(ctx, borrowSource(upper))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +287,7 @@ func TestProviderRefusalOnOpenedArtifact(t *testing.T) {
 			counter := &failingLocationSource{inner: locationTestSource(t, []byte("abcdef")), fail: 0}
 			refused := errors.New("whole artifact provider refused")
 			full := refusedContent{build(counter), refused}
-			wrapped := carrier.Stream(borrowedMemorySource{carrier.WithInfo(full, carrier.Info{})}, carrier.Info{})
+			wrapped := carrier.Stream(borrowSource(carrier.WithInfo(full, carrier.Info{})), carrier.Info{})
 			var payload sparse.Source
 			if entry == "sandbox" {
 				root, err := sandboxfile.Open(ctx, wrapped)
@@ -308,5 +311,183 @@ func TestProviderRefusalOnOpenedArtifact(t *testing.T) {
 				t.Fatalf("unexpected provider fallback read %d", n)
 			}
 		})
+	}
+}
+
+func TestOwnedSnapshotHonorsPreparationRefusal(t *testing.T) {
+	ctx := t.Context()
+	payload := &failingLocationSource{inner: publishSource(t, []byte("abcdef")), fail: ^uint64(0)}
+	full, err := snapshotfile.BuildSource(payload, []byte("{}"), []byte("{}"), []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("snapshot provider refused")
+	exact := &carrier.ExactManifest{}
+	tagged := carrier.Stream(borrowSource(refusedContent{full, refused}), carrier.Info{Format: "bundle", Exact: exact})
+	storage, err := NewProcessStorage(plaintextRefConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := OpenOwnedSnapshot(ctx, storage, tagged, SnapshotOpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if carrier.Of(root.FullStream).Exact != exact || carrier.Of(root.Memory).Exact != nil {
+		t.Fatal("incorrect Snapshot provenance")
+	}
+	rebuilt, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, []byte("{ }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload.read.Store(0)
+	for _, source := range []sparse.Source{root.FullStream, rebuilt} {
+		if _, err := carrier.Prepare(ctx, "snapshot", source); !errors.Is(err, refused) {
+			t.Fatalf("preparation error: %v", err)
+		}
+	}
+	if n := payload.read.Load(); n != 0 {
+		t.Fatalf("refusal read %d payload bytes", n)
+	}
+}
+
+func TestFrozenSnapshotRetainsProviderAcrossTailChange(t *testing.T) {
+	ctx := t.Context()
+	raw := &failingLocationSource{inner: publishSource(t, []byte("abcdef")), fail: ^uint64(0)}
+	full, err := snapshotfile.BuildSource(raw, []byte("{}"), []byte("{}"), []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := new(Publisher)
+	handle, err := publisher.registerFrozenSource(ctx, RoleSnapshot, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := publisher.frozenSources[handle]
+	for range 2 {
+		if _, err := carrier.Prepare(ctx, "snapshot", stream); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := snapshotfile.Open(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	rebuilt, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, []byte("{ }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = carrier.Prepare(ctx, "snapshot", rebuilt); err != nil {
+		t.Fatal(err)
+	}
+	if n := raw.read.Load(); n != raw.Size() {
+		t.Fatalf("frozen source read %d bytes, want %d", n, raw.Size())
+	}
+	raw.read.Store(0)
+	prefix := tailzip.Section{Source: borrowSource(raw), Length: 4}
+	if _, err := carrier.PrepareSection(ctx, "snapshot", prefix); err != nil {
+		t.Fatal(err)
+	}
+	if n := raw.read.Load(); n != 4 {
+		t.Fatalf("legacy prefix read %d bytes", n)
+	}
+}
+
+func TestPortableMemoryPreservesResolvedProvider(t *testing.T) {
+	ctx := t.Context()
+	fixture := newMemoryCheckpointFixture(t)
+	root := openLocalFixture(t, fixture)
+	defer root.Close()
+	refused := errors.New("resolved memory provider refused")
+	raw := &failingLocationSource{inner: root.Memory, fail: ^uint64(0)}
+	metadata := &snapshotfile.Metadata{ConfigJSON: root.ConfigJSON, StateJSON: root.StateJSON, SnapshotConfig: root.SnapshotConfig, LocalCheckpoint: &root.LocalCheckpoint.Descriptor}
+	resolved, err := snapshotfile.ResolveLocal(borrowSource(root.FullStream), metadata, refusedContent{raw, refused}, root.LocalCheckpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portable, err := PortableMemoryLayer(ctx, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer portable.Close()
+	fs := newTrackingLocationFileSystem()
+	target := locationTestTarget(t.TempDir(), nil, false)
+	target.fs = fs
+	publisher := &Publisher{target: target}
+	if ref, err := publisher.PublishLayer(ctx, RoleSnapshot, portable); !errors.Is(err, refused) || ref != "" {
+		t.Fatalf("ref=%q, err=%v", ref, err)
+	}
+	if raw.read.Load() != 0 || fs.creates.Load() != 0 {
+		t.Fatalf("read %d bytes, created %d files", raw.read.Load(), fs.creates.Load())
+	}
+}
+
+func TestPortableMemoryPayloadBoundary(t *testing.T) {
+	ctx := t.Context()
+	for _, size := range []uint64{4096, 1 << 40} {
+		raw, err := sparse.NewSource(bytes.NewReader(nil), size, []sparse.Extent{{Size: size}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size == 4096 {
+			raw = publishSource(t, bytes.Repeat([]byte{0x53}, int(size)))
+		}
+		root := &snapshotfile.Root{Memory: borrowSource(raw), ConfigJSON: []byte("{}"), StateJSON: []byte("{}"), SnapshotConfig: []byte("{}"), LocalCheckpoint: &snapshotfile.LocalCheckpointView{Dirty: raw}}
+		inner, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, root.SnapshotConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		portable, err := PortableMemoryLayer(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer portable.Close()
+		want, err := carrier.Prepare(ctx, "snapshot", inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := carrier.Prepare(ctx, "snapshot", portable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, commit, ok := got.PayloadCommitment()
+		wantID, _ := want.TarStreamDigest("snapshot")
+		gotID, _ := got.TarStreamDigest("snapshot")
+		if n != size || !ok || gotID != wantID || got.Size() <= size {
+			t.Fatalf("payload %d/%d, same identity %v", n, size, gotID == wantID)
+		}
+		if size != 4096 {
+			continue
+		}
+		dir := t.TempDir()
+		pub := &Publisher{target: locationTestTarget(dir, nil, false)}
+		ref, err := pub.PublishLayer(ctx, RoleSnapshot, portable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mr, err := manifest.ParseRef(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(filepath.Join(dir, mr.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, _, err := tarstream.SourceAt(bytes.NewReader(body), int64(len(body)), "snapshot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := snapshotfile.Open(ctx, borrowSource(stored))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, c, ok := reopened.Memory.(tarstream.IdentityProvider).PayloadCommitment()
+		if n != size || !ok || c != commit {
+			t.Fatalf("reopened payload commitment at %d: %v", n, ok)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

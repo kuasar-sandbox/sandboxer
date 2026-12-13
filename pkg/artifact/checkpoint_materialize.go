@@ -196,7 +196,7 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	if err != nil {
 		return nil, nil, err
 	}
-	materialized, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+	materialized, err := sandboxfile.Open(ctx, borrowSource(source))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -209,7 +209,7 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 // A checkpoint on a maximum-depth pure block graph must materialize the
 // complete view. The checkpoint owner retains the pinned top stream.
 func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, disk config.PortableDiskConfig, top fetch.Stream) (_ fetch.Stream, retErr error) {
-	streams := []fetch.Stream{borrowedMemorySource{top}}
+	streams := []fetch.Stream{borrowSource(top)}
 	defer func() {
 		if retErr != nil {
 			for _, stream := range streams[1:] {

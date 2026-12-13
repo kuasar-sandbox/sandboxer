@@ -11,27 +11,12 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
-// Borrowers never close a pin. Transparent wrappers retain both the cheap
-// declaration and the native provider, including any preparation error.
-func (s borrowedMemorySource) BorrowedSource() sparse.Source { return s.Source }
-func (s borrowedMemorySource) TarStreamDigest(name string) ([32]byte, bool) {
-	if id, ok := s.Source.(tarstream.IdentityProvider); ok {
-		return id.TarStreamDigest(name)
-	}
-	return [32]byte{}, false
-}
-func (s borrowedMemorySource) PayloadCommitment() (uint64, [32]byte, bool) {
-	if id, ok := s.Source.(tarstream.IdentityProvider); ok {
-		return id.PayloadCommitment()
-	}
-	return s.Size(), [32]byte{}, false
-}
-func (s borrowedMemorySource) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
-	return carrier.Prepare(ctx, name, s.Source)
+func borrowSource(source sparse.Source) *carrier.OwnedStream {
+	return carrier.WithOwner(source, nil)
 }
 
 type preparedFrozenSource struct {
-	borrowedMemorySource
+	*carrier.OwnedStream
 	provider carrier.TarStreamProvider
 	format   string
 }
@@ -73,6 +58,6 @@ func (p *Publisher) registerFrozenSource(ctx context.Context, role LogicalRole, 
 		p.frozenSources = make(map[string]fetch.Stream)
 	}
 	p.transientLocations[location] = true
-	p.frozenSources[ref.String()] = &preparedFrozenSource{borrowedMemorySource: borrowedMemorySource{source}, provider: carrier.Frozen(source), format: format}
+	p.frozenSources[ref.String()] = &preparedFrozenSource{OwnedStream: borrowSource(source), provider: carrier.Frozen(source), format: format}
 	return ref.String(), nil
 }

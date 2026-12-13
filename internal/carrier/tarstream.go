@@ -119,10 +119,8 @@ func sectionOwner(src sparse.Source) sparse.Source {
 		switch s := src.(type) {
 		case *sourceInfo:
 			src = s.Source
-		case *streamInfo:
+		case *OwnedStream:
 			src = s.Source
-		case interface{ BorrowedSource() sparse.Source }:
-			src = s.BorrowedSource()
 		default:
 			return src
 		}

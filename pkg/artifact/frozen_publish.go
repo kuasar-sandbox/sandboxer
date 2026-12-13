@@ -113,7 +113,7 @@ func NewPublisher(storage *ProcessStorage, target PublicationTarget, locations c
 
 // PublishSandboxGraph publishes assembled E directly from its stable source.
 func (p *Publisher) PublishSandboxGraph(ctx context.Context, source sparse.Source, directory string, localPaths ...map[string]string) (PublishResult, error) {
-	root, err := sandboxfile.Open(ctx, borrowedMemorySource{source})
+	root, err := sandboxfile.Open(ctx, borrowSource(source))
 	if err != nil {
 		return PublishResult{}, err
 	}

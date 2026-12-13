@@ -224,3 +224,87 @@ func TestBundleExactSingleAndMixedInputs(t *testing.T) {
 		t.Fatalf("mixed %q generated %q: %v", mixed, both, err)
 	}
 }
+
+type bundleChunkCounter struct {
+	*bytes.Reader
+	chunks [][2]int64
+	read   int64
+}
+
+func (c *bundleChunkCounter) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.Reader.ReadAt(p, off)
+	for _, span := range c.chunks {
+		c.read += max(0, min(off+int64(n), span[1])-max(off, span[0]))
+	}
+	return n, err
+}
+
+func TestBundleExactSharesChunksAcrossManifests(t *testing.T) {
+	ctx := t.Context()
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalRequired)
+	target := newSourceBundlePublisher(t, cfg, key, t.TempDir()).target.(*singleRootBundleTarget).bundleSourceWriter
+	var body bytes.Buffer
+	writer, err := manifestbundle.NewWriter(&body, target.admission, manifestbundle.WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingester, err := target.cfg.NewIngesterWithWriter(target.keyFn, nil, writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []store.ContentKey
+	var layers []sparse.Source
+	for _, value := range []byte{2, 3} {
+		data := bytes.Repeat([]byte{1}, 3*4096)
+		copy(data[2*4096:], bytes.Repeat([]byte{value}, 4096))
+		src, err := sparse.NewSource(bytes.NewReader(data), uint64(len(data)), []sparse.Extent{{Offset: 4096, Size: 4096}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := ingester.Ingest(ctx, src, ingest.IngestOption{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, result.ManifestKey)
+		layers = append(layers, src)
+	}
+	if err := writer.Finalize(keys[0]); err != nil {
+		t.Fatal(err)
+	}
+	meter := &bundleChunkCounter{Reader: bytes.NewReader(body.Bytes())}
+	z, err := zip.NewReader(meter, meter.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected int64
+	for _, file := range z.File {
+		if strings.HasPrefix(file.Name, "chunk/") {
+			offset, err := file.DataOffset()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := int64(file.CompressedSize64)
+			meter.chunks = append(meter.chunks, [2]int64{offset, offset + n})
+			expected += n
+		}
+	}
+	if len(meter.chunks) != 3 {
+		t.Fatalf("two layers should share one of three physical Chunks, got %d", len(meter.chunks))
+	}
+	reader, err := manifestbundle.NewReader(meter, meter.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for i := range layers {
+		layers[i] = carrier.WithInfo(layers[i], carrier.Info{Format: "bundle", Exact: &carrier.ExactManifest{Reader: reader, Key: keys[i]}})
+	}
+	meter.read = 0
+	refs, err := target.PutDisk(ctx, []sparse.Source{layers[0], layers[1], layers[0]})
+	if err != nil || len(refs) != 3 || refs[0] != refs[2] || refs[0] == refs[1] {
+		t.Fatalf("ordered selection %v, error %v", refs, err)
+	}
+	if meter.read != expected {
+		t.Fatalf("read %d physical Chunk bytes, want %d", meter.read, expected)
+	}
+}

@@ -1270,7 +1270,7 @@ crypto:
 
 新建文件的权限为 `0644`。发布方使用 `tarstream.PreparedWrite` 写出已声明的摘要，不再对正文求摘要。发布方核对计划编码长度、刷新缓冲后实际写入的字节数和重新打开后的文件长度。在 owned write fd 仍打开时以 `lstat` + `SameFile` 确认 canonical path 仍指向本次 `O_EXCL` 创建的 inode；metadata-only guard fd 在 checked `Close` 前固定该 inode。Publisher 随后以 `O_RDONLY|O_NOFOLLOW`（另含 nonblocking，避免意外 FIFO 阻塞验证）重新打开并完整验证regular file、role/payload name、logical size、canonical tarstream、marker、codec、crypto policy、digest scheme/digest和完整 sequential stream；验证后还会再次核对 path identity。Existing final 走同一完整验证；验证成功后直接复用,inode和bytes不改变.
 
-仅使用已有的精确 Manifest 选择组装新 Bundle 时，提供方通过有序键列表确定文件名，命名无需读取 Chunk。每个来源 Reader 都须提供选中的对象。同一 Reader 的重复选择保留层序，只复制一次。新建目标只编码一次。复用已有目标仍须生成参考编码并比较物理内容。含新生成内容的输入仍须先执行一次准备。
+仅使用已有的精确 Manifest 选择组装新 Bundle 时，提供方通过有序键列表确定文件名，命名无需读取 Chunk。每个来源 Reader 都须提供选中的对象。重复引用保留层序。同一 Reader 的每个 Manifest 和共享 Chunk 在一轮编码中只复制并校验一次。新建目标只编码一次。复用已有目标仍须生成参考编码并比较物理内容。含新生成内容的输入仍须先执行一次准备。
 
 当 Manifest Bundle 中选定的 E 已经具有可移植的磁盘引用时，发布沿用其既有 Manifest 身份。来源选择保持当前 Bundle、按序 refs、最后 remote 的优先级。远端 Manifest 引用原样保留，不获取其 payload。选中的命名 Bundle 保留在原位置：来源选择可能读取成员索引，但 location 发布不会仅为保留该绑定而验证或复制其 payload。Location target 验证本次实际复制的所选 Manifest，包括 recorded admission、physical keys 和 crypto domain，再按顺序精确复制同目录依赖 Bundle，最后发布 root `<key>.bundle`。每个共享 final 仍只写一次；复制后重新打开，验证 canonical Bundle/root 并与 source 逐字节比较，最后通过 target fd 再次严格验证复制的所选内容。将选中的 Bundle 上传到 Manifest store 时，仍读取并验证实际传输的物理对象。该路径不创建 `.snapshot`/`.sandbox` 替身，也不改写 Bundle 内的 `snapshot.cfg`。
 

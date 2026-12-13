@@ -38,7 +38,7 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 		coverage = snapshot.DataCoverage(local.Top)
 	}
 	if local.Descriptor.WorkingSet {
-		mem, dirty = borrowedMemorySource{local.Top}, local.TopDirty
+		mem, dirty = borrowSource(local.Top), local.TopDirty
 		coverage, values = snapshot.DataCoverage(local.Top), local.Top
 		if local.History != nil {
 			historySource, _, err := snapshot.BuildCaptureSourceForCarrier(ctx, tarstreamCarrier, local.History, nil,
@@ -67,7 +67,7 @@ func (p *Publisher) materializeMemoryCheckpointRoot(ctx context.Context, root *s
 	if err != nil {
 		return nil, nil, err
 	}
-	materialized, err := snapshotfile.Open(ctx, borrowedMemorySource{source})
+	materialized, err := snapshotfile.Open(ctx, borrowSource(source))
 	if err != nil {
 		return nil, nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 
@@ -166,6 +167,67 @@ func TestCheckpointStreamWaitsForReaderOnClose(t *testing.T) {
 		<-done
 		if _, err := run.ReadAt(t.Context(), buf, size); !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("read after close: %v", err)
+		}
+	})
+}
+
+type waitingPrefetchSource struct {
+	sparse.Source
+	started chan struct{}
+}
+
+func (s waitingPrefetchSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	run, err := s.Source.RunAt(off, limit)
+	if err != nil || off == 0 {
+		return run, err
+	}
+	return waitingPrefetchRun{Run: run, started: s.started}, nil
+}
+
+type waitingPrefetchRun struct {
+	sparse.Run
+	started chan struct{}
+}
+
+func (r waitingPrefetchRun) ReadAt(ctx context.Context, _ []byte, _ uint64) (int, error) {
+	close(r.started)
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+type failedPrefetchDestination struct{ started <-chan struct{} }
+
+func (w failedPrefetchDestination) Write(p []byte) (int, error) {
+	if len(p) >= 64<<10 {
+		<-w.started
+		return 0, syscall.ENOSPC
+	}
+	return len(p), nil
+}
+
+func TestCheckpointStreamCancelsPrefetchOnWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		raw := publishSource(t, bytes.Repeat([]byte{1}, 2*checkpointWindowSize))
+		started := make(chan struct{})
+		s := &checkpointStream{Source: waitingPrefetchSource{raw, started}}
+		_, _, err := tarstream.WriteTo(ctx, failedPrefetchDestination{started}, "sandbox", s)
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { s.close(); close(done) }()
+		synctest.Wait()
+		select {
+		case <-done:
+			if ctx.Err() != nil {
+				t.Fatal("parent was canceled")
+			}
+		default:
+			cancel()
+			<-done
+			t.Fatal("close waited for the caller to cancel the parent")
 		}
 	})
 }

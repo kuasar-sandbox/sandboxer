@@ -28,6 +28,7 @@ type checkpointWindow struct {
 	n      int
 	err    error
 	ready  chan struct{}
+	cancel context.CancelFunc
 }
 
 type checkpointRun struct {
@@ -62,6 +63,7 @@ func (s *checkpointStream) close() {
 	defer s.mu.Unlock()
 	s.closed = true
 	if s.next.ready != nil {
+		s.next.cancel()
 		<-s.next.ready
 	}
 	clear(s.current.buf)
@@ -87,8 +89,15 @@ func (r checkpointRun) ReadAt(ctx context.Context, dst []byte, inner uint64) (in
 		return copy(dst, w.buf[off-w.offset:]), nil
 	}
 	if w := &s.next; w.ready != nil {
-		<-w.ready
-		w.ready = nil
+		if w.offset != off {
+			w.cancel()
+		}
+		select {
+		case <-w.ready:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		w.ready, w.cancel = nil, nil
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
@@ -118,8 +127,11 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 	// Reuse the two slots even across discontinuities. A Hole or Zero
 	// must not allocate a data window, or evict one we already have.
 	w.offset, w.n, w.err, w.ready = off, 0, nil, make(chan struct{})
+	ctx, cancel := context.WithCancel(ctx)
+	w.cancel = cancel
 	go func() {
 		defer close(w.ready)
+		defer cancel()
 		if w.err = ctx.Err(); w.err != nil {
 			return
 		}
