@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,6 +156,93 @@ func (f *versionFixture) open(t *testing.T, ref string) *snapshotfile.Root {
 		t.Fatal(err)
 	}
 	return root
+}
+
+func newMemoryCopyStore(t *testing.T, size uint64) *diffstore.Store {
+	t.Helper()
+	store, err := diffstore.Create(filepath.Join(t.TempDir(), "memory.diff"), diffstore.Options{
+		DiffID: "memory", BaseID: "base", LogicalSize: int64(size),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	return store
+}
+
+func TestCopyMemoryPagesBatchesAcrossHoles(t *testing.T) {
+	// Leave one slot in the first batch, then split a three-page run over
+	// the batch boundary. Distinct bytes expose reuse of a pending page.
+	const lastRun = 2 * (diffstore.MaxBatchPages - 1)
+	const blocks = lastRun + 3
+	values := make([]byte, blocks)
+	bits := make([]byte, (blocks+7)/8)
+	for i := range values {
+		if i < lastRun && i%2 != 0 {
+			continue
+		}
+		values[i] = byte(i + 1)
+		bits[i/8] |= 1 << (i % 8)
+	}
+	want := checkpointPageBytes(string(values))
+	view := &memory.CaptureView{
+		Size: uint64(len(want)), Materialized: bits, Dirty: bits, Released: make([]byte, len(bits)),
+	}
+	source, _, err := snapshot.CaptureMemory(bytes.NewReader(want), view, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryCopyStore(t, view.Size)
+	before := store.Stats()
+	if err := copyMemoryPages(t.Context(), store, source); err != nil {
+		t.Fatal(err)
+	}
+	after := store.Stats()
+	if got := after.Commits - before.Commits; got != 2 {
+		t.Fatalf("sparse page commits = %d, want one full batch and one tail", got)
+	}
+	if got := after.DataWritten - before.DataWritten; got != (diffstore.MaxBatchPages+2)*diffstore.PageSize {
+		t.Fatalf("unexpected data bytes written: %d", got)
+	}
+	got := make([]byte, len(want))
+	if _, err := store.ReadAt(got, 0); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("sparse copy mismatch: %v", err)
+	}
+}
+
+func TestCopyMemoryPagesStopsOnReadError(t *testing.T) {
+	// The second Data page is missing. A failed copy must not flush its tail.
+	view := &memory.CaptureView{
+		Size: 3 * diffstore.PageSize, Materialized: []byte{0b101}, Dirty: []byte{0b101}, Released: []byte{0},
+	}
+	source, _, err := snapshot.CaptureMemory(bytes.NewReader(checkpointPageBytes("a")), view, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemoryCopyStore(t, view.Size)
+	if err := copyMemoryPages(t.Context(), store, source); !errors.Is(err, io.EOF) {
+		t.Fatalf("copy error = %v, want EOF", err)
+	}
+	if got := store.Stats().DataWritten; got != 0 {
+		t.Fatalf("wrote %d bytes from an incomplete batch", got)
+	}
+}
+
+func TestMemoryVersionDataAroundZeroKeepsPredecessor(t *testing.T) {
+	f := newVersionFixture(t)
+	c1, _ := f.capture(t, "C1", "", "abcd", 0b1111, 0b1111, 0)
+	c2, _ := f.capture(t, "C2", c1, "wxyz", 0b1001, 0b1001, 0b0100)
+	check := func(ref, want string) {
+		t.Helper()
+		root := f.open(t, ref)
+		defer root.Close()
+		got := make([]byte, 4*diffstore.PageSize)
+		if _, err := root.Memory.ReadAt(t.Context(), got, 0); err != nil || !bytes.Equal(got, checkpointPageBytes(want)) {
+			t.Fatalf("want pages %q: %v", want, err)
+		}
+	}
+	check(c2, "wb\x00z")
+	check(c1, "abcd")
 }
 
 func TestMemoryVersionCumulativeHolesAndZeroSurviveParentDeletion(t *testing.T) {
