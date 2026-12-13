@@ -138,7 +138,7 @@ func ResolveLocal(stream fetch.Stream, metadata *Metadata, memory sparse.Source,
 		memory.Size() != metadata.LocalCheckpoint.Size || view.Descriptor.MemoryID != metadata.LocalCheckpoint.MemoryID {
 		return nil, errors.Join(errors.New("memory checkpoint: invalid resolved view"), owner.Close())
 	}
-	return &Root{FullStream: &sectionStream{owner: owner, size: stream.Size()},
+	return &Root{FullStream: newSection(owner, stream.Size()),
 		Memory: carrier.WithOwner(memory, owner), ConfigJSON: metadata.ConfigJSON,
 		StateJSON: metadata.StateJSON, SnapshotConfig: metadata.SnapshotConfig,
 		ArchiveBase: metadata.ArchiveBase, LocalCheckpoint: view, owner: owner}, nil

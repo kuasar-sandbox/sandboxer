@@ -22,6 +22,10 @@ func Frozen(src sparse.Source) TarStreamProvider {
 	if native, ok := src.(TarStreamProvider); ok {
 		return native
 	}
+	return newFrozen(src)
+}
+
+func newFrozen(src sparse.Source) *frozen {
 	return &frozen{src: src, gate: make(chan struct{}, 1)}
 }
 
@@ -32,6 +36,10 @@ type frozen struct {
 }
 
 func (v *frozen) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
+	return v.prepare(ctx, name, v.src)
+}
+
+func (v *frozen) prepare(ctx context.Context, name string, src sparse.Source) (*tarstream.Prepared, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -41,7 +49,6 @@ func (v *frozen) PrepareTarStream(ctx context.Context, name string) (*tarstream.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	src := v.src
 	if ready := v.ready.Load(); ready != nil {
 		if ready.Name() == name {
 			return ready, nil
@@ -132,27 +139,43 @@ func sectionOwner(src sparse.Source) sparse.Source {
 	}
 }
 
-// PrepareSection preserves the full declaration or the exact payload prefix.
-// An unrelated subrange has its own sparse layout and identity.
-func PrepareSection(ctx context.Context, name string, view tailzip.Section) (*tarstream.Prepared, error) {
-	if view.Base != 0 {
-		return tarstream.Prepare(ctx, name, view, 0)
-	}
-	if view.Size() == view.Source.Size() {
-		return Prepare(ctx, name, view.Source)
-	}
-	src := sectionOwner(view.Source)
-	if a, ok := src.(*appended); ok && view.Size() == a.payload.Size() {
-		return Prepare(ctx, name, a.payload)
-	}
-	if _, native := src.(TarStreamProvider); native {
-		// A provider of the whole artifact need not implement the optional
-		// synchronous IdentityProvider. Honor its errors before using a prefix.
-		full, err := Prepare(ctx, name, src)
-		if err != nil {
-			return nil, err
+// Section binds a producer to one immutable range for its entire lifetime.
+type Section struct {
+	tailzip.Section
+	TarStreamProvider
+}
+
+// BindSection preserves full declarations and measures a selected legacy
+// prefix on demand. Other sections never need to prepare the original stream.
+func BindSection(view tailzip.Section) Section {
+	if view.Base == 0 {
+		if view.Size() == view.Source.Size() {
+			return Section{view, Frozen(view.Source)}
 		}
-		view.Source = full
+		src := sectionOwner(view.Source)
+		if a, ok := src.(*appended); ok && view.Size() == a.payload.Size() {
+			return Section{view, Frozen(a.payload)}
+		}
+		if _, ok := src.(TarStreamProvider); ok {
+			return Section{view, &nativeSection{view: view, owner: src, fallback: newFrozen(view)}}
+		}
 	}
-	return tarstream.Prepare(ctx, name, view, 0)
+	return Section{view, Frozen(view)}
+}
+
+type nativeSection struct {
+	view     tailzip.Section
+	owner    sparse.Source
+	fallback *frozen
+}
+
+func (s *nativeSection) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
+	// Always honor the whole producer, including a refusal on a later call.
+	full, err := Prepare(ctx, name, s.owner)
+	if err != nil {
+		return nil, err
+	}
+	view := s.view
+	view.Source = full
+	return s.fallback.prepare(ctx, name, view)
 }

@@ -392,7 +392,7 @@ func TestFrozenSnapshotRetainsProviderAcrossTailChange(t *testing.T) {
 	}
 	raw.read.Store(0)
 	prefix := tailzip.Section{Source: borrowSource(raw), Length: 4}
-	if _, err := carrier.PrepareSection(ctx, "snapshot", prefix); err != nil {
+	if _, err := carrier.BindSection(prefix).PrepareTarStream(ctx, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
 	if n := raw.read.Load(); n != 4 {
@@ -504,7 +504,8 @@ func TestPortableMemoryPayloadBoundary(t *testing.T) {
 	}
 }
 
-func TestOwnedSnapshotReusesPreparedPayload(t *testing.T) {
+func countedOwnedSnapshot(t *testing.T) (*snapshotfile.Root, *failingLocationSource) {
+	t.Helper()
 	ctx := t.Context()
 	raw := &failingLocationSource{inner: publishSource(t, []byte("abcdef")), fail: ^uint64(0)}
 	full, err := snapshotfile.BuildSource(raw, []byte("{}"), []byte("{}"), []byte("{}"))
@@ -519,7 +520,13 @@ func TestOwnedSnapshotReusesPreparedPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	t.Cleanup(func() { _ = root.Close() })
+	return root, raw
+}
+
+func TestOwnedSnapshotReusesPreparedPayload(t *testing.T) {
+	ctx := t.Context()
+	root, raw := countedOwnedSnapshot(t)
 	rebuilt, err := snapshotfile.BuildSource(root.Memory, root.ConfigJSON, root.StateJSON, []byte("{ }"))
 	if err != nil {
 		t.Fatal(err)
@@ -532,6 +539,56 @@ func TestOwnedSnapshotReusesPreparedPayload(t *testing.T) {
 		if n := raw.read.Load(); n != raw.Size() {
 			t.Fatalf("read %d payload bytes, want %d", n, raw.Size())
 		}
+	}
+}
+
+func TestSnapshotRebuiltTailPreparesPayloadOnce(t *testing.T) {
+	ctx := t.Context()
+	root, raw := countedOwnedSnapshot(t)
+	var views []sparse.Source
+	var digests []string
+	for _, tail := range []string{"{}", "{ }"} {
+		build := func(payload sparse.Source) sparse.Source {
+			v, err := snapshotfile.BuildSource(payload, root.ConfigJSON, root.StateJSON, []byte(tail))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		views = append(views, build(root.Memory))
+		_, digest, err := tarstream.WriteTo(ctx, io.Discard, "snapshot", build(publishSource(t, []byte("abcdef"))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		digests = append(digests, digest)
+	}
+	if digests[0] == digests[1] {
+		t.Fatal("distinct test tails have the same digest")
+	}
+	raw.read.Store(0)
+	raw.fail = 0
+	if _, err := carrier.Prepare(ctx, "snapshot", views[0]); !errors.Is(err, errInjectedLocationFailure) {
+		t.Fatalf("first preparation error = %v", err)
+	}
+	raw.fail = ^uint64(0)
+	for _, i := range []int{0, 0, 1} {
+		p, err := carrier.Prepare(ctx, "snapshot", views[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, digest, err := p.CarrierDigest()
+		if err != nil || digest != digests[i] || raw.read.Load() != raw.Size() {
+			t.Fatalf("view %d digest %q, source bytes %d, error %v", i, digest, raw.read.Load(), err)
+		}
+	}
+	pub := &Publisher{target: locationTestTarget(t.TempDir(), nil, false)}
+	ref, err := pub.PublishLayer(ctx, RoleSnapshot, views[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused, err := pub.PublishLayer(ctx, RoleSnapshot, views[0])
+	if err != nil || reused != ref || raw.read.Load() != 2*raw.Size() {
+		t.Fatalf("repeated publication ref %q, source bytes %d, error %v", reused, raw.read.Load(), err)
 	}
 }
 

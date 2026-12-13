@@ -674,3 +674,48 @@ func TestPreparedEROFSReplaysBuildPrefix(t *testing.T) {
 		t.Fatalf("construction through write read %d bytes, want %d: %v", r.read, len(body), err)
 	}
 }
+
+func TestEROFSFallbackReusesPreparedPayload(t *testing.T) {
+	ctx := t.Context()
+	body := fakeEROFS()
+	cfg := erofsPortableBytes(t)
+	counted := func(b []byte) (sparse.Source, *countedEROFSReader) {
+		r := &countedEROFSReader{Reader: bytes.NewReader(b)}
+		src, err := sparse.NewSource(r, uint64(len(b)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src, r
+	}
+	build := func(payload sparse.Source, image string) sparse.Source {
+		view, err := BuildSourceContext(ctx, payload, []byte(image), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	raw, r := counted(body)
+	a := build(raw, "{}")
+	for range 2 {
+		if _, err := carrier.Prepare(ctx, "sandbox", a); err != nil || r.read != len(body) {
+			t.Fatalf("raw EROFS read %d bytes including its probe, error %v", r.read, err)
+		}
+	}
+	wire := make([]byte, a.Size())
+	if _, err := a.ReadAt(ctx, wire, 0); err != nil {
+		t.Fatal(err)
+	}
+	full, openedReads := counted(wire)
+	root, err := Open(ctx, &closeStream{Source: full})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	a, b := build(root.Payload, "{}"), build(root.Payload, "{ }")
+	openedReads.read = 0
+	for _, view := range []sparse.Source{a, a, b} {
+		if _, err := carrier.Prepare(ctx, "sandbox", view); err != nil || openedReads.read != len(body) {
+			t.Fatalf("rebuilt EROFS read %d payload bytes, error %v", openedReads.read, err)
+		}
+	}
+}
