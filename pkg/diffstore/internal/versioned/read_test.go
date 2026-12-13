@@ -467,3 +467,32 @@ func TestExportFragmentedReadShortIOKeepsPrefix(t *testing.T) {
 		t.Fatal("read changed bytes outside the completed prefix")
 	}
 }
+func TestExportReadShortIOWithinSpan(t *testing.T) {
+	for _, key := range []*[32]byte{nil, {3, 7, 2}} {
+		s, want := denseReadFixture(t, 64, key)
+		if err := s.Checkpoint(ctx, "dense"); err != nil {
+			t.Fatal(err)
+		}
+		view, err := s.Export(ctx, "dense")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		first, err := lookup(view, view.root, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.file.Truncate(int64(slotPage(first)+2)*PageSize + 137); err != nil {
+			t.Fatal(err)
+		}
+		const offset = 33
+		buf := bytes.Repeat([]byte{0xee}, 4*PageSize)
+		n, err := view.ReadAt(ctx, buf, offset)
+		if n != 2*PageSize-offset || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("encrypted=%t: returned %d bytes, %v", key != nil, n, err)
+		}
+		if !bytes.Equal(buf[:n], want[offset:offset+n]) || !bytes.Equal(buf[n:], bytes.Repeat([]byte{0xee}, len(buf)-n)) {
+			t.Fatal("short read did not preserve exactly the complete-page prefix")
+		}
+	}
+}

@@ -433,13 +433,8 @@ func (v *View) readMapped(ctx context.Context, dst []byte, block, slot uint64, i
 		if s.err = ctx.Err(); s.err != nil {
 			return
 		}
-		buf, err := directRead(v.file, s.pages*PageSize, int64(s.page)*PageSize)
-		if err != nil {
-			s.err = err
-			return
-		}
-		sectorcrypt.Transform(v.cipher, buf, s.block*(PageSize/sectorcrypt.UnitSize), false)
-		s.buf = buf
+		s.buf, s.err = directRead(v.file, s.pages*PageSize, int64(s.page)*PageSize)
+		sectorcrypt.Transform(v.cipher, s.buf, s.block*(PageSize/sectorcrypt.UnitSize), false)
 	}
 	if count == 1 {
 		read(&spans[0])
@@ -457,10 +452,10 @@ func (v *View) readMapped(ctx context.Context, dst []byte, block, slot uint64, i
 	done := 0
 	for _, s := range spans[:count] {
 		if readErr == nil {
-			readErr = s.err
-			if readErr == nil {
+			if len(s.buf) > s.inner {
 				done += copy(dst[s.start:s.end], s.buf[s.inner:])
 			}
+			readErr = s.err
 		}
 		clear(s.buf)
 	}
