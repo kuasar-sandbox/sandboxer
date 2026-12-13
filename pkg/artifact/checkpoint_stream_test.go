@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
@@ -193,6 +194,45 @@ func (r waitingPrefetchRun) ReadAt(ctx context.Context, _ []byte, _ uint64) (int
 	close(r.started)
 	<-ctx.Done()
 	return 0, ctx.Err()
+}
+
+func TestCheckpointStreamCanceledPrefetch(t *testing.T) {
+	for _, mode := range []string{"before-start", "in-flight", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 128 << 10
+				data := make([]byte, 2*size)
+				data[size] = 42
+				started := make(chan struct{})
+				s := &checkpointStream{Source: waitingPrefetchSource{publishSource(t, data), started}}
+				defer s.close()
+				run, err := s.RunAt(0, s.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, size)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if mode == "before-start" {
+					cancel()
+					s.prefetch(ctx, size)
+				} else {
+					if _, err := run.ReadAt(ctx, buf, 0); err != nil {
+						t.Fatal(err)
+					}
+					<-started
+					if mode == "in-flight" {
+						cancel()
+					}
+					<-ctx.Done()
+				}
+				n, err := run.ReadAt(t.Context(), buf, size)
+				if err != nil || n != size || !bytes.Equal(buf, data[size:]) {
+					t.Fatalf("read with fresh context: n=%d err=%v", n, err)
+				}
+			})
+		})
+	}
 }
 
 type failedPrefetchDestination struct{ started <-chan struct{} }
