@@ -111,6 +111,75 @@ func newAdmittedHooks(t *testing.T, server *reservationServer, cfg *config.Sandb
 	return hooks
 }
 
+func TestCaptureAccountAfterControllerDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dropFirst  bool
+		dropSecond bool
+		deny       bool
+	}{
+		{name: "resynchronize and confirm revision", dropFirst: true},
+		{name: "stop after second transport failure", dropFirst: true, dropSecond: true},
+		{name: "return controller rejection without resynchronizing", deny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const budget = 128 << 20
+			var mu sync.Mutex
+			var reads, syncs int
+			server := startReservationServer(t, func(req resource.Message) (*resource.Message, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.Type {
+				case resource.TypeAdmit:
+					return &resource.Message{Type: resource.TypeAdmitResponse, Status: resource.StatusAdmitted, Token: "initial", GrantedInitialAlloc: budget}, false
+				case resource.TypeHeartbeat:
+					reads++
+					if reads == 1 && tc.dropFirst || reads == 2 && tc.dropSecond {
+						return nil, true
+					}
+					if tc.deny {
+						return &resource.Message{Type: resource.TypeError, Msg: "account denied"}, false
+					}
+					if req.Token != "resynced" {
+						t.Errorf("account read used unexpected session")
+					}
+					return &resource.Message{Type: resource.TypeAck, NewAllocatable: budget}, false
+				case resource.TypeStateSync:
+					syncs++
+					if req.AppliedAllocatableMemory != budget || (syncs == 1 && req.PreviousToken != "initial") {
+						t.Errorf("StateSync did not preserve the original reservation")
+					}
+					return &resource.Message{Type: resource.TypeAck, Token: "resynced", NewAllocatable: budget}, false
+				default:
+					return &resource.Message{Type: resource.TypeAck}, false
+				}
+			})
+			h := newAdmittedHooks(t, server, testControllerConfig(t, server.sock), 0)
+			h.sessionMu.Lock()
+			defer h.sessionMu.Unlock()
+			account, err := h.accountForFreezeLocked(context.Background())
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case tc.deny:
+				var denial *resource.ControllerError
+				if !errors.As(err, &denial) || reads != 1 || syncs != 0 {
+					t.Fatalf("denial: err=%v reads=%d syncs=%d", err, reads, syncs)
+				}
+			case tc.dropSecond:
+				if !resource.IsTransportError(err) || h.Connected() || reads != 2 || syncs != 1 {
+					t.Fatalf("second failure: err=%v connected=%v reads=%d syncs=%d", err, h.Connected(), reads, syncs)
+				}
+			default:
+				if err != nil || account == nil || account.Revision != 1 || account.Memory != budget ||
+					account.Phase != resource.PhaseActive || reads != 2 || syncs != 1 {
+					t.Fatalf("account=%+v err=%v reads=%d syncs=%d", account, err, reads, syncs)
+				}
+			}
+		})
+	}
+}
+
 func TestControllerHooksAdmitUsesExactColdAndRestoreBudgets(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
