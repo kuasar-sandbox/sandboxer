@@ -553,6 +553,11 @@ func copyLocationFile(ctx context.Context, destination io.Writer, source io.Read
 		n, readErr := source.Read(buffer)
 		if n > 0 {
 			if err := writeLocationFull(destination, buffer[:n]); err != nil {
+				// A reader can return bytes and an error together. A late write
+				// error must not hide that source failure from recovery.
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					err = errors.Join(err, fmt.Errorf("%w: read source: %w", errLocationPublicationSource, readErr))
+				}
 				return total, err
 			}
 			total += int64(n)
