@@ -152,6 +152,19 @@ PY
 guest() {
     "$BIN/sandbox-ctl" exec --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT" -- "$@"
 }
+# Metadata can independently run out of space during first RAM restore. Only
+# the exact owner-file failure may retry after that attempt has fully exited.
+owner_enospc() {
+    python3 - "$CP_DIR" "$1" <<'PY_OWNER_ENOSPC'
+import pathlib,re,sys
+lines=pathlib.Path(sys.argv[2]).read_text().splitlines()
+assert len(lines)>=2 and lines[-2]=='restore exited before readiness', lines
+assert re.fullmatch(r'write '+re.escape(sys.argv[1])+r'/\.owner-[0-9]+: no space left on device',lines[-1]), lines
+for line in lines[:-2]:
+    assert re.match(r'^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[sandbox-ctl run --restore\] ',line), line
+    assert not re.search(r'(?i)\b(error|failed|failure|fatal|panic)\b|no space left on device',line), line
+PY_OWNER_ENOSPC
+}
 check_pending_memory() {
     python3 - "$CP_DIR" "$OUT/first.json" "$OUT/first-record.json" "$RUN_ROOT/$PATH_ID" "$SID" "$1" <<'PY_PENDING_MEMORY'
 from holder_records import capture, captures, read_capture, alive, wait_complete
@@ -181,37 +194,56 @@ start() {
     local label=$1 path=$2
     shift 2
     CURRENT_PATH=$path
-    local deadline=$((SECONDS + 30)) pending=false
-    if [[ "$label" = resumed || "$label" = branched ]]; then
-        pending=true
-        check_pending_memory retry
-    fi
-    timeout -k 10s 240 "$BIN/sandbox-ctl" run --sandbox-id "$SID" --path-id "$path" \
-        --ch-binary "$BIN/cloud-hypervisor" --run-root "$RUN_ROOT" --base-root "$BASE_ROOT" \
-        --manifest-config "$WORK/publish.yaml" \
-        --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
-        "$@" >"$OUT/$label.log" 2>&1 &
-    RUN_PID=$!
-    RUN_PIDS+=("$RUN_PID")
-    for _ in $(seq 1 90); do
-        if timeout -k 2s 5 "$BIN/sandbox-ctl" exec --path-id "$path" --run-root "$RUN_ROOT" \
-            -- /bin/cat /memory-status >"$OUT/$label.status.json" 2>/dev/null; then
-            if $pending; then
-                [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
-                check_pending_memory ready
+    local attempt attempts=1 deadline=$((SECONDS + 30)) log_label status
+    if [[ "$label" = resumed || "$label" = branched ]]; then attempts=8; fi
+    for attempt in $(seq 1 "$attempts"); do
+        log_label=$label
+        if [[ "$label" = resumed || "$label" = branched ]]; then
+            [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
+            check_pending_memory retry
+            log_label="$label-attempt-$attempt"
+        fi
+        timeout -k 10s 240 "$BIN/sandbox-ctl" run --sandbox-id "$SID" --path-id "$path" \
+            --ch-binary "$BIN/cloud-hypervisor" --run-root "$RUN_ROOT" --base-root "$BASE_ROOT" \
+            --manifest-config "$WORK/publish.yaml" \
+            --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
+            "$@" >"$OUT/$log_label.log" 2>&1 &
+        RUN_PID=$!
+        RUN_PIDS+=("$RUN_PID")
+        for _ in $(seq 1 90); do
+            if timeout -k 2s 5 "$BIN/sandbox-ctl" exec --path-id "$path" --run-root "$RUN_ROOT" \
+                -- /bin/cat /memory-status >"$OUT/$log_label.status.json" 2>/dev/null; then
+                if [[ "$label" = resumed || "$label" = branched ]]; then
+                    [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
+                    check_pending_memory ready
+                    ln "$OUT/$log_label.log" "$OUT/$label.log"
+                    cp "$OUT/$log_label.status.json" "$OUT/$label.status.json"
+                fi
+                return
             fi
-            return
-        fi
-        if ! kill -0 "$RUN_PID" 2>/dev/null; then
-            tail -100 "$OUT/$label.log" >&2
-            e2e_fail "$label exited before readiness"
-        fi
-        if $pending && [ "$SECONDS" -ge "$deadline" ]; then
-            e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
-        fi
-        sleep .2
+            if ! kill -0 "$RUN_PID" 2>/dev/null; then
+                if wait "$RUN_PID"; then status=0; else status=$?; fi
+                unset 'RUN_PIDS[-1]'
+                printf '%s\n' "$status" >"$OUT/$log_label.exit"
+                tail -100 "$OUT/$log_label.log" >&2
+                if [[ "$label" = resumed || "$label" = branched ]] && [ "$status" -eq 1 ] && \
+                    owner_enospc "$OUT/$log_label.log"; then
+                    check_pending_memory retry
+                    if [ "$attempt" -lt "$attempts" ] && [ "$SECONDS" -lt "$deadline" ]; then
+                        echo "retrying first RAM restore after injected owner ENOSPC (attempt $attempt)" >&2
+                        sleep .2
+                        continue 2
+                    fi
+                fi
+                e2e_fail "$label exited before readiness (attempt $attempt, status $status)"
+            fi
+            if [[ "$label" = resumed || "$label" = branched ]] && [ "$SECONDS" -ge "$deadline" ]; then
+                e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
+            fi
+            sleep .2
+        done
+        e2e_fail "$label did not become executable"
     done
-    e2e_fail "$label did not become executable"
 }
 
 capture() {
