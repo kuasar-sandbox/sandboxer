@@ -56,12 +56,7 @@ func (h *ControllerHooks) FreezeBudget(ctx context.Context) (uint64, error) {
 	if !h.SupportsClientInstances() {
 		return 0, errors.New("controller lacks instance accounting")
 	}
-	if !h.localState().connected {
-		if err := h.restoreSessionLocked(ctx); err != nil {
-			return 0, err
-		}
-	}
-	a, err := h.client.InstanceAccount(ctx)
+	a, err := h.accountForFreezeLocked(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -72,6 +67,28 @@ func (h *ControllerHooks) FreezeBudget(ctx context.Context) (uint64, error) {
 	h.budgetFrozen = true
 	h.mu.Unlock()
 	return a.Revision, nil
+}
+
+// A controller restart can leave a stale stream until the next heartbeat.
+// Reconnect and repeat the read-only account query once, before freezing the
+// budget. Never replay a controller rejection or a mutating split here.
+func (h *ControllerHooks) accountForFreezeLocked(ctx context.Context) (*resource.ClientAccount, error) {
+	for attempt := 0; ; attempt++ {
+		if !h.localState().connected || !h.client.Connected() {
+			if err := h.restoreSessionLocked(ctx); err != nil {
+				h.markDisconnectedLocked(err)
+				return nil, err
+			}
+		}
+		account, err := h.client.InstanceAccount(ctx)
+		if err == nil || h.client.Connected() {
+			return account, err
+		}
+		h.markDisconnectedLocked(err)
+		if attempt != 0 || !resource.IsTransportError(err) {
+			return nil, err
+		}
+	}
 }
 
 func (h *ControllerHooks) AbortBudgetFreeze() {
