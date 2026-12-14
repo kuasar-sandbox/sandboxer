@@ -573,16 +573,12 @@ func (r *failingLocationRun) ReadAt(ctx context.Context, body []byte, offset uin
 
 func TestLocationTargetCleansOnlyOwnedPartialFinal(t *testing.T) {
 	body := bytes.Repeat([]byte{0x73}, 512*1024)
-	for _, fault := range []string{"source-read", "target-write", "context", "short-write", "close", "validation"} {
+	for _, fault := range []string{"source-read", "target-write", "short-write", "truncated-write"} {
 		t.Run(fault, func(t *testing.T) {
 			directory := t.TempDir()
 			target := locationTestTarget(directory, nil, false)
 			fs := newTrackingLocationFileSystem()
 			ctx := context.Background()
-			var cancel context.CancelFunc
-			if fault == "context" {
-				ctx, cancel = context.WithCancel(context.Background())
-			}
 			var source sparse.Source = locationTestSource(t, body)
 			if fault == "source-read" {
 				source = &failingLocationSource{inner: locationTestSource(t, body), fail: 64 * 1024}
@@ -592,38 +588,23 @@ func TestLocationTargetCleansOnlyOwnedPartialFinal(t *testing.T) {
 				switch fault {
 				case "target-write":
 					hooked.writeHook = func([]byte) (int, error) { return 0, errInjectedLocationFailure }
-				case "context":
-					var once sync.Once
+				case "truncated-write":
 					hooked.writeHook = func(p []byte) (int, error) {
-						n, err := file.Write(p)
-						once.Do(cancel)
-						return n, err
+						n, err := file.Write(p[:len(p)/2])
+						return n, errors.Join(err, errInjectedLocationFailure)
 					}
 				case "short-write":
 					hooked.writeHook = func([]byte) (int, error) { return 0, nil }
-				case "close":
-					hooked.closeHook = func() error { return errors.Join(file.Close(), errInjectedLocationFailure) }
 				}
 				return hooked
 			}
 			target.fs = fs
-			if fault == "validation" {
-				target.validate = func(context.Context, locationReadFile, os.FileInfo, string, uint64, string, string) error {
-					return errInjectedLocationFailure
-				}
-			}
 			_, err := target.publishTestSource(ctx, RoleOverlay, source)
-			if cancel != nil {
-				cancel()
-			}
 			if err == nil {
 				t.Fatal("injected failure was ignored")
 			}
 			if fault == "short-write" && !errors.Is(err, io.ErrShortWrite) {
 				t.Fatalf("short write error = %v, want io.ErrShortWrite", err)
-			}
-			if fault == "context" && !errors.Is(err, context.Canceled) {
-				t.Fatalf("cancellation error = %v, want context.Canceled", err)
 			}
 			entries, readErr := os.ReadDir(directory)
 			if readErr != nil {

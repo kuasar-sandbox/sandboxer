@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
@@ -354,23 +355,27 @@ func (t *locationPublishTarget) putBundleFile(ctx context.Context, file location
 
 func (t *locationPublishTarget) publishFreshBundle(ctx context.Context, created locationWriteFile, item locationBundleFile) error {
 	return t.commitFreshLocationFile(
+		ctx,
 		created,
 		item.destination,
 		func(destination locationWriteFile) error {
 			source, sourceInfo, closeSource, err := t.openBundleSource(item)
 			if err != nil {
-				return fmt.Errorf("open source: %w", err)
+				return fmt.Errorf("%w: open source: %w", errLocationPublicationSource, err)
 			}
 			copied, err := copyLocationFile(ctx, destination, source)
 			if err == nil && copied != sourceInfo.Size() {
-				err = io.ErrUnexpectedEOF
+				err = fmt.Errorf("%w: source size changed during copy: %w", errLocationPublicationSource, io.ErrUnexpectedEOF)
 			}
-			if err := errors.Join(err, closeSource()); err != nil {
+			if closeErr := closeSource(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("%w: close source: %w", errLocationPublicationSource, closeErr))
+			}
+			if err != nil {
 				return fmt.Errorf("copy source: %w", err)
 			}
 			return nil
 		},
-		func(destination locationReadFile, info os.FileInfo) error {
+		func(ctx context.Context, destination locationReadFile, info os.FileInfo) error {
 			if err := t.validateOpenedBundleCopy(ctx, item, destination, info); err != nil {
 				return fmt.Errorf("validate copied final: %w", err)
 			}
@@ -441,20 +446,12 @@ func (t *locationPublishTarget) validateBundleCopy(ctx context.Context, file loc
 }
 
 func (t *locationPublishTarget) validateOpenedBundleCopy(ctx context.Context, file locationBundleFile, destination locationReadFile, destinationInfo os.FileInfo) (retErr error) {
-	source, sourceInfo, closeSource, err := t.openBundleSource(file)
+	if !destinationInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: destination is not regular", errLocationFinalNonRegular)
+	}
+	reader, err := openLocationBundleForValidation(destination, destinationInfo.Size())
 	if err != nil {
 		return err
-	}
-	defer func() { retErr = errors.Join(retErr, closeSource()) }()
-	if !sourceInfo.Mode().IsRegular() || !destinationInfo.Mode().IsRegular() {
-		return fmt.Errorf("%w: source or destination is not regular", errLocationFinalNonRegular)
-	}
-	if sourceInfo.Size() != destinationInfo.Size() {
-		return fmt.Errorf("%w: size differs from source Bundle", errLocationFinalMismatch)
-	}
-	reader, err := manifestbundle.NewReader(destination, destinationInfo.Size())
-	if err != nil {
-		return classifyLocationContentError(err)
 	}
 	if file.verifyRoot && !reader.HasManifest(file.root) {
 		_ = reader.Close()
@@ -462,6 +459,17 @@ func (t *locationPublishTarget) validateOpenedBundleCopy(ctx context.Context, fi
 	}
 	if err := reader.Close(); err != nil {
 		return classifyLocationContentError(err)
+	}
+	source, sourceInfo, closeSource, err := t.openBundleSource(file)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, closeSource()) }()
+	if !sourceInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: source is not regular", errLocationFinalNonRegular)
+	}
+	if sourceInfo.Size() != destinationInfo.Size() {
+		return fmt.Errorf("%w: size differs from source Bundle", errLocationFinalMismatch)
 	}
 	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -473,6 +481,42 @@ func (t *locationPublishTarget) validateOpenedBundleCopy(ctx context.Context, fi
 		return classifyLocationContentError(err)
 	}
 	return nil
+}
+
+// Only a missing ZIP tail establishes an incomplete destination here. Other
+// format errors, source comparisons and identity checks do not grant permission
+// to remove a file that another publisher may already have accepted.
+func openLocationBundleForValidation(file locationReadFile, size int64) (*manifestbundle.Reader, error) {
+	probe := &locationBundleStructureReader{source: file, size: size}
+	reader, err := manifestbundle.NewReader(probe, size)
+	if err == nil {
+		return reader, nil
+	}
+	err = classifyLocationContentError(err)
+	if size < 22 || probe.incomplete.Load() {
+		err = errors.Join(errLocationFinalIncomplete, err)
+	}
+	return nil, err
+}
+
+type locationBundleStructureReader struct {
+	source     io.ReaderAt
+	size       int64
+	incomplete atomic.Bool
+}
+
+func (r *locationBundleStructureReader) ReadAt(body []byte, offset int64) (int, error) {
+	n, err := r.source.ReadAt(body, offset)
+	// NewReader reads the fixed ZIP directory end before indexing any members.
+	// Observe that read instead of adding another read on the successful path.
+	if offset == r.size-22 && len(body) == 22 {
+		if n >= 0 && n < len(body) && (err == nil || err == io.EOF || err == io.ErrUnexpectedEOF) {
+			r.incomplete.Store(true)
+		} else if n == len(body) && (err == nil || err == io.EOF) && !bytes.Equal(body[:4], []byte{'P', 'K', 5, 6}) {
+			r.incomplete.Store(true)
+		}
+	}
+	return n, err
 }
 
 func (t *locationPublishTarget) openBundleSource(file locationBundleFile) (locationReadFile, os.FileInfo, func() error, error) {
@@ -509,6 +553,11 @@ func copyLocationFile(ctx context.Context, destination io.Writer, source io.Read
 		n, readErr := source.Read(buffer)
 		if n > 0 {
 			if err := writeLocationFull(destination, buffer[:n]); err != nil {
+				// A reader can return bytes and an error together. A late write
+				// error must not hide that source failure from recovery.
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					err = errors.Join(err, fmt.Errorf("%w: read source: %w", errLocationPublicationSource, readErr))
+				}
 				return total, err
 			}
 			total += int64(n)
@@ -517,10 +566,10 @@ func copyLocationFile(ctx context.Context, destination io.Writer, source io.Read
 			if errors.Is(readErr, io.EOF) {
 				return total, nil
 			}
-			return total, readErr
+			return total, fmt.Errorf("%w: read source: %w", errLocationPublicationSource, readErr)
 		}
 		if n == 0 {
-			return total, io.ErrNoProgress
+			return total, fmt.Errorf("%w: %w", errLocationPublicationSource, io.ErrNoProgress)
 		}
 	}
 }
@@ -551,19 +600,19 @@ func compareLocationFiles(ctx context.Context, left, right io.Reader) error {
 		}
 		leftN, leftErr := io.ReadFull(left, leftBuffer)
 		rightN, rightErr := io.ReadFull(right, rightBuffer)
+		leftDone := isLocationFinalShortRead(leftErr)
+		rightDone := isLocationFinalShortRead(rightErr)
+		if (leftErr != nil && !leftDone) || (rightErr != nil && !rightDone) {
+			return errors.Join(leftErr, rightErr)
+		}
 		if leftN != rightN || !bytes.Equal(leftBuffer[:leftN], rightBuffer[:rightN]) {
 			return fmt.Errorf("%w: bytes differ from source Bundle", errLocationFinalMismatch)
 		}
-		leftDone := errors.Is(leftErr, io.EOF) || errors.Is(leftErr, io.ErrUnexpectedEOF)
-		rightDone := errors.Is(rightErr, io.EOF) || errors.Is(rightErr, io.ErrUnexpectedEOF)
 		if leftDone || rightDone {
 			if leftDone && rightDone {
 				return nil
 			}
 			return fmt.Errorf("%w: size differs from source Bundle", errLocationFinalMismatch)
-		}
-		if leftErr != nil || rightErr != nil {
-			return errors.Join(leftErr, rightErr)
 		}
 	}
 }

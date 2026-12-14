@@ -235,7 +235,7 @@ sandbox-ctl publish \
   ./s1.sandbox
 ```
 
-匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证，失败只清理本调用仍持有的未完成文件。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
+匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证。失败时，只清理独立确认未完成且仍由本调用拥有的文件；完整文件和无法确认完整性的文件均保留。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
 `publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。命名整机终态捕获将整组磁盘及可选内存交给 [Checkpoint Holder](checkpoint-holder_zh.md)；单盘及纯磁盘 resume 捕获仍同步固定版本。捕获不接受 `mode`；启动时的 checkpoint-mode 选择小型 E/S 载体，新建本地内存历史使用共享的版本化 DIFF。发布为新物化的 payload 选择载体，已有文件载体仍保留原格式。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
@@ -295,7 +295,8 @@ sandbox-ctl publish --reduce-ref=any \
 located 输出直接使用可复用载体身份。尚无身份的 Manifest 或组合 source 先流式
 计算身份，再以固定 source/codec 重读并直接写最终内容寻址路径。payload 使用有界
 工作缓冲，内存仅保留有界 tail 与格式元数据。依赖完成后发布新根；已有目标完整
-校验，错误保持旧根有效，并报告 source/writer 的关闭错误。输出绑定独立于输入
+校验，错误保持旧根有效，source 的关闭错误仍返回给调用方。最终文件 writer 的关闭错误
+可按 [named-location 合同](#named-output)通过重开完整验收恢复。输出绑定独立于输入
 Bundle 的临时解析上下文。
 
 <a id="publication-report"></a>
@@ -334,8 +335,10 @@ sandbox-ctl publish --source-dir /srv/sandbox-captures \
 `manifest://` 依赖要求对应的 Manifest 存储与 customer key。只复制根引用字符串不会复制依赖。
 托管 checkpoint 根还依赖本地版本/holder 记录，完成可移植发布后才可独立于这些本地记录使用。
 
-普通 E/S 的 `publish --json` 与 `upload-snapshot --json` 别名在发布、验证和资源关闭全部成功后，
-输出且只输出一个成功 JSON 对象。进度保留在 stderr；`--quiet` 仅抑制进度，不改变结果。
+普通 E/S 的 `publish --json` 与 `upload-snapshot --json` 别名在发布和验证完成，且 publisher
+与 storage 资源关闭成功后，输出且只输出一个成功 JSON 对象。最终文件 writer 的迟发关闭错误
+在文件发布内部恢复；命令层的这些资源关闭错误仍使命令失败。进度保留在 stderr；
+`--quiet` 仅抑制进度，不改变结果。
 普通 E/S 发布未指定 `--json` 时，stdout 只输出最终根引用和换行。输出写入失败仍是命令失败。
 
 Sandbox E：
@@ -1268,7 +1271,9 @@ crypto:
 
 文件目标仅接受内容提供方准备好的视图。若固定版本的 DIFF 缺少正文摘要，提供方在首次请求时测量一次。复用同一个 pin 可复用正文摘要，重新获取 pin 可能需要再次扫描。提供方返回错误时，发布立即失败。
 
-新建文件的权限为 `0644`。发布方使用 `tarstream.PreparedWrite` 写出已声明的摘要，不再对正文求摘要。发布方核对计划编码长度、刷新缓冲后实际写入的字节数和重新打开后的文件长度。在 owned write fd 仍打开时以 `lstat` + `SameFile` 确认 canonical path 仍指向本次 `O_EXCL` 创建的 inode；metadata-only guard fd 在 checked `Close` 前固定该 inode。Publisher 随后以 `O_RDONLY|O_NOFOLLOW`（另含 nonblocking，避免意外 FIFO 阻塞验证）重新打开并完整验证regular file、role/payload name、logical size、canonical tarstream、marker、codec、crypto policy、digest scheme/digest和完整 sequential stream；验证后还会再次核对 path identity。Existing final 走同一完整验证；验证成功后直接复用,inode和bytes不改变.
+新建文件的权限为 `0644`。发布方使用 `tarstream.PreparedWrite` 写出已声明的摘要，不再对正文求摘要。发布方核对计划编码长度、刷新缓冲后实际写入的字节数和重新打开后的文件长度。在 owned write fd 仍打开时以 `lstat` + `SameFile` 确认 canonical path 仍指向本次 `O_EXCL` 创建的 inode；metadata-only guard fd 在 `Close` 前固定该 inode，写入描述符只关闭一次。Publisher 随后以 `O_RDONLY|O_NOFOLLOW`（另含 nonblocking，避免意外 FIFO 阻塞验证）重新打开并完整验证regular file、role/payload name、logical size、canonical tarstream、marker、codec、crypto policy、digest scheme/digest和完整 sequential stream；验证后还会再次核对 path identity。Existing final 走同一完整验证；验证成功后直接复用,inode和bytes不改变.
+
+写入、刷新缓冲或关闭错误可能在全部字节已经可读后才返回，不能单凭这些错误删除文件。发布方仍会关闭写入描述符并尝试重开验收；若文件满足本次发布的全部要求，且请求仍有效，完整校验通过后可将迟发的写入或关闭错误恢复为文件发布成功。取消、源变化、源读取失败或缺少校验所需的预期信息仍返回错误，完整或无法确认完整性的文件均保留。请求取消后不另行启动长时间校验。新增校验仅发生在原来提前退出的错误路径，正常成功路径的校验工作保持不变。单个文件验收成功不代表整条依赖图发布完成，也不免除本次请求的其他要求。
 
 仅使用已有的精确 Manifest 选择组装新 Bundle 时，提供方通过有序键列表确定文件名，命名无需读取 Chunk。每个来源 Reader 都须提供选中的对象。重复引用保留层序。同一 Reader 的每个 Manifest 和共享 Chunk 在一轮编码中只复制并校验一次。新建目标只编码一次。复用已有目标仍须生成参考编码并比较物理内容。含新生成内容的输入仍须先执行一次准备。
 
@@ -1276,7 +1281,7 @@ crypto:
 
 当选定的 E 仍含本地磁盘 Checkpoint 时，发布读取固定的 DIFF 版本，按 `--mode` 生成可移植的磁盘 payload：目录输出使用对应角色的 tarstream 或 Manifest Bundle，Store 输出直接使用 Manifest/Chunks。选定的 S 保留实际内存载体，只将 `sandbox_ref` 改为已发布的 E。已有具名位置的底盘保留原选择器。所需写入及重开验证完成后，发布才返回根引用。
 
-Final path在write完成前会短暂可见. 正常consumer只能使用publisher成功返回的root ref;publisher仍按dependencies first、root last顺序发布. Concurrent publisher遇到partial final时重新打开并做有限、context-aware exponential-backoff验证;若writer在窗口内完成则复用. bounded retry后仍不完整或invalid时fail closed并提示显式cleanup/repair,不会删除unknown owner的path. Symlink、directory、FIFO和其他non-regular final同样拒绝且不删除. Publisher只在自身`O_EXCL`成功且path仍指向所记录inode时清理自己的失败写入;abandoned unknown final由显式cleanup/GC处理.
+Final path在write完成前会短暂可见. 正常consumer只能使用publisher成功返回的root ref;publisher仍按dependencies first、root last顺序发布. Concurrent publisher遇到partial final时重新打开并做有限、context-aware exponential-backoff验证;若writer在窗口内完成则复用. bounded retry后仍不完整或invalid时fail closed并提示显式cleanup/repair,不会删除unknown owner的path. Symlink、directory、FIFO和其他non-regular final同样拒绝且不删除。清理必须同时满足三个条件：独立确认文件未完成、本发布方成功执行 `O_EXCL` 创建、路径仍指向所记录的 inode。仅有所有权不够，因为其他发布方可能已经验收了完整文件。所有权未知的遗留文件由显式 cleanup/GC 处理。
 
 <a id="single-root-bundle"></a>
 
@@ -1299,7 +1304,7 @@ logical source
 
 source 支持重复读取。第一遍保留根 Manifest key、完整 Bundle 的物理摘要及格式元数据，编码后的 Chunk 字节随处理释放。第二遍直接写入最终 `<root>.bundle`，并核对生成根与预计算身份一致。一次 publish 只解析一次客户密钥，两遍共用相同 admission 与编码参数。
 
-唯一创建的文件是最终 Bundle，包含这个 logical root 的 Manifest 和 Chunk。发布使用有界 Chunk 工作缓冲并保留 payload 稀疏性。typed 调用点提供逻辑角色；image、Sandbox 和 Snapshot reader 保持各自 schema 校验。复用已有目标时，验证 admission、根、认证内容与完整物理身份。并发 writer 通过有界等待、exclusive create 与完整校验收敛。取消、源变化、写入及关闭错误使发布失败，并仅清理本次拥有的不完整 final。路径被替换时保留替换者的 inode，返回所有权错误。
+唯一创建的文件是最终 Bundle，包含这个 logical root 的 Manifest 和 Chunk。发布使用有界 Chunk 工作缓冲并保留 payload 稀疏性。typed 调用点提供逻辑角色；image、Sandbox 和 Snapshot reader 保持各自 schema 校验。复用已有目标时，验证 admission、根、认证内容与完整物理身份。并发 writer 通过有界等待、exclusive create 与完整校验收敛。这里沿用相同的完成与清理规则：迟发的写入或关闭错误可由完整校验恢复为成功；取消、源变化、源不可读或缺少预期物理身份时，保留无法确认的文件并返回错误。只清理独立确认未完成且仍由本发布方拥有的 final。路径被替换时保留替换者的 inode，返回所有权错误。
 
 Tarstream 与 Bundle 都是 physical carrier，不是 logical role。Tarstream 包含单一
 role-specific payload 与 sparse envelope，使用 `@digest`/`@hmac` identity；Bundle
@@ -1307,7 +1312,7 @@ role-specific payload 与 sparse envelope，使用 `@digest`/`@hmac` identity；
 `@manifest` root identity。single-root Bundle publication不得先建立 tarstream，反之也
 不得仅按 `.image`/`.sandbox` 扩展名推导 Bundle root。
 
-因此named location只依赖`mkdir`、exclusive create、write、read、stat/fstat/lstat、权限设置、seek/pread、close，以及删除本进程拥有的不完整file. 它不依赖rename/renameat2、symlink、hardlink、reflink、sparse-file preservation、advisory lock或lock file,也不执行显式file/directory sync;publication的success contract由`O_EXCL`写入、`Close()`检查、最终路径reopen/full verification与路径身份检查定义,物理写回由文件系统或底层存储实现定义.
+因此 named location 只依赖 `mkdir`、exclusive create、write、read、stat/fstat/lstat、权限设置、seek/pread、close，以及删除本进程拥有的不完整文件。它不依赖 rename/renameat2、symlink、hardlink、reflink、文件系统空洞保留、advisory lock 或 lock file，也不执行显式 file/directory sync。文件发布成功要求关闭独占写入描述符后，从最终路径重新打开并完整校验，通过路径身份检查，并满足上述请求及来源要求；物理写回由文件系统或底层存储实现定义。
 
 Active encrypted `.overlay.diff` 保持KDXTS格式. Export只读取decrypt后的Disk SnapshotView并创建新的immutable logical artifact,绝不把ZIP追加到active diff.
 

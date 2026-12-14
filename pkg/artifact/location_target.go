@@ -212,6 +212,7 @@ func (t *locationPublishTarget) publishFresh(
 ) error {
 	var planned int64
 	return t.commitFreshLocationFile(
+		ctx,
 		created,
 		destination,
 		func(file locationWriteFile) error {
@@ -233,16 +234,22 @@ func (t *locationPublishTarget) publishFresh(
 			}
 			return ctx.Err()
 		},
-		func(file locationReadFile, info os.FileInfo) error {
-			if info.Size() != planned {
-				return fmt.Errorf("%w: final size %d, expected %d", errLocationFinalMismatch, info.Size(), planned)
-			}
+		func(ctx context.Context, file locationReadFile, info os.FileInfo) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			// The declared identity is not a verification of the written data.
 			if err := t.validateOpenedFinal(ctx, file, info, payload, source.Size(), scheme, digest); err != nil {
+				// Only a confirmed short read authorizes cleanup. A digest,
+				// policy, or source mismatch can describe a complete file that
+				// another publisher has already accepted.
+				if isLocationFinalShortRead(err) {
+					return errors.Join(errLocationFinalIncomplete, fmt.Errorf("validate final: %w", err))
+				}
 				return fmt.Errorf("validate final: %w", err)
+			}
+			if info.Size() != planned {
+				return fmt.Errorf("%w: final size %d, expected %d", errLocationFinalMismatch, info.Size(), planned)
 			}
 			return nil
 		},
@@ -264,10 +271,11 @@ func (c *locationWriteCounter) Write(b []byte) (int, error) {
 }
 
 func (t *locationPublishTarget) commitFreshLocationFile(
+	ctx context.Context,
 	created locationWriteFile,
 	destination string,
 	write func(locationWriteFile) error,
-	validate func(locationReadFile, os.FileInfo) error,
+	validate func(context.Context, locationReadFile, os.FileInfo) error,
 ) (retErr error) {
 	ownedInfo, err := created.Stat()
 	if err != nil {
@@ -276,6 +284,9 @@ func (t *locationPublishTarget) commitFreshLocationFile(
 		return fmt.Errorf("stat exclusively-created final: %w", errors.Join(err, created.Close()))
 	}
 	owned := true
+	// Once writing starts, errors alone cannot prove that the final is partial:
+	// another publisher may already have read and accepted every byte.
+	incomplete := false
 	closed := false
 	closeCreated := func() error {
 		if closed {
@@ -304,7 +315,7 @@ func (t *locationPublishTarget) commitFreshLocationFile(
 		// Remove while every fd that was successfully opened still pins the
 		// original inode. Closing first would allow inode-number reuse to make a
 		// replacement appear owned to os.SameFile.
-		if owned {
+		if owned && incomplete {
 			if cleanupErr := t.removeOwned(destination, ownedInfo); cleanupErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("remove owned incomplete final: %w", cleanupErr))
 			}
@@ -312,11 +323,11 @@ func (t *locationPublishTarget) commitFreshLocationFile(
 		retErr = errors.Join(retErr, closeVerifier(), closeGuard(), closeCreated())
 	}()
 	if err := created.Chmod(0o644); err != nil {
+		incomplete = ownedInfo.Size() == 0 // No write has been attempted.
 		return fmt.Errorf("set final permissions: %w", err)
 	}
-	if err := write(created); err != nil {
-		return err
-	}
+	completionErr := write(created)
+	fail := func(err error) error { return errors.Join(completionErr, err) }
 	// The fresh final is intentionally not fsynced, and the parent directory is
 	// never synced: publication defines logical completion, not stable-storage
 	// durability. Readers (including cross-process validators) are served
@@ -327,76 +338,110 @@ func (t *locationPublishTarget) commitFreshLocationFile(
 	current, err := t.fs.lstat(destination)
 	if os.IsNotExist(err) {
 		owned = false
-		return errors.Join(errLocationFinalVanished, err)
+		return fail(errors.Join(errLocationFinalVanished, err))
 	}
 	if err != nil {
 		// Path ownership is unknown. Preserve the entry rather than risk deleting
 		// another publisher's path.
 		owned = false
-		return fmt.Errorf("stat fresh final path: %w", err)
+		return fail(fmt.Errorf("stat fresh final path: %w", err))
 	}
 	if !os.SameFile(ownedInfo, current) {
 		owned = false
-		return fmt.Errorf("%w: path changed after write", errLocationFinalVanished)
+		return fail(fmt.Errorf("%w: path changed after write", errLocationFinalVanished))
 	}
 	// Pin the exclusively-created inode before closing the write fd. The guard
 	// is metadata-only; content is consumed once through the verifier opened
 	// after Close, as required by the publication contract.
 	guard, err = t.fs.openNoFollow(destination)
 	if err != nil {
-		return fmt.Errorf("open fresh final guard: %w", err)
+		return fail(fmt.Errorf("open fresh final guard: %w", err))
 	}
 	guardInfo, err := guard.Stat()
 	if err != nil {
-		return fmt.Errorf("stat fresh final guard: %w", err)
+		return fail(fmt.Errorf("stat fresh final guard: %w", err))
 	}
 	if !guardInfo.Mode().IsRegular() || !os.SameFile(ownedInfo, guardInfo) {
 		owned = false
-		return fmt.Errorf("%w: guarded path changed after write", errLocationFinalVanished)
+		return fail(fmt.Errorf("%w: guarded path changed after write", errLocationFinalVanished))
 	}
 	if err := closeCreated(); err != nil {
-		return fmt.Errorf("close final: %w", err)
+		completionErr = errors.Join(completionErr, fmt.Errorf("close final: %w", err))
 	}
 	verifier, err = t.fs.openNoFollow(destination)
 	if err != nil {
-		return fmt.Errorf("reopen final for validation: %w", err)
+		return fail(fmt.Errorf("reopen final for validation: %w", err))
 	}
 	verifierInfo, err := verifier.Stat()
 	if err != nil {
-		return fmt.Errorf("stat reopened final: %w", err)
+		return fail(fmt.Errorf("stat reopened final: %w", err))
 	}
 	if !verifierInfo.Mode().IsRegular() || !os.SameFile(guardInfo, verifierInfo) {
 		owned = false
-		return fmt.Errorf("%w: final changed while reopening", errLocationFinalVanished)
+		return fail(fmt.Errorf("%w: final changed while reopening", errLocationFinalVanished))
 	}
-	if err := validate(verifier, verifierInfo); err != nil {
-		return err
+	if verifierInfo.Size() == 0 {
+		incomplete = true
+		return fail(fmt.Errorf("%w: empty final", errLocationFinalIncomplete))
+	}
+	if err := ctx.Err(); err != nil {
+		// Do not start an unbounded recovery read after request cancellation.
+		return fail(err)
+	}
+	if err := validate(ctx, verifier, verifierInfo); err != nil {
+		incomplete = errors.Is(err, errLocationFinalIncomplete)
+		return fail(err)
 	}
 	current, err = t.fs.lstat(destination)
 	if os.IsNotExist(err) {
 		owned = false
-		return errors.Join(errLocationFinalVanished, err)
+		return fail(errors.Join(errLocationFinalVanished, err))
 	}
 	if err != nil {
 		owned = false
-		return fmt.Errorf("stat validated final path: %w", err)
+		return fail(fmt.Errorf("stat validated final path: %w", err))
 	}
 	if !os.SameFile(verifierInfo, current) {
 		owned = false
-		return fmt.Errorf("%w: path changed during validation", errLocationFinalVanished)
+		return fail(fmt.Errorf("%w: path changed during validation", errLocationFinalVanished))
 	}
 	owned = false
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	if errors.Is(completionErr, errLocationPublicationSource) {
+		// Content validation does not waive source or request preconditions.
+		return completionErr
+	}
 	if err := errors.Join(closeVerifier(), closeGuard()); err != nil {
-		return fmt.Errorf("close final validation descriptors: %w", err)
+		return fail(fmt.Errorf("close final validation descriptors: %w", err))
+	}
+	if completionErr != nil && t.logf != nil {
+		t.logf("publish: final validated after write/close error: %v", completionErr)
 	}
 	return nil
 }
 
 var (
-	errLocationFinalMismatch   = errors.New("location final mismatch")
-	errLocationFinalNonRegular = errors.New("location final is not a regular file")
-	errLocationFinalVanished   = errors.New("location final vanished")
+	errLocationFinalMismatch     = errors.New("location final mismatch")
+	errLocationFinalNonRegular   = errors.New("location final is not a regular file")
+	errLocationFinalVanished     = errors.New("location final vanished")
+	errLocationFinalIncomplete   = errors.New("location final is incomplete")
+	errLocationPublicationSource = errors.New("location publication source failed")
 )
+
+func isLocationFinalShortRead(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var pathErr *os.PathError
+	var syscallErr *os.SyscallError
+	var errno syscall.Errno
+	if errors.As(err, &pathErr) || errors.As(err, &syscallErr) || errors.As(err, &errno) {
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 func (t *locationPublishTarget) reuseExisting(ctx context.Context, path, payload string, logicalSize uint64, scheme, digest string) error {
 	started := time.Now()

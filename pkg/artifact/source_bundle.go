@@ -257,7 +257,7 @@ func (p *bundleSourcePlan) encode(ctx context.Context, dst io.Writer) error {
 	if p.keys == nil {
 		p.keys = keys
 	} else if !slices.Equal(p.keys, keys) {
-		return errors.New("source Bundle changed between identity and publication")
+		return fmt.Errorf("%w: source Bundle changed between identity and publication", errLocationPublicationSource)
 	}
 	if physical != nil {
 		p.physical = physical.Sum(nil)
@@ -308,13 +308,13 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 	if t.fs != nil {
 		commit.fs = t.fs
 	}
-	validate := func(file locationReadFile, info os.FileInfo) (retErr error) {
+	validate := func(ctx context.Context, file locationReadFile, info os.FileInfo) (retErr error) {
 		if !info.Mode().IsRegular() {
 			return errLocationFinalNonRegular
 		}
-		reader, err := manifestbundle.NewReader(file, info.Size())
+		reader, err := openLocationBundleForValidation(file, info.Size())
 		if err != nil {
-			return classifyLocationContentError(err)
+			return err
 		}
 		defer func() { retErr = errors.Join(retErr, reader.Close()) }()
 		if len(reader.Refs()) != 0 {
@@ -322,6 +322,9 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 		}
 		if reader.Admission() != plan.admission {
 			return fmt.Errorf("%w: recorded Bundle admission differs", errLocationFinalMismatch)
+		}
+		if len(plan.physical) != sha256.Size {
+			return errors.New("source Bundle expected physical digest is unavailable")
 		}
 		if err := reader.FullVerify(ctx, root, key, decryptor, manifestbundle.VerifyOptions{ExpectedManifests: plan.expected}); err != nil {
 			return classifyLocationContentError(err)
@@ -361,7 +364,7 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 		if err != nil {
 			return nil, fmt.Errorf("source Bundle create final: %w", err)
 		}
-		err = commit.commitFreshLocationFile(created, destination, func(dst locationWriteFile) error {
+		err = commit.commitFreshLocationFile(ctx, created, destination, func(dst locationWriteFile) error {
 			if err := plan.encode(ctx, dst); err != nil {
 				return fmt.Errorf("source Bundle write final: %w", err)
 			}
@@ -391,7 +394,7 @@ func (t *bundleSourceWriter) putSources(ctx context.Context, role LogicalRole, s
 // the opened inode; ownership is checked again after validating its content.
 func (t *bundleSourceWriter) reuseFinal(
 	ctx context.Context, target *locationPublishTarget, path string,
-	validate func(locationReadFile, os.FileInfo) error,
+	validate func(context.Context, locationReadFile, os.FileInfo) error,
 ) error {
 	check := func() (retErr error) {
 		file, err := target.fs.openNoFollow(path)
@@ -403,7 +406,7 @@ func (t *bundleSourceWriter) reuseFinal(
 		if err != nil {
 			return err
 		}
-		if err := validate(file, info); err != nil {
+		if err := validate(ctx, file, info); err != nil {
 			return err
 		}
 		current, err := target.fs.lstat(path)
