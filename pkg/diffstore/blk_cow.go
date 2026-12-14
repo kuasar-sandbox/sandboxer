@@ -38,6 +38,10 @@ type Disk struct {
 	blockMu   []sync.RWMutex
 	blockSize int64
 
+	admissionEvictions uint64 // Clean pages from this disk replaced for new admissions, under cache.mu
+	resizeEvictions    uint64 // Clean pages from this disk evicted by a capacity reduction, under cache.mu
+	upperReadMissPages uint64 // Upper pages read on misses, including bypass, under cache.mu
+
 	materialMu        sync.Mutex
 	materialReaders   sync.WaitGroup
 	materialReady     chan struct{}
@@ -195,14 +199,20 @@ func (c *Disk) presenceCounts() (dirty, known int) {
 func (c *Disk) BackendStats() map[string]any {
 	dirty, known := c.presenceCounts()
 	total := c.size / c.blockSize
+	c.cache.mu.Lock()
+	evictions, resized, misses := c.admissionEvictions, c.resizeEvictions, c.upperReadMissPages
+	c.cache.mu.Unlock()
 	stats := map[string]any{
-		"diff_dirty_blocks":          dirty,
-		"diff_cow_cache":             c.cache.Stats(),
-		"diff_total_blocks":          total,
-		"diff_block_bytes":           c.blockSize,
-		"diff_dirty_percent":         fmt.Sprintf("%.2f", float64(dirty)*100/float64(total)),
-		"diff_presence_known_blocks": known,
-		"diff_presence_complete":     int64(known) == total,
+		"diff_cache_admission_evicted_pages": evictions,
+		"diff_cache_resize_evicted_pages":    resized,
+		"diff_cache_upper_read_miss_pages":   misses,
+		"diff_dirty_blocks":                  dirty,
+		"diff_cow_cache":                     c.cache.Stats(),
+		"diff_total_blocks":                  total,
+		"diff_block_bytes":                   c.blockSize,
+		"diff_dirty_percent":                 fmt.Sprintf("%.2f", float64(dirty)*100/float64(total)),
+		"diff_presence_known_blocks":         known,
+		"diff_presence_complete":             int64(known) == total,
 	}
 	if d, err := c.checkpointBackend(); err == nil {
 		stats["diff_checkpoint_store"] = d.store.Stats()
