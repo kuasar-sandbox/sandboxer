@@ -1067,7 +1067,8 @@ type restoreDiskStreamOpener func(context.Context, string) (fetch.Stream, error)
 
 // openLayeredDiskBase transfers ownership of every successfully opened layer
 // to one BlockReader. A partial open closes all retained streams exactly once;
-// the success path closes them only through the layered reader.
+// the success path closes them only through the layered reader. The top fixes
+// device capacity; shorter lower layers fall through beyond their EOF.
 func openLayeredDiskBase(ctx context.Context, refs []string, opener restoreDiskStreamOpener) (_ diffstore.BlockReader, retErr error) {
 	if len(refs) == 0 || refs[0] == "" {
 		return nil, errors.New("disk layer top is required")
@@ -1108,8 +1109,8 @@ func openLayeredDiskBase(ctx context.Context, refs []string, opener restoreDiskS
 			}
 			continue
 		}
-		if stream.Size() != logicalSize {
-			return nil, fmt.Errorf("layer[%d] size %d conflicts with top size %d", i, stream.Size(), logicalSize)
+		if stream.Size() > logicalSize {
+			return nil, fmt.Errorf("layer[%d] size %d exceeds top size %d", i, stream.Size(), logicalSize)
 		}
 	}
 	return diffstore.NewStreamReader(sandbox.VMLifecycleContext(ctx), fetch.NewLayered(streams...), int64(logicalSize)), nil
@@ -1531,8 +1532,8 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 			if err != nil {
 				return err
 			}
-			if size != want {
-				return fmt.Errorf("%s layer size %d conflicts with top size %d", field, size, want)
+			if size > want {
+				return fmt.Errorf("%s layer size %d exceeds top size %d", field, size, want)
 			}
 		}
 		return nil
@@ -1565,9 +1566,9 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 					streams = append(streams, stream)
 					return fail(fmt.Errorf("%s logical size %d exceeds host block-reader limit", field, logicalSize))
 				}
-			} else if stream.Size() != logicalSize {
+			} else if stream.Size() > logicalSize {
 				streams = append(streams, stream)
-				return fail(fmt.Errorf("%s layer[%d] size %d conflicts with top size %d", field, i, stream.Size(), logicalSize))
+				return fail(fmt.Errorf("%s layer[%d] size %d exceeds top size %d", field, i, stream.Size(), logicalSize))
 			}
 			streams = append(streams, stream)
 		}
