@@ -339,7 +339,9 @@ func TestCacheAdmissionEvictionsAndUpperMissesByDisk(t *testing.T) {
 	counts(b, 0, 1)
 }
 
-func TestCacheFullWriterWaitsForConfirmedGrowth(t *testing.T) {
+// Race coverage: physical growth publishes capacity while foreground reads,
+// a waiting writer and cancellation share the cache's admission state.
+func TestRaceCacheFullWriterWaitsForConfirmedGrowth(t *testing.T) {
 	const mib = 1 << 20
 	cache, err := NewElasticCache(4*mib, 0, cowBlockSize)
 	if err != nil {
@@ -405,9 +407,127 @@ func TestCacheFullWriterWaitsForConfirmedGrowth(t *testing.T) {
 	checkRead(t, d, 1, []byte{0x62})
 }
 
+// Race coverage: request cancellation must release a waiting writer while an
+// independent grant preparation is held, without changing the cached hot page.
+func TestRaceCacheFullWriterCancellationDuringGrantedGrowth(t *testing.T) {
+	const mib = 1 << 20
+	cache, err := NewElasticCache(4*mib, 0, cowBlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	d := cachedCOW(t, cache, 4, nil)
+	writePage(t, d, 0, 0x71)
+	if err := d.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	growthCtx, cancelGrowth := context.WithCancel(context.Background())
+	writeCtx, cancelWrite := context.WithCancel(context.Background())
+	preparing, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	waiting := make(chan struct{}, 1)
+	cache.hooks.beforeGrowStep = func() { close(preparing); <-release }
+	cache.hooks.waiting = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	growthDone := make(chan struct{})
+	var writerDone chan struct{}
+	t.Cleanup(func() {
+		cancelWrite()
+		cancelGrowth()
+		unblock()
+		for _, done := range []chan struct{}{growthDone, writerDone} {
+			if done == nil {
+				continue
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("cache growth or writer did not stop during cleanup")
+			}
+		}
+	})
+	grown := make(chan error, 1)
+	go func() {
+		defer close(growthDone)
+		_, err := cache.ApplyGrantedGrowth(growthCtx, 4*mib)
+		grown <- err
+	}()
+	select {
+	case <-preparing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("growth never reached physical preparation")
+	}
+	type writeResult struct {
+		n   int
+		err error
+	}
+	wrote := make(chan writeResult, 1)
+	writerDone = make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		n, err := d.WriteAtContext(writeCtx, bytes.Repeat([]byte{0x72}, cowBlockSize), cowBlockSize)
+		wrote <- writeResult{n, err}
+	}()
+	select {
+	case <-waiting:
+	case result := <-wrote:
+		t.Fatalf("writer did not wait for the held grant: %+v", result)
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer failed to enter admission wait")
+	}
+	cancelWrite()
+	select {
+	case result := <-wrote:
+		if result.n != 0 || !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("cancelled writer returned %d, %v", result.n, result.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("request cancellation waited for physical growth")
+	}
+	select {
+	case <-growthDone:
+		t.Fatal("physical growth escaped its independent gate")
+	default:
+	}
+	checkRead(t, d, 0, bytes.Repeat([]byte{0x71}, cowBlockSize))
+	stats := d.BackendStats()
+	if stats["diff_cache_admission_evicted_pages"] != uint64(0) || stats["diff_cache_upper_read_miss_pages"] != uint64(0) {
+		t.Fatalf("cancelled admission lost the cached hot page: %+v", stats)
+	}
+	if d.blockDirty(1) {
+		t.Fatal("cancelled admission published a new upper page")
+	}
+	if s := cache.BudgetSnapshot(); s.Capacity != cowBlockSize || s.Resident != s.Capacity || s.Used != cowBlockSize || s.Dirty != 0 {
+		t.Fatalf("cancelled writer changed the held grant's baseline: %+v", s)
+	}
+
+	cancelGrowth()
+	unblock()
+	select {
+	case err := <-grown:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled partial grant returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled physical growth failed to finish its prepared step")
+	}
+	if s := cache.BudgetSnapshot(); s.Capacity != mib+cowBlockSize || s.Resident != s.Capacity || s.Used != cowBlockSize || s.Dirty != 0 {
+		t.Fatalf("incorrect installed prefix after cancellation: %+v", s)
+	}
+	checkRead(t, d, 0, bytes.Repeat([]byte{0x71}, cowBlockSize))
+}
+
 // A slow or silent node must not make every full-cache write pay a timer.
 // Only a successful physical grant rearms the shared handoff window.
-func TestElasticGrowthHandoffExpiresOncePerGrant(t *testing.T) {
+// Race coverage: the AfterFunc callback and foreground transitions synchronize
+// grantWait, grantWaitUsed and changed while cancelling and rearming handoffs.
+func TestRaceElasticGrowthHandoffExpiresOncePerGrant(t *testing.T) {
 	cache, err := NewElasticCache(4*cowBlockSize, 0, cowBlockSize)
 	if err != nil {
 		t.Fatal(err)
