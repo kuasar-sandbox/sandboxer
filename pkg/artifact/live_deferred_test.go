@@ -102,6 +102,36 @@ func TestLiveColdLayerDoesNotBlockSealAndHolderPromotesItsMetadata(t *testing.T)
 	if _, err := layer.ReadAt(ctx, b[:], 900001); err != nil || b[0] != 0x53 {
 		t.Fatalf("cold local read: %x %v", b, err)
 	}
+	t.Run("shorter disk lower", func(t *testing.T) {
+		capacity := int64(len(data) + 4096)
+		short, err := access.OpenStreamWithLocations(WithDeferredLiveDisk(ctx, capacity), "", ref, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer short.Close()
+		var tail [2]byte
+		if n, err := short.ReadAt(ctx, tail[:], uint64(len(data)-1)); err != nil || n != len(tail) || tail != [2]byte{0x53, 0} {
+			t.Fatalf("read across lower EOF: n=%d bytes=%x err=%v", n, tail, err)
+		}
+		hole, err := short.RunAt(uint64(len(data)), 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hole.Kind() != sparse.Hole || hole.Offset() != uint64(len(data)) || hole.End() != uint64(capacity) {
+			t.Fatalf("lower tail must fall through: kind=%v range=[%d,%d)", hole.Kind(), hole.Offset(), hole.End())
+		}
+	})
+	t.Run("oversized disk lower", func(t *testing.T) {
+		tooBig, err := access.OpenStreamWithLocations(WithDeferredLiveDisk(ctx, int64(len(data)-1)), "", ref, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tooBig.Close()
+		var first [1]byte
+		if n, err := tooBig.ReadAt(ctx, first[:], 0); err == nil || n != 0 {
+			t.Fatalf("oversized cold lower exposed bytes: n=%d err=%v", n, err)
+		}
+	})
 	wrong, err := access.DeferLiveLayer(ctx, ref, uint64(len(data)+1), func(ctx context.Context) (fetch.Stream, error) {
 		stream, _, err := access.OpenLive(ctx, ref)
 		return stream, err

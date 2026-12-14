@@ -15,9 +15,8 @@ import (
 
 type deferredLiveDiskKey struct{}
 
-// WithDeferredLiveDisk lets a layered reader defer a cold lower whose expected
-// disk size is already fixed by its top layer. Actual size and role are checked
-// before any bytes or sparse runs from that lower can reach the Guest.
+// WithDeferredLiveDisk defers a cold disk lower using the top layer as its
+// capacity limit. Its actual size and role are checked before its first read.
 func WithDeferredLiveDisk(ctx context.Context, size int64) context.Context {
 	return context.WithValue(ctx, deferredLiveDiskKey{}, size)
 }
@@ -26,7 +25,7 @@ func (s *ProcessStorage) deferredLiveDisk(ctx context.Context, ref manifest.Ref,
 	if size <= 0 || uint64(size) > math.MaxInt64 {
 		return nil, errors.New("invalid deferred Live disk size")
 	}
-	stream, err := s.DeferLiveLayer(ctx, ref, uint64(size), func(ctx context.Context) (fetch.Stream, error) {
+	stream, err := s.DeferLiveDiskBase(ctx, ref, uint64(size), func(ctx context.Context) (fetch.Stream, error) {
 		stream, _, err := s.OpenLive(ctx, ref)
 		if err != nil {
 			return nil, err
