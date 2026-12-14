@@ -194,6 +194,42 @@ func TestBundleExactChecksEverySelectedReader(t *testing.T) {
 	}
 }
 
+func TestBundleExactPreservesCompleteFileWithoutExpectedPhysicalDigest(t *testing.T) {
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	directory := t.TempDir()
+	target := newSourceBundlePublisher(t, cfg, key, directory).target.(*singleRootBundleTarget).bundleSourceWriter
+	source := newExactBundleFixture(t, target, 7)
+	fs := newTrackingLocationFileSystem()
+	target.fs = fs
+	failure := errors.New("late Bundle finalization write error")
+	fs.wrapCreate = func(_ string, file locationWriteFile) locationWriteFile {
+		written := 0
+		return &hookedLocationWriteFile{base: file, writeHook: func(body []byte) (int, error) {
+			n, err := file.Write(body)
+			written += n
+			if err == nil && written == len(source.data) {
+				// The complete archive is readable, but encode did not finish
+				// recording its expected physical representation.
+				err = failure
+			}
+			return n, err
+		}}
+	}
+	ref, err := target.Put(t.Context(), RoleOverlay, source.source)
+	if ref != "" || !errors.Is(err, failure) || !strings.Contains(err.Error(), "expected physical digest is unavailable") {
+		t.Fatalf("unknown physical identity: ref=%q err=%v", ref, err)
+	}
+	if errors.Is(err, errLocationFinalIncomplete) {
+		t.Fatalf("missing expectation classified as incomplete target: %v", err)
+	}
+	path := filepath.Join(directory, manifest.HexKey(source.exact.Key)+".bundle")
+	actual, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(actual, source.data) {
+		t.Fatalf("complete Bundle with unconfirmed publication was removed: %v", err)
+	}
+	requireCompletePublishedBundle(t, path, cfg, key)
+}
+
 func TestBundleExactSingleAndMixedInputs(t *testing.T) {
 	ctx := context.Background()
 	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)

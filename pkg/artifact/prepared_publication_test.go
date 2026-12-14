@@ -247,19 +247,21 @@ func TestPreparedFinalSizeAndContent(t *testing.T) {
 			body[2048] ^= 1
 		} else {
 			fs.wrapCreate = func(path string, f locationWriteFile) locationWriteFile {
-				return &hookedLocationWriteFile{base: f, closeHook: func() error { return errors.Join(f.Close(), os.Truncate(path, 1)) }}
-			}
-			target.validate = func(context.Context, locationReadFile, os.FileInfo, string, uint64, string, string) error {
-				t.Fatal("length not checked")
-				return io.ErrUnexpectedEOF
+				return &hookedLocationWriteFile{base: f, closeHook: func() error { return errors.Join(f.Close(), os.Truncate(path, 64<<10)) }}
 			}
 		}
 		ref, err := target.publishTestSource(ctx, RoleOverlay, src)
 		if err == nil || ref != "" || fs.opens.Load() == 0 {
 			t.Fatal(fault, ref, err)
 		}
-		if files, e := os.ReadDir(dir); e != nil || len(files) > 0 {
-			t.Fatal(files, e)
+		// A source/identity mismatch does not establish that the final cannot
+		// be read. Only the independently confirmed truncated file is removed.
+		wantFiles := 1
+		if fault == "length" {
+			wantFiles = 0
+		}
+		if files, e := os.ReadDir(dir); e != nil || len(files) != wantFiles {
+			t.Fatalf("%s: files=%v want=%d readErr=%v publishErr=%v", fault, files, wantFiles, e, err)
 		}
 	}
 }

@@ -741,8 +741,8 @@ func TestLocationBundleRetriesInProgressFinal(t *testing.T) {
 	retried := make(chan struct{})
 	var retriedOnce sync.Once
 	bFS.onOpen = func(count int32) {
-		// Every validation attempt opens source and destination. Reaching four
-		// opens proves that B did not classify A's visible partial as stable.
+		// Repeated destination opens prove that B did not classify A's visible
+		// partial as stable before the writer was released.
 		if count >= 4 {
 			retriedOnce.Do(func() { close(retried) })
 		}

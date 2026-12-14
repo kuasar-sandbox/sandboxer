@@ -139,8 +139,16 @@ func TestSingleRootBundleIdentityChangeAndSecondPassFailure(t *testing.T) {
 				t.Fatalf("missing identity mismatch: %v", err)
 			}
 			entries, readErr := os.ReadDir(directory)
-			if readErr != nil || len(entries) != 0 {
-				t.Fatalf("incomplete final remains: %v %v", entries, readErr)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if mode == "changed source" {
+				if len(entries) != 1 {
+					t.Fatalf("complete but mismatched Bundle was removed: %v", entries)
+				}
+				requireCompletePublishedBundle(t, filepath.Join(directory, entries[0].Name()), cfg, key)
+			} else if len(entries) != 0 {
+				t.Fatalf("incomplete final remains: %v", entries)
 			}
 		})
 	}
@@ -149,6 +157,7 @@ func TestSingleRootBundleIdentityChangeAndSecondPassFailure(t *testing.T) {
 type failedBundleOutput struct {
 	locationWriteFile
 	writeErr, closeErr error
+	closeCalls         int
 }
 
 func (f *failedBundleOutput) Write(b []byte) (int, error) {
@@ -158,9 +167,10 @@ func (f *failedBundleOutput) Write(b []byte) (int, error) {
 	return f.locationWriteFile.Write(b)
 }
 func (f *failedBundleOutput) Close() error {
+	f.closeCalls++
 	return errors.Join(f.locationWriteFile.Close(), f.closeErr)
 }
-func TestSingleRootBundleWriteAndCloseErrorsCleanOwnedFinal(t *testing.T) {
+func TestSingleRootBundleOutputFailureFinalization(t *testing.T) {
 	flattened, _ := sourceBundleFlattenedImage(t)
 	for _, mode := range []string{"write", "close"} {
 		t.Run(mode, func(t *testing.T) {
@@ -169,8 +179,9 @@ func TestSingleRootBundleWriteAndCloseErrorsCleanOwnedFinal(t *testing.T) {
 			publisher := newSourceBundlePublisher(t, cfg, key, directory)
 			fs := newTrackingLocationFileSystem()
 			failure := errors.New("injected " + mode + " failure")
+			var wrapped *failedBundleOutput
 			fs.wrapCreate = func(_ string, f locationWriteFile) locationWriteFile {
-				wrapped := &failedBundleOutput{locationWriteFile: f}
+				wrapped = &failedBundleOutput{locationWriteFile: f}
 				if mode == "write" {
 					wrapped.writeErr = failure
 				} else {
@@ -180,12 +191,25 @@ func TestSingleRootBundleWriteAndCloseErrorsCleanOwnedFinal(t *testing.T) {
 			}
 			publisher.target.(*singleRootBundleTarget).fs = fs
 			result, err := publisher.PublishSource(context.Background(), RoleImage, publishSource(t, flattened))
-			if !errors.Is(err, failure) || result.Ref != "" {
-				t.Fatalf("result=%+v error=%v", result, err)
+			if wrapped == nil || wrapped.closeCalls != 1 {
+				t.Fatalf("writer Close calls: %+v", wrapped)
 			}
 			entries, readErr := os.ReadDir(directory)
-			if readErr != nil || len(entries) != 0 {
-				t.Fatalf("incomplete final remains: %v %v", entries, readErr)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if mode == "close" {
+				if err != nil || result.Ref == "" || len(entries) != 1 {
+					t.Fatalf("complete Bundle rejected after Close error: result=%+v entries=%v error=%v", result, entries, err)
+				}
+				requireCompletePublishedBundle(t, filepath.Join(directory, entries[0].Name()), cfg, key)
+			} else {
+				if !errors.Is(err, failure) || result.Ref != "" {
+					t.Fatalf("result=%+v error=%v", result, err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("incomplete final remains: %v", entries)
+				}
 			}
 		})
 	}
