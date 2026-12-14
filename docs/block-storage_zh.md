@@ -561,7 +561,7 @@ Vhost backend接收`fetch.Stream` Payload section,不是FullStream. 任何 `.san
 
 ## Layered reads
 
-Read 顺序为 active diff -> captured top -> `base_from_refs` -> root image（适用时）。Hole fall through，Zero/Data stop traversal。同一 writable block device 中组合的 immutable layers 的 logical size 必须一致。EROFS + ext4 拓扑中，read-only EROFS base 是独立 vhost device，不是 writable ext4 Disk device 最后一层 fall-through。源码见 [disks.go](../pkg/sandbox/disks.go) 与 [serveandwait.go](../pkg/sandbox/serveandwait.go)。
+Read 顺序为 active diff -> captured top -> `base_from_refs` -> root image（适用时）。Hole fall through，Zero/Data stop traversal。捕获的 top 决定 writable block device 的容量。Immutable lower layers 可以更短，但不能超过 top size。读取超出 lower layer 的 EOF 时继续向下一层查找；所有层都没有数据时返回零。EROFS + ext4 拓扑中，read-only EROFS base 是独立 vhost device，不是 writable ext4 Disk device 最后一层 fall-through。源码见 [disks.go](../pkg/sandbox/disks.go) 与 [serveandwait.go](../pkg/sandbox/serveandwait.go)。
 
 `StreamReader` 同步重试完整读取. 运行队列 context 仅在本次调用替代准备阶段 context, 因此旧 master session 停止时先取消挂起读取, 再 join worker 并替换 memory table. COW 适配层将该 context 传入 base materialization, 同时保留块锁、dirty bitmap 和部分写算法. 不重放整个 `WriteAt`、`FLUSH`、Store `Put` 或快照操作.
 

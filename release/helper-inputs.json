@@ -18,7 +18,8 @@
         "telemetry.usage.sh",
         "telemetry.usage-faults.sh",
         "telemetry.source-faults.sh",
-        "sandbox.diff-template.sh"
+        "sandbox.diff-template.sh",
+        "snapshot.disks.sh"
       ]
     },
     {

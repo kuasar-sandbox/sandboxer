@@ -741,7 +741,7 @@ The vhost backend receives the `fetch.Stream` Payload section, not FullStream. I
 
 ## Layered reads
 
-Read order is active diff → captured top → `base_from_refs` → root image where applicable. Hole falls through; Zero/Data stop traversal. The immutable layers composed within one writable block device must have matching logical sizes. In the EROFS-plus-ext4 topology, the read-only EROFS base is a separate vhost device; it is not the final fall-through layer of the writable ext4 Disk device. See [disks.go](../pkg/sandbox/disks.go) and [serveandwait.go](../pkg/sandbox/serveandwait.go).
+Read order is active diff → captured top → `base_from_refs` → root image where applicable. Hole falls through; Zero/Data stop traversal. The captured top fixes the writable block device capacity. Immutable lower layers may be shorter, but must not exceed the top size. Beyond a lower layer’s EOF, reads fall through to the next layer and return zero when no layer contributes data. In the EROFS-plus-ext4 topology, the read-only EROFS base is a separate vhost device; it is not the final fall-through layer of the writable ext4 Disk device. See [disks.go](../pkg/sandbox/disks.go) and [serveandwait.go](../pkg/sandbox/serveandwait.go).
 
 `StreamReader` retries a complete read synchronously. Runtime queue contexts replace preparation contexts for that call, so stopping an old master session cancels its pending reads before its workers are joined and its memory table is replaced. The COW adapter passes that context into base materialization while retaining block locks, the dirty bitmap and partial-write algorithm. It never retries an entire `WriteAt`, `FLUSH`, Store `Put` or snapshot operation.
 

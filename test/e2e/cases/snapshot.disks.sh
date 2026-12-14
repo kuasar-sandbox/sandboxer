@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # e2e-requires: ["docker","kvm","tun","userfaultfd"]
-# Snapshot/restore retains ordered disk state and captured manual-discard mounts.
+# Snapshot/restore retains disk state, short lower layers, and manual-discard mounts.
 set -euo pipefail
 
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
@@ -11,6 +11,7 @@ source "$SANDBOXER_LIB/tarstream.sh"
 : "${WORK:?WORK is required}"
 : "${OUT:?OUT is required}"
 : "${E2E_IMAGE:?E2E_IMAGE is required}"
+: "${ARTIFACT_REF_BIN:?prepared artifact-ref helper is required}"
 
 require_root
 require_kvm
@@ -60,7 +61,13 @@ DATASET_REF="$(plaintext_tarstream_ref "$WORK/dataset.img")"
 truncate -s 512M "$WORK/root.ext4.template"
 mkfs.ext4 -q -F -O ^has_journal "$WORK/root.ext4.template"
 truncate -s 256M "$WORK/scratch.ext4"
-mkfs.ext4 -q -F -O ^has_journal "$WORK/scratch.ext4"
+# Leave the upper half outside ext4 so raw tail probes cannot corrupt files.
+mkfs.ext4 -q -F -O ^has_journal -b 4096 "$WORK/scratch.ext4" 32768
+truncate -s 32M "$WORK/scratch-lower.ext4"
+mkfs.ext4 -q -F -O ^has_journal "$WORK/scratch-lower.ext4"
+mkdir -p "$WORK/scratch-carriers"
+"$ARTIFACT_REF_BIN" template-carriers "$WORK/scratch-lower.ext4" "$WORK/scratch-carriers" >"$WORK/scratch-lower.json"
+SCRATCH_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plain"])' "$WORK/scratch-lower.json")"
 truncate -s 256M "$WORK/dataset.ext4"
 mkfs.ext4 -q -F -O ^has_journal "$WORK/dataset.ext4"
 
@@ -75,7 +82,7 @@ boot:
     base: $ROOT_REF
     overlay: { diff: file://$WORK/root.ext4, diff_template: file://$WORK/root.ext4.template }
   disks:
-    - { name: scratch, diff_template: file://$WORK/scratch.ext4 }
+    - { name: scratch, base: $SCRATCH_REF, diff_template: file://$WORK/scratch.ext4 }
     - { name: dataset, base: $DATASET_REF, overlay: { diff_template: file://$WORK/dataset.ext4 } }
     - { name: deferred, slot: {} }
 mounts:
@@ -133,6 +140,15 @@ check_manual_discard cold
 "$BIN/sandbox-ctl" exec --sandbox-id "$SID" --run-root "$WORK/runtime" -- /bin/sh -c \
     'set -e; grep -qx DATASET-OK /data/DATASET-OK; echo ROOT-S-OK > /root-s; echo SCRATCH-S-OK > /scratch/persist; echo DATA-S-OK > /data/persist; sync'
 
+# Direct I/O bypasses guest page cache, including pages retained in VM memory.
+"$BIN/sandbox-ctl" exec --sandbox-id "$SID" --run-root "$WORK/runtime" -- /bin/sh -c '
+    set -eu
+    test "$(cat /sys/block/vdc/size)" -eq 524288
+    printf SHORT-LOWER-CAPTURE | dd of=/dev/vdc bs=4096 seek=61440 count=1 conv=sync,notrunc oflag=direct
+    test "$(dd if=/dev/vdc bs=4096 skip=61440 count=1 iflag=direct 2>/dev/null | tr -d "\000")" = SHORT-LOWER-CAPTURE
+    sync
+' >"$OUT/cold-tail.log" 2>&1
+
 "$BIN/sandbox-ctl" snapshot --sandbox-id "$SID" --output "$WORK/snapshot" --run-root "$WORK/runtime" >"$OUT/snapshot.log" 2>&1
 wait "$PID1" || true
 PIDS=()
@@ -148,7 +164,7 @@ PY
 E_FILE="$WORK/snapshot/$E_NAME"
 [ -f "$E_FILE" ] || e2e_fail "Snapshot S references missing Sandbox E"
 "$BIN/sandbox-ctl" info --json "$E_FILE" >"$WORK/sandbox-e.json"
-python3 - "$WORK/sandbox-e.json" <<'PY'
+python3 - "$WORK/sandbox-e.json" "$SCRATCH_REF" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding='utf-8') as source:
     cfg = json.load(source)
@@ -161,6 +177,9 @@ root_overlay = root.get('Overlay')
 dataset_overlay = dataset.get('Overlay')
 assert root_overlay and root_overlay.get('Base'), root
 assert scratch.get('Base') and not scratch.get('Overlay'), scratch
+# Compare canonical identities: capture may relocate local carrier paths.
+short_identity = sys.argv[2].split('@', 1)[1]
+assert any(ref.split('@', 1)[-1] == short_identity for ref in scratch.get('BaseFromRefs', [])), scratch
 assert dataset_overlay and dataset_overlay.get('Base'), dataset
 PY
 
@@ -194,6 +213,16 @@ wait_exec "$SID" "$PID2" || {
 check_manual_discard restored
 "$BIN/sandbox-ctl" exec --sandbox-id "$SID" --run-root "$WORK/runtime" -- /bin/sh -c \
     'set -e; grep -qx ROOT-S-OK /root-s; grep -qx SCRATCH-S-OK /scratch/persist; grep -qx DATA-S-OK /data/persist; grep -qx DATASET-OK /data/DATASET-OK'
+
+# The captured tail lies above the short lower EOF; it must survive restore,
+# and the restored writable disk must still accept new writes at that offset.
+"$BIN/sandbox-ctl" exec --sandbox-id "$SID" --run-root "$WORK/runtime" -- /bin/sh -c '
+    set -eu
+    test "$(cat /sys/block/vdc/size)" -eq 524288
+    test "$(dd if=/dev/vdc bs=4096 skip=61440 count=1 iflag=direct 2>/dev/null | tr -d "\000")" = SHORT-LOWER-CAPTURE
+    printf SHORT-LOWER-RESTORED | dd of=/dev/vdc bs=4096 seek=61440 count=1 conv=sync,notrunc oflag=direct
+    test "$(dd if=/dev/vdc bs=4096 skip=61440 count=1 iflag=direct 2>/dev/null | tr -d "\000")" = SHORT-LOWER-RESTORED
+' >"$OUT/restored-tail.log" 2>&1
 
 # The trigger and its two projections survive memory restore without a writer.
 disk_state() {
