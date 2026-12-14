@@ -57,7 +57,13 @@ func (p *PinnedDiffCheckpoints) Close() error {
 	return p.err
 }
 
-func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory string, cp *sandboxfile.Checkpoint) (_ *PinnedDiffCheckpoints, retErr error) {
+func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory string, cp *sandboxfile.Checkpoint) (*PinnedDiffCheckpoints, error) {
+	return s.pinDiffCheckpoints(ctx, directory, cp, nil)
+}
+
+// A disk export needs the same group protection as a restore, but must not
+// open the root or wait for unrelated members to become readable.
+func (s *ProcessStorage) pinDiffCheckpoints(ctx context.Context, directory string, cp *sandboxfile.Checkpoint, selected *sandboxfile.CheckpointNamedDisk) (_ *PinnedDiffCheckpoints, retErr error) {
 	if s == nil || cp == nil {
 		return nil, errors.New("checkpoint: storage and metadata are required")
 	}
@@ -100,18 +106,18 @@ func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory strin
 		if err != nil {
 			return nil, err
 		}
-		if g.CheckpointID != cp.CheckpointID || g.Generation != cp.Generation {
+		if g.CheckpointID != cp.CheckpointID || g.Generation != cp.Generation || g.Disks[0].Info.DiffID != cp.Root.DiffID {
 			return nil, holder.ErrConflict
 		}
 		p.Group = &g
 	}
-	open := func(id string) (*diffstore.View, error) {
+	open := func(id, name string) (*diffstore.View, error) {
 		var v *diffstore.View
 		var err error
 		if p.Group != nil {
 			d, e := p.Group.DiskByID(id)
-			if e != nil {
-				return nil, e
+			if e != nil || d.Name != name {
+				return nil, holder.ErrConflict
 			}
 			v, err = s.openCheckpointMember(ctx, dir, *p.Group, d)
 		} else {
@@ -122,39 +128,30 @@ func (s *ProcessStorage) PinDiffCheckpoints(ctx context.Context, directory strin
 		}
 		return v, err
 	}
-	p.Root, err = open(cp.Root.DiffID)
-	if err != nil {
-		return nil, err
+	disks := cp.Disks
+	if selected != nil {
+		disks = []sandboxfile.CheckpointNamedDisk{*selected}
+	} else {
+		p.Root, err = open(cp.Root.DiffID, "root")
+		if err != nil {
+			return nil, err
+		}
 	}
-	for _, disk := range cp.Disks {
+	for _, disk := range disks {
 		if _, exists := p.Disks[disk.Name]; exists {
 			return nil, errors.New("checkpoint duplicate disk name")
 		}
 		if cp.Version >= 2 && disk.DiffID == "" {
 			continue
 		}
-		view, err := open(disk.DiffID)
+		view, err := open(disk.DiffID, disk.Name)
 		if err != nil {
 			return nil, err
 		}
 		p.Disks[disk.Name] = view
 	}
-	if p.Group != nil {
-		if len(p.Group.Disks) != len(p.Refs) {
-			return nil, holder.ErrConflict
-		}
-		if p.Group.Disks[0].Info.DiffID != cp.Root.DiffID {
-			return nil, holder.ErrConflict
-		}
-		for _, d := range cp.Disks {
-			if d.DiffID == "" {
-				continue
-			}
-			member, e := p.Group.DiskByID(d.DiffID)
-			if e != nil || member.Name != d.Name {
-				return nil, holder.ErrConflict
-			}
-		}
+	if selected == nil && p.Group != nil && len(p.Group.Disks) != len(p.Refs) {
+		return nil, holder.ErrConflict
 	}
 	return p, nil
 }

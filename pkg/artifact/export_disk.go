@@ -258,19 +258,20 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 				return nil, e
 			}
 		}
-		view, e := p.storage.openCheckpointVersion(ctx, scope.relativeDir, cp.CheckpointID, cd.DiffID)
+		pins, e := p.storage.pinDiffCheckpoints(ctx, scope.relativeDir, cp, &cd)
 		if guard != nil {
 			e = errors.Join(e, guard.Close())
 		}
 		if e != nil {
-			return nil, e
+			return nil, errors.Join(e, pins.Close())
 		}
+		view := pins.Disks[name]
 		if view.Info().BaseID != DiffCheckpointBaseID(disk.PortableRootConfig) {
-			return nil, errors.Join(fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name), view.Close())
+			return nil, errors.Join(fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name), pins.Close())
 		}
-		upper = view
+		upper = &checkpointDiskStream{Source: view, close: pins.Close}
 		if p.live != nil {
-			p.live.retain(view.Close)
+			p.live.retain(pins.Close)
 			upper = &liveFrozenSource{Source: view, identity: liveDiffIdentity(cp.Generation, cp.CheckpointID, view)}
 		}
 	}
