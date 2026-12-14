@@ -18,6 +18,8 @@ const (
 	defaultCacheIdleAfter     = 10 * time.Second
 	cacheIdleTick             = time.Second
 	cacheRetryWait            = 250 * time.Millisecond
+	cacheRateSampleInterval   = 25 * time.Millisecond
+	cacheMaxLookahead         = uint64(128 << 20)
 )
 
 // NewCacheWithBudget returns the existing fixed cache when the controller is
@@ -83,7 +85,7 @@ func NewCacheWithBudget(ctx context.Context, hooks *ControllerHooks, maximum, ma
 		cache: cache, hooks: hooks, ctx: life,
 		wake: make(chan struct{}, 1), growth: first, idleAfter: cleanIdleAfter,
 	}
-	controller.setWatermark(first)
+	controller.updateWatermark(first)
 	go func() { defer close(done); controller.run() }()
 	var once sync.Once
 	stop := func() {
@@ -100,6 +102,10 @@ type elasticCacheController struct {
 	wake               chan struct{}
 	growth             uint64
 	growAfter          time.Time
+	retryTimer         *time.Timer
+	retryWindow        time.Duration
+	rate               cacheAdmissionRate
+	watermark          uint64
 	lastDemand         uint64
 	pendingGrowth      bool
 	moreIdleReclaim    bool
@@ -114,27 +120,73 @@ type elasticCacheController struct {
 	reclaimProbeAfter  time.Time
 }
 
-// Start preparing the next grant while existing slots can still serve a burst.
-// Require at least a quarter of the current capacity to be active, and allow
-// at most one maximum grant of headroom before signaling growth.
-func cacheGrowthMargin(capacity, lastGrant uint64) uint64 {
-	return min(capacity-capacity/4, cacheMaxBatch, max(uint64(4096), lastGrant*2))
+// Demand counts admitted 4 KiB pages, including replacement at full capacity.
+// Sample it on the budget worker so foreground I/O never needs to read a clock.
+type cacheAdmissionRate struct {
+	at             time.Time
+	pages          uint64
+	bytesPerSecond float64
 }
 
-func (c *elasticCacheController) setWatermark(step uint64) {
-	capacity := c.cache.BudgetSnapshot().Capacity
-	margin := cacheGrowthMargin(capacity, step)
-	c.cache.SetBudgetNotifier(c.wake, max(uint64(4096), capacity-margin))
+func (r *cacheAdmissionRate) observe(now time.Time, pages uint64) {
+	elapsed := now.Sub(r.at)
+	if !r.at.IsZero() && elapsed < cacheRateSampleInterval {
+		return
+	}
+	r.bytesPerSecond = 0
+	if !r.at.IsZero() && elapsed <= cacheIdleTick {
+		r.bytesPerSecond = float64(pages-r.pages) * diffstore.PageSize / elapsed.Seconds()
+	}
+	r.at, r.pages = now, pages
+}
+
+func cacheGrowthMargin(capacity, lastGrant uint64, rate float64, retry time.Duration) uint64 {
+	base := min(cacheMaxBatch, max(uint64(diffstore.PageSize), lastGrant*2))
+	predicted := uint64(min(float64(cacheMaxLookahead), rate*max(cacheRetryWait, retry).Seconds()))
+	return min(capacity-capacity/4, max(base, predicted))
+}
+
+func (c *elasticCacheController) updateWatermark(capacity uint64) uint64 {
+	margin := cacheGrowthMargin(capacity, c.growth, c.rate.bytesPerSecond, c.retryWindow)
+	// The notifier counts pages. Use the same page threshold for the decision.
+	threshold := max(uint64(diffstore.PageSize), (capacity-margin)/diffstore.PageSize*diffstore.PageSize)
+	if threshold != c.watermark {
+		c.watermark = threshold
+		c.cache.SetBudgetNotifier(c.wake, threshold)
+	}
+	return capacity - threshold
+}
+
+func (c *elasticCacheController) deferGrowth(wait time.Duration) {
+	c.cache.CancelGrowthWait()
+	c.retryWindow = wait
+	c.growAfter = time.Now().Add(wait)
+	if c.retryTimer == nil {
+		c.retryTimer = time.NewTimer(wait)
+	} else {
+		c.retryTimer.Reset(wait)
+	}
 }
 
 func (c *elasticCacheController) run() {
 	ticker := time.NewTicker(cacheIdleTick)
 	defer ticker.Stop()
+	defer func() {
+		if c.retryTimer != nil {
+			c.retryTimer.Stop()
+		}
+	}()
 	for {
+		var retry <-chan time.Time
+		if c.retryTimer != nil {
+			retry = c.retryTimer.C
+		}
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-c.wake:
+			c.adjust(false)
+		case <-retry:
 			c.adjust(false)
 		case <-c.hooks.CacheWake():
 			c.adjust(false)
@@ -155,6 +207,8 @@ func (c *elasticCacheController) adjust(tick bool) {
 		_ = c.cache.AgeClean(c.idleAfter)
 		s = c.cache.BudgetSnapshot()
 	}
+	now := time.Now()
+	c.rate.observe(now, s.Demand)
 	minimum := min(s.Maximum, cacheBudgetUnit)
 	if c.hooks.CacheCoordinated() {
 		if c.adjustCoordinatedReclaim(s, tick) {
@@ -183,8 +237,7 @@ func (c *elasticCacheController) adjust(tick bool) {
 		// from before a grant must not immediately return the newly granted pages.
 		if tick || c.moreIdleReclaim {
 			c.moreIdleReclaim = false
-			free := s.Capacity - s.Used
-			idle := free + s.Expired
+			idle := s.Capacity - s.Used + s.Expired
 			if s.Capacity > minimum && idle >= cacheBudgetUnit {
 				wanted := min(s.Capacity-minimum, idle/cacheBudgetUnit*cacheBudgetUnit)
 				if released := c.reclaimBudget(wanted); released > 0 {
@@ -206,7 +259,7 @@ func (c *elasticCacheController) adjust(tick bool) {
 		c.lastDemand = s.Demand
 		return
 	}
-	margin := cacheGrowthMargin(s.Capacity, c.growth)
+	margin := c.updateWatermark(s.Capacity)
 	if !cacheHasGrowthDemand(s, margin) {
 		c.pendingGrowth = false
 		return
@@ -217,26 +270,22 @@ func (c *elasticCacheController) adjust(tick bool) {
 	request := min(s.Maximum-s.Capacity, min(cacheMaxBatch, max(cacheBudgetUnit, c.growth*2)))
 	delta, newBudget, _, cooldown, err := c.hooks.RequestCacheBudget(s.Capacity, request)
 	if err != nil {
-		c.growAfter = time.Now().Add(cacheRetryWait)
+		c.deferGrowth(cacheRetryWait)
 		return
 	}
 	if delta == 0 {
-		c.growAfter = time.Now().Add(max(cacheRetryWait, cooldown))
+		c.deferGrowth(max(cacheRetryWait, cooldown))
 		return
 	}
 	if newBudget != s.Capacity+delta {
-		c.growAfter = time.Now().Add(cacheRetryWait)
+		c.deferGrowth(cacheRetryWait)
 		return
 	}
-	applied := s.Capacity
-	for applied < newBudget && c.ctx.Err() == nil {
-		next := min(newBudget, applied+cachePhysicalBatch)
-		ok, resizeErr := c.cache.TryResizeCapacity(next)
-		if resizeErr != nil || !ok {
-			break
-		}
-		applied = next
-		runtime.Gosched()
+	// Only a confirmed grant enters the physical growth path. On failure the
+	// snapshot below reports the prefix that became locally usable.
+	applied := newBudget
+	if ok, _ := c.cache.ApplyGrantedGrowth(c.ctx, newBudget); !ok {
+		applied = c.cache.BudgetSnapshot().Capacity
 	}
 	if applied < newBudget {
 		if c.cache.Err() == nil && c.cache.BudgetSnapshot().Resident <= applied {
@@ -244,15 +293,16 @@ func (c *elasticCacheController) adjust(tick bool) {
 			c.hooks.confirmCacheReclaimCurrent(applied)
 		}
 		c.growth = max(cachePhysicalBatch, applied-s.Capacity)
-		c.setWatermark(c.growth)
-		c.growAfter = time.Now().Add(cacheRetryWait)
+		c.deferGrowth(cacheRetryWait)
+		c.updateWatermark(applied)
 		return
 	}
 	c.hooks.confirmCacheReclaimCurrent(applied)
 	c.lastDemand = s.Demand
 	c.pendingGrowth = false
 	c.growth = delta
-	c.setWatermark(delta)
+	c.retryWindow = 0
+	c.updateWatermark(applied)
 }
 
 func (c *elasticCacheController) notify() {
@@ -302,7 +352,9 @@ func (c *elasticCacheController) reclaimBudget(request uint64) uint64 {
 	}
 	if applied < s.Capacity {
 		c.growth = cacheBudgetUnit
-		c.setWatermark(cacheBudgetUnit)
+		c.rate = cacheAdmissionRate{}
+		c.retryWindow = 0
+		c.updateWatermark(applied)
 		c.lastDemand = beforeDemand
 		c.pendingGrowth = false
 	}
