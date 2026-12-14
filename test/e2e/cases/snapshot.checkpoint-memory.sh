@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # e2e-requires: ["docker","kvm","userfaultfd"]
-# Exercise real ENOSPC, then bound each retired holder's output file size so
-# failed payload retries cannot also starve new capture metadata. Both faults
-# are external process/filesystem controls; no product test hook is used.
+# Fill the memory-version filesystem while checkpoint metadata and the disk
+# objects saved by the same retired holder still have space to commit.
 set -euo pipefail
 umask 077
 source "${E2E_LIB:?E2E_LIB is required}/common.sh"
@@ -54,6 +53,7 @@ RUN_ROOT="$WORK/run"
 SID="memory-checkpoint-$BASHPID"
 PATH_ID="memory-$BASHPID"
 CP_DIR="$BASE_ROOT/$PATH_ID/checkpoint"
+MEMORY_DIFFS="$CP_DIR/memory/diffs"
 RUN_PIDS=()
 REQUEST_PIDS=()
 cleanup() {
@@ -62,7 +62,7 @@ cleanup() {
     case_phase_end "$status" || { [ "$status" -ne 0 ] || status=1; }
     if [ "$status" -ne 0 ]; then
         printf 'checkpoint-memory failed (%s -> %s), exit=%s\n' "$FIRST_FORMAT" "$SECOND_FORMAT" "$status" >&2
-        df -PB1 "$CP_DIR" "$WORK" >&2
+        df -PB1 "$CP_DIR" "$MEMORY_DIFFS" "$WORK" >&2
         # Native CI retains the case log, so include redirected command errors
         # before its private OUT directory is collected and removed.
         local diagnostic
@@ -94,19 +94,20 @@ for path in pathlib.Path(sys.argv[1]).glob('*/checkpoint/.holder/*.json'):
         pass
 PY
     for pid in "${REQUEST_PIDS[@]}" "${RUN_PIDS[@]}"; do wait "$pid" 2>/dev/null; done
+    if mountpoint -q "$MEMORY_DIFFS"; then umount "$MEMORY_DIFFS"; fi
     if mountpoint -q "$CP_DIR/diffs"; then umount "$CP_DIR/diffs"; fi
     if mountpoint -q "$CP_DIR"; then umount "$CP_DIR"; fi
     exit "$status"
 }
 trap cleanup EXIT
 case_phase_begin pair-preparation
-# Limit only publication storage. Restoring an older disk version must be
-# able to materialize its ordinary lower artifacts beside this mount.
+# Unmount the entire checkpoint at the end to prove portable restore. Only
+# versioned memory payloads face ENOSPC; sibling disk writers use WORK/diffs.
 mkdir -p "$CP_DIR"
-mount -t tmpfs -o size=64m,mode=700 fastpause-e2e "$CP_DIR"
-# Live writable DIFFs also need independent capacity while saves fail.
-mkdir -p "$WORK/diffs" "$CP_DIR/diffs"
+mount -t tmpfs -o size=512m,mode=700 fastpause-e2e "$CP_DIR"
+mkdir -p "$WORK/diffs" "$CP_DIR/diffs" "$MEMORY_DIFFS"
 mount --bind "$WORK/diffs" "$CP_DIR/diffs"
+mount -t tmpfs -o size=64m,mode=700 fastpause-memory "$MEMORY_DIFFS"
 if [ ! -f "$FIXTURE_DIRECTORY/root.img" ]; then
     docker image inspect "$E2E_IMAGE" >/dev/null
     docker save "$E2E_IMAGE" | "$BIN/flatten-ctl" export --output "$FIXTURE_DIRECTORY/root.img" --no-progress
@@ -151,20 +152,6 @@ PY
 guest() {
     "$BIN/sandbox-ctl" exec --path-id "$CURRENT_PATH" --run-root "$RUN_ROOT" -- "$@"
 }
-# The deliberate whole-filesystem ENOSPC can also transiently block the small
-# owner publication required by restore. Only this first pending-RAM restore may
-# retry that exact failure, after the failed attempt has completely torn down.
-owner_enospc() {
-    python3 - "$CP_DIR" "$1" <<'PY_OWNER_ENOSPC'
-import pathlib,re,sys
-lines=pathlib.Path(sys.argv[2]).read_text().splitlines()
-assert len(lines)>=2 and lines[-2]=='restore exited before readiness', lines
-assert re.fullmatch(r'write '+re.escape(sys.argv[1])+r'/\.owner-[0-9]+: no space left on device',lines[-1]), lines
-for line in lines[:-2]:
-    assert re.match(r'^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[sandbox-ctl run --restore\] ',line), line
-    assert not re.search(r'(?i)\b(error|failed|failure|fatal|panic)\b|no space left on device',line), line
-PY_OWNER_ENOSPC
-}
 check_pending_memory() {
     python3 - "$CP_DIR" "$OUT/first.json" "$OUT/first-record.json" "$RUN_ROOT/$PATH_ID" "$SID" "$1" <<'PY_PENDING_MEMORY'
 from holder_records import capture, captures, read_capture, alive, wait_complete
@@ -194,56 +181,37 @@ start() {
     local label=$1 path=$2
     shift 2
     CURRENT_PATH=$path
-    local attempt attempts=1 deadline=$((SECONDS + 30)) log_label status
-    if [[ "$label" = resumed || "$label" = branched ]]; then attempts=8; fi
-    for attempt in $(seq 1 "$attempts"); do
-        log_label=$label
-        if [[ "$label" = resumed || "$label" = branched ]]; then
-            [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
-            check_pending_memory retry
-            log_label="$label-attempt-$attempt"
+    local deadline=$((SECONDS + 30)) pending=false
+    if [[ "$label" = resumed || "$label" = branched ]]; then
+        pending=true
+        check_pending_memory retry
+    fi
+    timeout -k 10s 240 "$BIN/sandbox-ctl" run --sandbox-id "$SID" --path-id "$path" \
+        --ch-binary "$BIN/cloud-hypervisor" --run-root "$RUN_ROOT" --base-root "$BASE_ROOT" \
+        --manifest-config "$WORK/publish.yaml" \
+        --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
+        "$@" >"$OUT/$label.log" 2>&1 &
+    RUN_PID=$!
+    RUN_PIDS+=("$RUN_PID")
+    for _ in $(seq 1 90); do
+        if timeout -k 2s 5 "$BIN/sandbox-ctl" exec --path-id "$path" --run-root "$RUN_ROOT" \
+            -- /bin/cat /memory-status >"$OUT/$label.status.json" 2>/dev/null; then
+            if $pending; then
+                [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
+                check_pending_memory ready
+            fi
+            return
         fi
-        timeout -k 10s 240 "$BIN/sandbox-ctl" run --sandbox-id "$SID" --path-id "$path" \
-            --ch-binary "$BIN/cloud-hypervisor" --run-root "$RUN_ROOT" --base-root "$BASE_ROOT" \
-            --manifest-config "$WORK/publish.yaml" \
-            --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
-            "$@" >"$OUT/$log_label.log" 2>&1 &
-        RUN_PID=$!
-        RUN_PIDS+=("$RUN_PID")
-        for _ in $(seq 1 90); do
-            if timeout -k 2s 5 "$BIN/sandbox-ctl" exec --path-id "$path" --run-root "$RUN_ROOT" \
-                -- /bin/cat /memory-status >"$OUT/$log_label.status.json" 2>/dev/null; then
-                if [[ "$label" = resumed || "$label" = branched ]]; then
-                    [ "$SECONDS" -lt "$deadline" ] || e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
-                    check_pending_memory ready
-                    ln "$OUT/$log_label.log" "$OUT/$label.log"
-                    cp "$OUT/$log_label.status.json" "$OUT/$label.status.json"
-                fi
-                return
-            fi
-            if ! kill -0 "$RUN_PID" 2>/dev/null; then
-                if wait "$RUN_PID"; then status=0; else status=$?; fi
-                unset 'RUN_PIDS[-1]'
-                printf '%s\n' "$status" >"$OUT/$log_label.exit"
-                tail -100 "$OUT/$log_label.log" >&2
-                if [[ "$label" = resumed || "$label" = branched ]] && [ "$status" -eq 1 ] && \
-                    owner_enospc "$OUT/$log_label.log"; then
-                    check_pending_memory retry
-                    if [ "$attempt" -lt "$attempts" ] && [ "$SECONDS" -lt "$deadline" ]; then
-                        echo "retrying first RAM restore after injected owner ENOSPC (attempt $attempt)" >&2
-                        sleep .2
-                        continue 2
-                    fi
-                fi
-                e2e_fail "$label exited before readiness (attempt $attempt, status $status)"
-            fi
-            if [[ "$label" = resumed || "$label" = branched ]] && [ "$SECONDS" -ge "$deadline" ]; then
-                e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
-            fi
-            sleep .2
-        done
-        e2e_fail "$label did not become executable"
+        if ! kill -0 "$RUN_PID" 2>/dev/null; then
+            tail -100 "$OUT/$label.log" >&2
+            e2e_fail "$label exited before readiness"
+        fi
+        if $pending && [ "$SECONDS" -ge "$deadline" ]; then
+            e2e_fail "first RAM restore exceeded its injected-ENOSPC deadline"
+        fi
+        sleep .2
     done
+    e2e_fail "$label did not become executable"
 }
 
 capture() {
@@ -289,48 +257,24 @@ PY
 }
 
 
-# A whole-filesystem fault also affects the next snapshot's metadata. Once a
-# holder has actually encountered ENOSPC, retain a payload-only failure using
-# its soft RLIMIT_FSIZE. Small CaptureRecord/identity writes remain possible.
-# Limit only the exact retired holder; never its live successor or hard limit.
-hold_payload_failure() {
-    local id=$1 log=$2
-    python3 - "$CP_DIR" "$OUT/$id-record.json" "$log" "$OUT/$id-file-limit.json" <<'PY_PAYLOAD_LIMIT'
-import json,pathlib,resource,sys,time
-root,record,log,proof=map(pathlib.Path,sys.argv[1:])
-r=json.loads(record.read_text());holder=r['holder']
-assert r['committed'] and r['runtime_retired'] and not r['file_ready'],r
-def identity():
-    parts=pathlib.Path(f"/proc/{holder['pid']}/stat").read_text().rsplit(')',1)[1].split()
-    assert parts[0]!='Z' and int(parts[19])==holder['start_time'],holder
-deadline=time.monotonic()+30
-while r['checkpoint_id']=='first' and not ('holder object '+r['memory_id'] in log.read_text() and 'no space left on device' in log.read_text()):
-    identity()
-    assert time.monotonic()<deadline,'holder did not encounter the injected ENOSPC'
-    time.sleep(.02)
-identity()
-old=resource.prlimit(holder['pid'],resource.RLIMIT_FSIZE)
-limit=1024*1024
-assert old[0]==resource.RLIM_INFINITY or old[0]>limit,old
-resource.prlimit(holder['pid'],resource.RLIMIT_FSIZE,(limit,old[1]))
-proof.write_text(json.dumps({'holder':holder,'previous':old,'soft_limit':limit}))
-# A versioned DIFF preserves partial progress across retries. Give metadata
-# room after the real ENOSPC; the exact holder remains unable to extend its DIFF.
-# The second holder waits for its predecessor before taking the shared writer.
-import subprocess
-subprocess.run(['mount','-o','remount,size=512m',str(root)],check=True)
-print('retired holder output bounded:',r['checkpoint_id'],flush=True)
-PY_PAYLOAD_LIMIT
-}
-release_payload_failure() {
-    python3 - "$OUT/$1-file-limit.json" <<'PY_PAYLOAD_RELEASE'
-import json,pathlib,resource,sys
-p=json.load(open(sys.argv[1]));h=p['holder']
-parts=pathlib.Path(f"/proc/{h['pid']}/stat").read_text().rsplit(')',1)[1].split()
-assert parts[0]!='Z' and int(parts[19])==h['start_time'],h
-assert resource.prlimit(h['pid'],resource.RLIMIT_FSIZE)==(p['soft_limit'],p['previous'][1]),p
-resource.prlimit(h['pid'],resource.RLIMIT_FSIZE,tuple(p['previous']))
-PY_PAYLOAD_RELEASE
+# Require a real ENOSPC on this exact RAM object. The holder also writes disk
+# checkpoints, so a process-wide file-size limit would fault unrelated saves.
+wait_memory_enospc() {
+    python3 - "$CP_DIR" "$OUT/first-record.json" <<'PY_MEMORY_ENOSPC'
+from holder_records import alive, capture
+import json, pathlib, sys, time
+root, path = map(pathlib.Path, sys.argv[1:])
+original = json.loads(path.read_text())
+deadline = time.monotonic() + 30
+while True:
+    record = capture(root, memory_id=original['memory_id'])
+    assert record['holder'] == original['holder'] and alive(record['holder']), record
+    assert record['runtime_retired'] and not record['file_ready'] and not record['deleted'], record
+    if 'no space left on device' in record['save_error']:
+        break
+    assert time.monotonic() < deadline, 'memory version did not encounter the injected ENOSPC'
+    time.sleep(.05)
+PY_MEMORY_ENOSPC
 }
 
 case_phase_begin capture-retirement-and-enospc
@@ -342,7 +286,7 @@ S_FIRST="$(snapshot_path first)"
 "$BIN/sandbox-ctl" info --json --manifest-config "$WORK/publish.yaml" \
     --ref-location "fixture=file://$FIXTURE_DIRECTORY" "$S_FIRST" >"$OUT/first-info.json"
 check_pending_memory initial
-hold_payload_failure first "$OUT/cold.log"
+wait_memory_enospc
 
 case_phase_begin restore-publish-and-second-capture
 start resumed "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"
@@ -373,6 +317,8 @@ for field, mode in [('snapshotRef', sys.argv[3]), ('sandboxRef', sys.argv[4])]:
     assert path.is_file() and zipfile.is_zipfile(path)==(mode=='bundle'), (field, mode, ref)
 assert all('@location:' in ref or ref.startswith('manifest://') for ref in report['removedRefs']), report
 PY_FORMAT
+# Commit disk data larger than the former 1 MiB holder limit while RAM is blocked.
+guest /bin/dd if=/dev/urandom of=/checkpoint-disk-write bs=1M count=4 conv=fsync status=none
 # The second pause creates a second holder while the first still cannot save.
 capture second --no-wait-for-previous-memory-save
 S_SECOND="$(snapshot_path second)"
@@ -387,7 +333,6 @@ json.dump(r,open(sys.argv[3],'w'))
 result=json.load(open(sys.argv[4]))
 json.dump({'retain':[{'snapshot_ref':result['snapshotRef'],'sandbox_ref':result['sandboxRef']}], 'ref_locations':{'fixture':sys.argv[6]}},open(sys.argv[5],'w'))
 PY
-hold_payload_failure second "$OUT/resumed.log"
 FIRST_MEMORY="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["memory_id"])' "$OUT/first-record.json")"
 SECOND_MEMORY="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["memory_id"])' "$OUT/second-record.json")"
 # Removing a parent backend is forbidden while the child is a durable root.
@@ -459,8 +404,7 @@ check_memory branched
 # Release the fault before capturing the materialized branch: preserving its
 # disk lower artifacts is unrelated to the frozen-memory obligation test.
 case_phase_begin release-and-materialize
-mount -o remount,size=512m "$CP_DIR"
-release_payload_failure first
+mount -o remount,size=512m "$MEMORY_DIFFS"
 wait "$FIRST_RUN"
 capture third
 S_THIRD="$(snapshot_path third)"
@@ -506,6 +450,7 @@ case_phase_begin portable-restore-without-local-captures
 PORTABLE_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshotRef"])' "$OUT/published.json")"
 # Removing the dedicated publication mount makes every local capture
 # unavailable, so the published snapshot must restore independently.
+umount "$MEMORY_DIFFS"
 umount "$CP_DIR/diffs"
 umount "$CP_DIR"
 start portable "portable-$PATH_ID" --config "$WORK/restore.yaml" --restore "$PORTABLE_REF" \
