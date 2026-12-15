@@ -99,8 +99,10 @@ type Config struct {
 // Fault workers resolve exactly one urgent page. EAGAIN/ENOENT wake that page
 // without marking an uncompleted page Loaded, allowing the next fault to retry.
 // The one serial best-effort tail worker may issue one multi-page ioctl for a
-// forward tail and, for a buffered ChunkRun, one more for its prefix. It
-// commits only the page-aligned completed prefix and stops on a conflict.
+// forward tail and, for a buffered ChunkRun, one more for its prefix. An
+// ordinary Data tail can skip pages already loaded at the start of its read
+// buffer before issuing the ioctl. Each ioctl commits only its page-aligned
+// completed prefix and stops on a conflict.
 //
 // 5.10+ kernel compatible — no MINOR_SHMEM / UFFDIO_CONTINUE required.
 type Handler struct {
