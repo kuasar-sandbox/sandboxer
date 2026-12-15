@@ -17,15 +17,15 @@ import (
 func RetainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
 	if f := plan.Following(); f != nil && owner == nil {
 		return f.BeforeTakeover(func(owner *diffstore.DirectoryOwner) error {
-			return retainCurrentDiskPlan(f.ctx, f.storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
+			return retainCurrentDiskPlan(f.ctx, storage, f.storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
 		})
 	}
-	return retainCurrentDiskPlan(ctx, storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
+	return retainCurrentDiskPlan(ctx, storage, storage.RetainCurrentDisks, owner, run, cfg, portable, parent, plan, capacities, locations, provenance...)
 }
 
 type retainDiskSet func(context.Context, *diffstore.DirectoryOwner, artifact.CurrentRun, *config.PortableSandboxConfig, []artifact.CurrentDisk, config.RefLocations) error
 
-func retainCurrentDiskPlan(ctx context.Context, retain retainDiskSet, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
+func retainCurrentDiskPlan(ctx context.Context, storage *artifact.ProcessStorage, retain retainDiskSet, owner *diffstore.DirectoryOwner, run *artifact.CurrentRun, cfg *config.SandboxConfig, portable *config.PortableSandboxConfig, parent string, plan *CheckpointDiskPlan, capacities []int64, locations config.RefLocations, provenance ...RunOptions) error {
 	if run == nil {
 		return nil
 	}
@@ -110,6 +110,10 @@ func retainCurrentDiskPlan(ctx context.Context, retain retainDiskSet, owner *dif
 	if len(provenance) > 0 {
 		opts = provenance[0]
 	}
+	// Keep the launching run's authenticated Live bindings while projecting
+	// dependency names into the durable current-disk record. The DIFF owner
+	// may still belong to a different run during a following takeover.
+	opts.Storage = storage
 	opts.Cfg, opts.PortableConfig, opts.SandboxID, opts.RefLocations = cfg, bases, run.SandboxID, locations
 	known := bundleKnownRefPaths(opts)
 	dependencies, err := snapshotLayerDependencies(opts, nil, make([]bool, len(disks)))

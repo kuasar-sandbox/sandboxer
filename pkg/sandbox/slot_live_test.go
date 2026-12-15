@@ -360,3 +360,49 @@ func TestLiveSlotCancellationAndRetirementDoNotPublishCandidate(t *testing.T) {
 		})
 	}
 }
+
+func TestRetainAuthenticatedLiveDiskGraph(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	r := newLiveSlotRuntime(t, ctx, 1)
+	endpoint, ref, _, release := serveSlowLiveSlot(t, ctx)
+	release()
+	if err := r.BindDisk(ctx, BindDiskRequest{
+		SlotName: "A", AttemptID: ctl.NewBindAttemptID(),
+		Disk:     config.DiskV1{Kind: "disk", Version: 1, Base: ref + "@source:input"},
+		LiveFrom: []ctl.LiveBindSource{{Source: "input", Endpoint: endpoint}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.liveBindOwners[0].Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := r.liveBindOwners[0].BindingID("input")
+	if !ok {
+		t.Fatal("authenticated binding is missing")
+	}
+	// A launch-local alias can disappear after admission. A retained
+	// current disk must stay valid with just the private, durable scope.
+	c0, err := r.diskSnapshot.PortableConfig.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0.Boot.Root = config.PortableRootConfig{Base: "self"}
+	cfg := r.diskSnapshot.Cfg
+	run := &artifact.CurrentRun{SandboxID: "receiver", InstanceID: "test", RunID: "run"}
+	// Reuse the plan published by BindDisk. Re-planning a live writer
+	// would constitute a second attempt to take over its DIFF.
+	plan := r.spec.checkpointPlan
+	recorded := false
+	record := func(_ context.Context, _ *diffstore.DirectoryOwner, _ artifact.CurrentRun, saved *config.PortableSandboxConfig, disks []artifact.CurrentDisk, _ config.RefLocations) error {
+		recorded = true
+		graph := saved.Boot.Disks[0].PortableRootConfig
+		if graph.Base != ref+"@source:b"+id || disks[1].BaseID != artifact.DiffCheckpointBaseID(graph) {
+			t.Fatal("retained disk no longer matches its private binding")
+		}
+		return nil
+	}
+	if err := retainCurrentDiskPlan(ctx, r.diskStorage, record, r.checkpointOwner, run, cfg, c0, "", plan, []int64{8192, 8192}, nil); err != nil || !recorded {
+		t.Fatalf("retention recorded=%v: %v", recorded, err)
+	}
+}
