@@ -128,7 +128,7 @@ func defaultLiveEndpoint(scope [32]byte) (live.Endpoint, error) {
 	return live.Endpoint{Network: "unix", Address: filepath.Join(directory, hex.EncodeToString(scope[:16])+".sock")}, nil
 }
 
-func runLivePublish(ctx context.Context, storage *artifact.ProcessStorage, source artifact.FrozenPublishSource, locations config.RefLocations, rewrite artifact.RewriteOptions, value string, options live.ServiceOptions, jsonOutput bool, stdout, stderr io.Writer) (retErr error) {
+func runLivePublish(ctx context.Context, storage *artifact.ProcessStorage, source artifact.FrozenPublishSource, locations config.RefLocations, rewrite artifact.RewriteOptions, value string, options live.ServiceOptions, jsonOutput bool, stdout, stderr io.Writer, gate *publishGate) (retErr error) {
 	var endpoint live.Endpoint
 	var connected net.Conn
 	if value != "" && value != "dry-run" {
@@ -158,11 +158,14 @@ func runLivePublish(ctx context.Context, storage *artifact.ProcessStorage, sourc
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, publisher.Close()) }()
-	plan, err := publisher.PlanLive(ctx, source, rewrite)
+	plan, err := gate.plan(ctx, publisher, source, rewrite)
 	if err != nil {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, plan.Close()) }()
+	if gate != nil && (connected == nil || len(plan.References()) == 0) {
+		return errors.New("managed Live view needs a connected FD and a nonempty inventory")
+	}
 	if len(plan.References()) == 0 || value == "dry-run" {
 		return liveReady(stdout, plan, jsonOutput)
 	}
@@ -180,7 +183,11 @@ func runLivePublish(ctx context.Context, storage *artifact.ProcessStorage, sourc
 		return err
 	}
 	if connected != nil {
-		if err := liveReady(stdout, plan, jsonOutput); err != nil {
+		if gate != nil {
+			if err := gate.release(connected, plan); err != nil {
+				return err
+			}
+		} else if err := liveReady(stdout, plan, jsonOutput); err != nil {
 			return err
 		}
 		return live.ServeConnected(ctx, server, connected, options.SessionTimeout)

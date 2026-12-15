@@ -57,7 +57,7 @@ func TestLivePublishRemoteOnlyDoesNotBindEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	err = runLivePublish(ctx, storage, artifact.FrozenPublishSource{Disk: &disk}, nil, artifact.RewriteOptions{}, "uds:"+path, live.ServiceOptions{MaxSessions: 10}, true, &output, io.Discard)
+	err = runLivePublish(ctx, storage, artifact.FrozenPublishSource{Disk: &disk}, nil, artifact.RewriteOptions{}, "uds:"+path, live.ServiceOptions{MaxSessions: 10}, true, &output, io.Discard, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestLivePublishReadyFailureReleasesSocketAndPins(t *testing.T) {
 	size := int64(4096)
 	disk := artifact.DiskV1{Kind: "disk", Version: 1, Size: &size, Base: ref}
 	socket := filepath.Join(dir, "live.sock")
-	err = runLivePublish(ctx, storage, artifact.FrozenPublishSource{Disk: &disk, Directory: dir}, nil, artifact.RewriteOptions{}, "uds:"+socket, live.ServiceOptions{MaxSessions: 10}, true, failedLiveReady{}, io.Discard)
+	err = runLivePublish(ctx, storage, artifact.FrozenPublishSource{Disk: &disk, Directory: dir}, nil, artifact.RewriteOptions{}, "uds:"+socket, live.ServiceOptions{MaxSessions: 10}, true, failedLiveReady{}, io.Discard, nil)
 	if err == nil || !strings.Contains(err.Error(), "ready write failed") {
 		t.Fatal(err)
 	}

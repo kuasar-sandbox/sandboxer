@@ -51,6 +51,7 @@ func publishArtifactCmd(command string, args []string) int {
 	skip := fs.Bool("skip-verify-ref", false, "skip equivalence proof")
 	jsonOutput := fs.Bool("json", false, "print publication report")
 	quiet := fs.Bool("quiet", false, "suppress progress")
+	gateFD := fs.Int("live-gate-fd", -1, "managed one-session Unix control descriptor for --live=fd:3")
 	var liveFlag optionalLiveFlag
 	fs.Var(&liveFlag, "live", "serve frozen artifacts: --live[=uds:/path|tcp:host:port|fd:N|dry-run]")
 	liveOptions := live.ServiceOptions{MaxSessions: 10}
@@ -84,6 +85,9 @@ func publishArtifactCmd(command string, args []string) int {
 		return bad(errors.New("publish target cannot be empty"))
 	}
 	hasRewrite := explicit["replace-ref"] || explicit["reduce-ref"] || explicit["skip-verify-ref"]
+	if explicit["live-gate-fd"] && (!liveFlag.enabled || liveFlag.value != "fd:3" || *gateFD != 4 || hasRewrite || explicit["session-timeout"]) {
+		return bad(errors.New("managed Live gate requires --live=fd:3 --live-gate-fd=4 without rewrites or timeouts"))
+	}
 	if (*diskName != "" || *from != "") && hasRewrite || *from != "" && explicit["disk"] {
 		return bad(errors.New("selected disk and assembly sources do not accept rewrite or disk reselection"))
 	}
@@ -165,7 +169,17 @@ func publishArtifactCmd(command string, args []string) int {
 	ctx, cancel := commandContext()
 	defer cancel()
 	if liveFlag.enabled {
-		err := runLivePublish(ctx, storage, input, locations, rewrite, liveFlag.value, liveOptions, *jsonOutput, os.Stdout, os.Stderr)
+		var gate *publishGate
+		if *gateFD >= 0 {
+			gate, err = openPublishGate(*gateFD)
+			if err != nil {
+				_ = storage.Close()
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			defer gate.control.Close()
+		}
+		err := runLivePublish(ctx, storage, input, locations, rewrite, liveFlag.value, liveOptions, *jsonOutput, os.Stdout, os.Stderr, gate)
 		err = errors.Join(err, storage.Close())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
