@@ -1089,6 +1089,8 @@ freeze前完整校验，在目标目录尚未拥有依赖时物化，避免产�
 root carrier物化为`.image`;只有需要作为独立dependency保存的root/data writable layer物化为
 `.overlay`. 当前root writable top由Sandbox E payload承载,不生成第二份`.overlay`.
 
+从带有 holder 的 checkpoint 导出单盘时，发布器保护整个组，只打开指定磁盘。回放期间可以从 holder 读取冻结数据，版本提交后可读取本地版本。没有 holder 的 checkpoint 仍需本地版本。
+
 单盘导出对已发布纯块层使用相同的来源规则。`DiskV1` 保留这些层的不可变引用，并按顺序列出新物化的层；目录输出继承既有私有载体，新生成 payload 才使用 mode；输出 Bundle 只包含需要发布的层。已发布父层仍位于原位置，因此接收端仍需相应的位置和密钥。源沙箱清理前，私有 checkpoint 版本和未发布 Bundle 成员需要物化。CLI 用法，以及容量、旧式格式和层数限制所需的来源读取，见[磁盘导出与绑定](configuration_zh.md#late-binding)。
 
 <a id="checkpoint-history"></a>
