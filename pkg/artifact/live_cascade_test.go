@@ -314,6 +314,26 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopA()
+	t.Run("ordinary-offline-frozen-root", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := NewPublisher(storage, PublicationTarget{Kind: PublicationDirectory, Directory: dir}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		result, err := p.PublishFrozen(ctx, FrozenPublishSource{Reference: ref.String(), Directory: dest}, RewriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Role != RoleSandbox || strings.Contains(result.Ref, "live://") {
+			t.Fatal(result.Ref)
+		}
+		for _, raw := range result.SandboxRefs {
+			if strings.HasPrefix(raw, "live://") {
+				t.Fatal("unmaterialized parent", raw)
+			}
+		}
+	})
 	if ready, err := storage.LiveCheckpointStatus(ctx, dest, "B", planA.References()); err != nil || !ready.Localized || ready.NeedsSource {
 		t.Fatalf("localized: %+v %v", ready, err)
 	}
