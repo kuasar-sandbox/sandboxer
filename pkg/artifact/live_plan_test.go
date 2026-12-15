@@ -149,6 +149,24 @@ func TestLivePlanDeterministicSnapshotAndReadAfterPlanning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	managed, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "source", "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := managed.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cp.Report.SnapshotRef, "@runtime:runtime.bundle:digest:"+publishTestSHA) {
+		t.Fatal(cp.Report.SnapshotRef)
+	}
+	er, err := cp.SandboxReport()
+	if err != nil || er.SnapshotRef != "" || len(er.LiveRefs) != 2 {
+		t.Fatal(er, err)
+	}
+	if err = managed.Close(); err != nil {
+		t.Fatal(err)
+	}
 	firstReport, _ := json.Marshal(first.Report)
 	if err = first.Close(); err != nil {
 		t.Fatal(err)
@@ -247,6 +265,36 @@ func TestLivePlanCheckpointGenerationAndSelectedDisk(t *testing.T) {
 		return path
 	}
 	path := write()
+	managed, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "source", f.cp.CheckpointID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := managed.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = managed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	disk, report, err := cp.SelectDisk("data-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"source", "another"} {
+		selected, e := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path, DiskName: "data-a"}, id, f.cp.CheckpointID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		want, _ := json.Marshal(disk)
+		got, _ := json.Marshal(selected.Disk)
+		same := bytes.Equal(want, got) && reflect.DeepEqual(report.LiveRefs, selected.References())
+		if same != (id == "source") {
+			t.Fatalf("wrong projection for %s: %+v %+v vs %+v %+v", id, disk, report, *selected.Disk, selected.DiskReport)
+		}
+		if e = selected.Close(); e != nil {
+			t.Fatal(e)
+		}
+	}
 	plan, err := p.PlanLive(ctx, FrozenPublishSource{Reference: path, DiskName: "data-a"}, RewriteOptions{})
 	if err != nil {
 		t.Fatal(err)

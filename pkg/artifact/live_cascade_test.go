@@ -272,11 +272,11 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		loc, err := manifest.ParseLiveLocator(r.Path)
+		_, err = manifest.ParseLiveObjectID(r.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if loc.SandboxID != "B" || r.Source != "" {
+		if planB.owner.objects[raw].source.(*liveFrozenSource).identity.SandboxID != "B" || r.Source != "" {
 			t.Fatalf("C received non-B identity: %s", raw)
 		}
 	}
@@ -291,9 +291,7 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 	}
 	var layer string
 	for _, raw := range planB.References() {
-		r, _ := manifest.ParseRef(raw)
-		loc, _ := manifest.ParseLiveLocator(r.Path)
-		if strings.HasPrefix(loc.ArtifactID, "overlay/") {
+		if planB.owner.objects[raw].metadata.Role == "overlay" {
 			layer = raw
 		}
 	}

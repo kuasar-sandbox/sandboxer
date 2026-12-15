@@ -133,12 +133,10 @@ func liveInventory(groups ...[]string) ([]string, error) {
 			if r.Digest != "" {
 				constraint = r.DigestScheme + ":" + r.Digest
 			}
-			if previous := constraints[r.Path]; previous != "" && constraint != "" && previous != constraint {
+			if previous, seen := constraints[r.Path]; seen && previous != constraint {
 				return nil, errors.New("live report: conflicting constraints for the same locator")
 			}
-			if constraint != "" {
-				constraints[r.Path] = constraint
-			}
+			constraints[r.Path] = constraint
 			seen[r.Service().String()] = true
 		}
 	}
