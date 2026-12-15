@@ -447,3 +447,71 @@ func (r *checkpointHeldRead) Completed() {
 		source.Completed()
 	}
 }
+
+func TestExportDiskReadsHolderBeforeReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := newDiffCheckpointFixture(t)
+	gid, err := resource.NewClientID()
+	requireDiskIO(t, err)
+	producer, err := resource.IdentifyProcess(os.Getpid())
+	requireDiskIO(t, err)
+	cp := *f.cp
+	cp.Version, cp.Holder, cp.Generation, cp.CheckpointID = 3, gid, sandboxfile.NewFrozenGeneration(), "pending"
+	src, err := sandboxfile.BuildCheckpointSource(ctx, f.cfg, &cp)
+	requireDiskIO(t, err)
+	sink := snapshot.NewFileSink(f.dir, "pending", nil, false, nil)
+	defer sink.Close()
+	ref, path, err := sink.AbsorbSandbox(ctx, src)
+	requireDiskIO(t, err)
+	requireDiskIO(t, sink.CommitSandbox(ctx, ref, path))
+	g := checkpoint.Manifest{
+		Version: 1, ID: gid, CheckpointID: cp.CheckpointID, Generation: cp.Generation,
+		SandboxRef: ref, DirectoryIdentity: f.owner.Identity, Producer: producer,
+		Capture: memorycheckpoint.CaptureIdentity{Run: memorycheckpoint.RunIdentity{SandboxID: "sid"}},
+	}
+	for i, name := range []string{"root", "data-a", "data-b"} {
+		info := f.stores[i].Info()
+		g.Disks = append(g.Disks, checkpoint.Disk{
+			ID: checkpoint.DiskID(gid, info.DiffID), Name: name, Role: "overlay",
+			Info: info, Generation: 1, Data: checkpoint.FileIdentity{Inode: 1},
+		})
+	}
+	requireDiskIO(t, checkpoint.Commit(f.dir, g))
+	requireDiskIO(t, g.EnsureMembers(f.dir))
+	store, err := holder.NewStore(f.dir)
+	requireDiskIO(t, err)
+	st, err := NewProcessStorage(plaintextRefConfig())
+	requireDiskIO(t, err)
+	defer st.Close()
+
+	// Serve only data-a. Never start replay, so the pending version cannot
+	// become available locally and opening any other member cannot succeed.
+	d := g.Disks[1]
+	r, err := store.Read(d.ID)
+	requireDiskIO(t, err)
+	task := holder.Task{
+		Record: r, Local: st.checkpointDiskLocal(f.dir, g, d),
+		Prepare: func(ctx context.Context) (fetch.Stream, holder.Metadata, error) {
+			v, err := f.stores[1].Export(ctx, f.cp.CheckpointID)
+			return v, *r.Metadata, err
+		},
+		Save: func(context.Context, sparse.Source, holder.Record) (holder.Completion, fetch.Stream, error) {
+			return holder.Completion{}, nil, errors.New("unexpected replay")
+		},
+		Cleanup: func(holder.Record) error { return nil },
+	}
+	rt, err := holder.NewRuntime(store, gid, []holder.Task{task}, false)
+	requireDiskIO(t, err)
+	defer rt.AbortStartup()
+	requireDiskIO(t, rt.PrepareSources(ctx))
+	requireDiskIO(t, rt.PrepareListener())
+	requireDiskIO(t, rt.PublishProvider())
+	target := t.TempDir()
+	out, err := st.publishTestDisk(ctx, diskPublishInput{SourceRef: path, DiskName: d.Name,
+		Target: PublicationTarget{Kind: PublicationDirectory, Directory: target}})
+	requireDiskIO(t, err)
+	if got := readExportedDisk(t, st, out, target, nil); !bytes.Equal(got[:4096], bytes.Repeat([]byte{2}, 4096)) {
+		t.Fatal("export did not preserve the selected frozen disk")
+	}
+}
