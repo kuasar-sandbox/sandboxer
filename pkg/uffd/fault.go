@@ -723,22 +723,33 @@ func (h *Handler) processTail(task tailTask) {
 	case tailZero:
 	}
 
-	// A source read may be slow. Re-check expected state immediately before
-	// the ioctl and shrink to the still-valid prefix.
-	statePages = h.state.RunLength(task.pageIdx, length/PageSize, task.expected)
-	if statePages == 0 {
+	// Recheck after the source read. Urgent faults may have filled the
+	// beginning of an ordinary Data tail while it was in flight. Reuse the
+	// next contiguous absent range, without crossing a released page.
+	validPages := h.state.RunLength(task.pageIdx, statePages, task.expected)
+	if validPages < statePages {
 		h.stats.tailConflicts.Add(1)
+	}
+	if validPages == 0 && task.kind == tailDeferredData {
+		skip := h.state.RunLength(task.pageIdx, statePages, StateLoaded)
+		if skip == 0 || skip == statePages {
+			return
+		}
+		offset := skip * PageSize
+		task.pageIdx += skip
+		task.start += offset
+		task.dstVA += offset
+		data = data[offset:]
+		validPages = h.state.RunLength(task.pageIdx, statePages-skip, StateAbsent)
+	}
+	if validPages == 0 {
 		return
 	}
-	if validLength := statePages * PageSize; validLength < length {
-		length = validLength
-		if data != nil {
-			data = data[:length]
-		}
-		h.stats.tailConflicts.Add(1)
+	length = validPages * PageSize
+	if data != nil {
+		data = data[:length]
 	}
-
-	h.stats.tailPlanned.Add(length / PageSize)
+	h.stats.tailPlanned.Add(validPages)
 	h.executeTailIO(task, data, length)
 }
 

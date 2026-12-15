@@ -1125,6 +1125,79 @@ func TestUrgentWinsRunningTail(t *testing.T) {
 	if stats["tail_conflicts"] == 0 || stats["tail_dropped_busy"] == 0 || stats["errors"] != 0 {
 		t.Fatalf("urgent/tail race metrics = %#v", stats)
 	}
+	if stats["tail_pages_completed"] != 14 || stats["source_read_calls"] != 3 {
+		t.Fatalf("expected pages 2-15 from the original tail read, got %#v", stats)
+	}
+}
+
+func TestDeferredDataTailSkipsOnlyLoadedPrefix(t *testing.T) {
+	const pages = 8
+	for _, tt := range []struct {
+		name     string
+		loaded   uint64
+		released uint64 // zero means no REMOVE
+		want     uint64
+	}{
+		{name: "several urgent pages", loaded: 2, want: 5},
+		{name: "stop at remove", loaded: 2, released: 5, want: 2},
+		{name: "remove after prefix", loaded: 2, released: 3},
+		{name: "remove at start", released: 1},
+		{name: "fully loaded", loaded: 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := newRecordingSnapshot(pages*PageSize, sparse.Data, 0x45)
+			h := newUnitHandler(t, pages*PageSize, source)
+			ioctls := newFakeIoctls()
+			source.readHook = func(_ context.Context, off uint64, _ []byte) error {
+				if off == PageSize {
+					for page := uint64(1); page <= tt.loaded; page++ {
+						h.state.Set(page, StateLoaded)
+					}
+					if tt.released != 0 {
+						addr := unitCHVA + tt.released*PageSize
+						h.handleRemove(addr, addr+PageSize, unitFD)
+					}
+				}
+				return nil
+			}
+			ioctls.copyHook = func(_ int, dst uint64, data []byte) (int64, error) {
+				if dst != unitCHVA && &data[0] != &h.tailBuf[tt.loaded*PageSize] {
+					t.Error("tail copy did not skip the loaded bytes in the source buffer")
+				}
+				return int64(len(data)), nil
+			}
+			h.ops = ioctls.ops()
+			startUnitTail(t, h)
+			h.handleFault(faultEvent{address: unitCHVA, uffdFD: unitFD}, make([]byte, PageSize))
+			waitUnitTail(t, h)
+
+			stats := h.Stats()
+			if stats["tail_conflicts"] != 1 || stats["tail_pages_planned"] != tt.want ||
+				stats["tail_pages_completed"] != tt.want || stats["source_read_calls"] != 2 {
+				t.Fatalf("unexpected tail metrics: %#v", stats)
+			}
+			calls := ioctls.snapshot()
+			first := tt.loaded + 1
+			if tt.want == 0 {
+				if len(calls) != 1 {
+					t.Fatalf("unexpected tail copy after conflict, got %d calls", len(calls))
+				}
+			} else if len(calls) != 2 || calls[1].dst != unitCHVA+first*PageSize || calls[1].length != tt.want*PageSize {
+				t.Fatalf("expected one tail copy of %d pages starting at page %d", tt.want, first)
+			}
+			for page := uint64(1); page < pages; page++ {
+				want := StateAbsent
+				if page == tt.released {
+					want = StateReleased
+				} else if page < first+tt.want {
+					want = StateLoaded
+				}
+				if got := h.state.Get(page); got != want {
+					t.Fatalf("page %d state = %v, want %v", page, got, want)
+				}
+			}
+		})
+	}
 }
 
 func TestFaultRunBoundStopsAtCHRegion(t *testing.T) {
