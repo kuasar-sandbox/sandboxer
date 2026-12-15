@@ -117,3 +117,15 @@ func TestRunLiveFromDataDiskOnly(t *testing.T) {
 		t.Fatal("ignored nested Live disk")
 	}
 }
+
+func TestRunLivePrestartedRequiresExactCheckpointOwner(t *testing.T) {
+	for _, args := range [][]string{
+		{"--live-prestarted", "--sandbox-id", "s"},
+		{"--live-prestarted", "--enable-checkpoint"},
+		{"--live-prestarted", "--enable-checkpoint", "--sandbox-id", "s", "--live-from", "tcp:127.0.0.1:1"},
+	} {
+		if code := runCmd(args); code != 2 {
+			t.Fatalf("%v: %d", args, code)
+		}
+	}
+}

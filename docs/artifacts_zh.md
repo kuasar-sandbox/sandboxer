@@ -1452,3 +1452,7 @@ CH 延迟退出只延迟 R0 资源结束和 H0 最终额度释放，不阻塞逻
 专用启动器在 FD 3 交付已连接的数据流，在 FD 4 交付本机 Unix 控制流。`publish --live=fd:3 --live-gate-fd=4` 接收一次 PREPARE，用 READY 返回所选报告，完整收到 GO 后才开始传输。启动器随描述符读取消费 PREPARE 类型字节时设置 `KUASAR_LIVE_PREPARE_TYPE=1`。GO 前中止或断开控制流，数据连接不会发送内容。独立 FD 模式保持原行为。
 
 `LiveCheckpointStatus` 在本地核对指定的绑定。在线写入者可供读取时，接收端仍可能尚未本地化。`ctl.ReconcileLiveDisk` 无需补交描述符即可核对原运行代次和绑定请求。未决请求继续等待，确认未提交后同一尝试不能再迟到提交。
+
+模板预留空槽时，首次启动配置中还没有这块盘的 Live 引用。接收者已提前就绪的情况下，
+使用 `run --live-prestarted`，同时传入 `--enable-checkpoint` 及与接收者一致的
+`--sandbox-id`。运行时就绪后即可通过已有绑定接盘。此选项与 `--live-from` 互斥。

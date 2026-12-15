@@ -1671,3 +1671,8 @@ completed artifacts are adapted only at the ordinary read boundary.
 The dedicated launcher supplies an already connected stream on FD 3 and a local Unix control stream on FD 4. `publish --live=fd:3 --live-gate-fd=4` accepts one PREPARE, emits READY with the selected report, then waits for a complete GO. The launcher may consume the PREPARE type byte together with the descriptor and set `KUASAR_LIVE_PREPARE_TYPE=1`. Aborting or closing the control stream before GO prevents data transfer. The original standalone FD mode is unchanged.
 
 `LiveCheckpointStatus` checks the specified bindings locally. A usable writer can satisfy reads while localization is still false. `ctl.ReconcileLiveDisk` checks the original run and bind intent without sending replacement descriptors. Pending requests remain pending. A negative result fences the attempt against late delivery.
+
+For a deferred slot bind, the initial configuration can contain only an empty slot.
+Use `run --live-prestarted` with `--enable-checkpoint` and the same `--sandbox-id`
+as the receiver. This keeps the existing receiver available until the runtime
+binds the selected disk. It cannot be combined with `--live-from`.
