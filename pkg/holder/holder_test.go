@@ -55,6 +55,11 @@ func (b *testBackend) Delete(_ context.Context, id string) error {
 
 func fixture(t *testing.T) (*Store, *Service, *testBackend, Record, []byte) {
 	t.Helper()
+	return fixtureConfigured(t, nil)
+}
+
+func fixtureConfigured(t *testing.T, configure func(*testBackend)) (*Store, *Service, *testBackend, Record, []byte) {
+	t.Helper()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +83,9 @@ func fixture(t *testing.T) (*Store, *Service, *testBackend, Record, []byte) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { claim.Close() })
+	if configure != nil {
+		configure(b)
+	}
 	s, err := Listen(store, owner, b)
 	if err != nil {
 		t.Fatal(err)
@@ -159,21 +167,22 @@ func TestConcurrentReadsOneConnectionAndLocalSwitch(t *testing.T) {
 }
 
 func TestCancelledReadDrainsWithoutWritingCallerBuffer(t *testing.T) {
-	store, _, backend, r, data := fixture(t)
-	ctx := boundedContext(t)
 	entered, unblock := make(chan struct{}), make(chan struct{})
-	raw := backend.stream.(*testStream)
-	raw.read = func(ctx context.Context, b []byte, off uint64) (int, error) {
-		if off == 0 {
-			close(entered)
-			select {
-			case <-unblock:
-			case <-ctx.Done():
-				return 0, ctx.Err()
+	store, _, _, r, data := fixtureConfigured(t, func(backend *testBackend) {
+		raw := backend.stream.(*testStream)
+		raw.read = func(ctx context.Context, b []byte, off uint64) (int, error) {
+			if off == 0 {
+				close(entered)
+				select {
+				case <-unblock:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
 			}
+			return raw.Source.ReadAt(ctx, b, off)
 		}
-		return raw.Source.ReadAt(ctx, b, off)
-	}
+	})
+	ctx := boundedContext(t)
 	s, err := Open(ctx, store, r.ID, localStream(data))
 	if err != nil {
 		t.Fatal(err)
@@ -366,14 +375,15 @@ func TestRaceReadCancelSwitchAndClose(t *testing.T) {
 }
 
 func TestCanceledOpeningReaderDoesNotPinTask(t *testing.T) {
-	store, _, backend, record, data := fixture(t)
 	entered, ended := make(chan struct{}), make(chan struct{})
-	backend.open = func(ctx context.Context, _ string) (fetch.Stream, Metadata, error) {
-		close(entered)
-		<-ctx.Done()
-		close(ended)
-		return nil, Metadata{}, ctx.Err()
-	}
+	store, _, _, record, data := fixtureConfigured(t, func(backend *testBackend) {
+		backend.open = func(ctx context.Context, _ string) (fetch.Stream, Metadata, error) {
+			close(entered)
+			<-ctx.Done()
+			close(ended)
+			return nil, Metadata{}, ctx.Err()
+		}
+	})
 	ctx, cancel := context.WithCancel(boundedContext(t))
 	defer cancel()
 	result := make(chan error, 1)
