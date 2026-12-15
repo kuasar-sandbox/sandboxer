@@ -8,6 +8,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
 // A page DIFF cannot represent a legacy sub-page Hole without overwriting its
@@ -44,21 +45,30 @@ func checkpointVersionParents(ctx context.Context, parents []string, opts RunOpt
 }
 
 func checkpointMemoryPageAligned(ctx context.Context, sources ...sparse.Source) (bool, error) {
+	// A bitmap layer may scan the entire request before another layer
+	// clips the run. Start with one DIFF presence window, then use the last
+	// two advances so an isolated data page does not shrink the next hole
+	// probe to one page. Each advance contributes to at most two probes.
+	const maxProbe = diffstore.MaxPresencePages * diffstore.PageSize
 	for _, source := range sources {
-		for off := uint64(0); off < source.Size(); {
+		size := source.Size()
+		previous, last := uint64(0), uint64(maxProbe)
+		for off := uint64(0); off < size; {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			run, err := source.RunAt(off, source.Size()-off)
+			limit := min(size-off, maxProbe, previous+last)
+			run, err := source.RunAt(off, limit)
 			if err != nil {
 				return false, err
 			}
-			if run == nil || run.Offset() != off || run.End() <= off || run.End() > source.Size() {
+			if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit {
 				return false, errors.New("invalid checkpoint memory extent")
 			}
-			if off%4096 != 0 || run.End()%4096 != 0 {
+			if run.End()%diffstore.PageSize != 0 {
 				return false, nil
 			}
+			previous, last = last, run.End()-off
 			off = run.End()
 		}
 	}
