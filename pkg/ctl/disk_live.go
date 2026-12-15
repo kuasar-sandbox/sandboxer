@@ -125,7 +125,7 @@ func NewBindAttemptID() string {
 }
 
 func (r BindDiskRequest) IsLive() bool {
-	if len(r.LiveFrom) != 0 || r.AttemptID != "" || r.ExpectedRunID != "" {
+	if r.ReconcileOnly || len(r.LiveFrom) != 0 || r.AttemptID != "" || r.ExpectedRunID != "" {
 		return true
 	}
 	for _, raw := range append([]string{r.Disk.Base}, r.Disk.BaseFromRefs...) {
@@ -139,6 +139,18 @@ func (r BindDiskRequest) IsLive() bool {
 // ValidateLive validates the complete bounded transfer before any connection
 // is adopted. Each index appears exactly once; endpoint aliases remain legal.
 func (r BindDiskRequest) ValidateLive(fileCount int) error {
+	if r.ReconcileOnly {
+		if r.ExpectedRunID == "" || fileCount != 0 {
+			return fmt.Errorf("%w: reconcile needs a run and no descriptors", ErrDiskInvalid)
+		}
+		// Preserve the original intent, including the FD indexes. None of
+		// those descriptors are transferred or consumed on this request.
+		for _, source := range r.LiveFrom {
+			if source.FDIndex != nil {
+				fileCount++
+			}
+		}
+	}
 	if fileCount < 0 || fileCount > MaxBindFiles {
 		return fmt.Errorf("%w: invalid FD count", ErrDiskInvalid)
 	}
@@ -175,13 +187,24 @@ func (r BindDiskRequest) ValidateLive(fileCount int) error {
 	return err
 }
 
+// ReconcileLiveDisk checks one exact intent without supplying an upstream.
+// ErrDiskPending means it is still in progress. ErrDiskNotFound fences a
+// never-committed attempt so even a delayed original can no longer commit.
+func ReconcileLiveDisk(ctx context.Context, path string, req BindDiskRequest) error {
+	req.ReconcileOnly = true
+	if err := req.ValidateLive(0); err != nil {
+		return err
+	}
+	return BindDiskWithFiles(ctx, path, req, nil)
+}
+
 // BindDiskWithFiles borrows originals. The receiver owns its SCM_RIGHTS copies.
 // No body or descriptor is sent until the versioned Ready has been received.
 func BindDiskWithFiles(ctx context.Context, path string, req BindDiskRequest, files []*os.File) error {
 	if !req.IsLive() && len(files) == 0 {
 		return BindDisk(ctx, path, req)
 	}
-	if req.AttemptID == "" {
+	if req.AttemptID == "" && !req.ReconcileOnly {
 		req.AttemptID = NewBindAttemptID()
 	}
 	if err := req.ValidateLive(len(files)); err != nil {

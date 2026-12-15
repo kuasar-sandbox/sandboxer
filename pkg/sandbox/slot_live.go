@@ -32,7 +32,7 @@ type liveBindAttempt struct {
 }
 
 func liveBindIntent(req BindDiskRequest) (string, error) {
-	req.AttemptID, req.ExpectedRunID = "", ""
+	req.AttemptID, req.ExpectedRunID, req.ReconcileOnly = "", "", false
 	req.LiveFrom = slices.Clone(req.LiveFrom)
 	for i := range req.LiveFrom {
 		if req.LiveFrom[i].Endpoint != "" {
@@ -62,7 +62,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	if !req.IsLive() && len(files) == 0 {
 		return r.BindDisk(ctx, req)
 	}
-	if req.AttemptID == "" {
+	if req.AttemptID == "" && !req.ReconcileOnly {
 		req.AttemptID = ctl.NewBindAttemptID()
 	}
 	if err := req.ValidateLive(len(files)); err != nil {
@@ -104,6 +104,35 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	}
 	if err := h.capture.begin(); err != nil {
 		return fmt.Errorf("%w: %w", ctl.ErrDiskBusy, err)
+	}
+	if req.ReconcileOnly {
+		// Serialize the negative answer with intent registration. Without a
+		// tombstone a delayed original could commit after the caller reconnects.
+		old := r.liveBindAttempts[req.AttemptID]
+		if old == nil {
+			if r.liveBindAttempts == nil {
+				r.liveBindAttempts = map[string]*liveBindAttempt{}
+			}
+			fenced := &liveBindAttempt{intent: intent, run: runID, slot: -1, done: make(chan struct{}), err: ctl.ErrDiskNotFound}
+			close(fenced.done)
+			r.liveBindAttempts[req.AttemptID] = fenced
+			h.capture.finish(false)
+			return ctl.ErrDiskNotFound
+		}
+		if old.run != runID || old.intent != intent {
+			h.capture.finish(false)
+			return ctl.ErrDiskConflict
+		}
+		select {
+		case <-old.done:
+			if old.committed && r.diskInventory[old.slot].generation != old.committedGeneration {
+				h.capture.finish(false)
+				return ctl.ErrDiskConflict
+			}
+		default:
+			h.capture.finish(false)
+			return ctl.ErrDiskPending
+		}
 	}
 	if old := r.liveBindAttempts[req.AttemptID]; old != nil {
 		h.capture.finish(false)

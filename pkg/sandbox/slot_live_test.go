@@ -236,6 +236,11 @@ func TestLiveSlotPreparationLeavesCaptureAvailableAndMergesConcurrentSlots(t *te
 			t.Fatal(ctx.Err())
 		}
 	}
+	query := requests[0]
+	query.ReconcileOnly = true
+	if err := r.BindDisk(ctx, query); !errors.Is(err, ctl.ErrDiskPending) {
+		t.Fatalf("pending: %v", err)
+	}
 	if err := r.diskSnapshot.capture.begin(); err != nil {
 		t.Fatalf("network preparation holds capture: %v", err)
 	}
@@ -266,6 +271,23 @@ func TestLiveSlotPreparationLeavesCaptureAvailableAndMergesConcurrentSlots(t *te
 	}
 	if len(r.diskOwned) != 2 {
 		t.Fatal("ACK retry installed another writer")
+	}
+	if err := r.BindDisk(ctx, query); err != nil {
+		t.Fatalf("committed: %v", err)
+	}
+	query.ExpectedRunID = "stale"
+	if err := r.BindDisk(ctx, query); !errors.Is(err, ctl.ErrDiskConflict) {
+		t.Fatalf("stale run: %v", err)
+	}
+	query = requests[0]
+	query.AttemptID = ctl.NewBindAttemptID()
+	query.ReconcileOnly = true
+	if err := r.BindDisk(ctx, query); !errors.Is(err, ctl.ErrDiskNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	query.ReconcileOnly = false
+	if err := r.BindDisk(ctx, query); !errors.Is(err, ctl.ErrDiskNotFound) {
+		t.Fatalf("late original: %v", err)
 	}
 	bad := requests[0]
 	bad.Disk.Base = ref + "@source:T"
