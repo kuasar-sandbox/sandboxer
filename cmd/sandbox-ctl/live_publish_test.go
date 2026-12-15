@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
@@ -103,4 +104,16 @@ func TestLivePublishReadyFailureReleasesSocketAndPins(t *testing.T) {
 		t.Fatal("source pin leaked", err)
 	}
 	file.Close()
+}
+
+func TestRunLiveFromDataDiskOnly(t *testing.T) {
+	cfg := &config.SandboxConfig{}
+	cfg.Boot.Disks = []config.DiskConfig{{Disk: &config.DiskV1{Base: "file://disk.img"}}}
+	if needsRunLive(cfg, "file://root.img") {
+		t.Fatal("ordinary IMG should not need a Live owner")
+	}
+	cfg.Boot.Disks[0].Disk.BaseFromRefs = []string{"live://disk"}
+	if !needsRunLive(cfg, "file://root.img") {
+		t.Fatal("ignored nested Live disk")
+	}
 }

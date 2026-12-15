@@ -187,7 +187,12 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 		}
 		o.record = liveOwnerRecord{Version: 2, KeyID: liveKeyID(key), Aliases: map[string]string{}, Bindings: map[string]*liveBinding{}, Entries: map[string]*liveEntryRecord{}}
 	}
-	for _, input := range opts.Inputs {
+	// Preflight all descriptors and bindings above. Independent connected
+	// sources must not spend their handshake budget waiting for another
+	// source's OPEN. Each has one holder and one fixed inventory.
+	var launches sync.WaitGroup
+	failures := make([]error, len(opts.Inputs))
+	for i, input := range opts.Inputs {
 		var refs []string
 		for _, raw := range opts.Refs {
 			ref, _ := manifest.ParseRef(raw)
@@ -195,10 +200,17 @@ func (s *ProcessStorage) NewLiveOwner(ctx context.Context, opts LiveOptions) (_ 
 				refs = append(refs, raw)
 			}
 		}
-		if len(refs) != 0 {
-			if err = o.launch(ctx, input, refs, opts.Files); err != nil {
-				return nil, err
-			}
+		if len(refs) > 0 {
+			launches.Go(func() { failures[i] = o.launch(ctx, input, refs, opts.Files) })
+		}
+	}
+	launches.Wait()
+	if err = errors.Join(failures...); err != nil {
+		return nil, err
+	}
+	if len(opts.Inputs) > 1 {
+		if err = o.refresh(); err != nil {
+			return nil, err
 		}
 	}
 	return o, nil

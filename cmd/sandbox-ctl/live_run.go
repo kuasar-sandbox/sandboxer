@@ -8,9 +8,19 @@ import (
 	"strings"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandbox"
 )
+
+func needsRunLive(cfg *config.SandboxConfig, roots ...string) bool {
+	for _, raw := range artifact.KnownLiveRefs(cfg, roots...) {
+		if strings.HasPrefix(raw, "live://") {
+			return true
+		}
+	}
+	return false
+}
 
 type liveInputFlags []live.Input
 
