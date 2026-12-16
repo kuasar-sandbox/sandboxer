@@ -313,14 +313,34 @@ type liveFrozenSource struct {
 	sparse.Source
 	identity liveIdentity
 	lease    *liveFilePin
-	mu       sync.Mutex
+	initGate sync.Once
+	gate     chan struct{}
 }
+
+// Registrations share a frozen source. A cancelled request must be able to
+// leave even while another registration is blocked in a Holder lookup.
+func (s *liveFrozenSource) enter(ctx context.Context) error {
+	s.initGate.Do(func() { s.gate = make(chan struct{}, 1) })
+	select {
+	case s.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.leave()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (s *liveFrozenSource) leave() { <-s.gate }
 
 func (*liveFrozenSource) Close() error                 { return nil }
 func (s *liveFrozenSource) LiveIdentity() liveIdentity { return s.identity }
 func (s *liveFrozenSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.enter(ctx); err != nil {
+		return 0, err
+	}
+	defer s.leave()
 	if err := s.lease.check(); err != nil {
 		return 0, err
 	}
@@ -332,12 +352,17 @@ func (s *liveFrozenSource) ReadAt(ctx context.Context, b []byte, off uint64) (in
 	return n, err
 }
 func (s *liveFrozenSource) RunAt(off, limit uint64) (sparse.Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.RunAtContext(context.Background(), off, limit)
+}
+func (s *liveFrozenSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := s.enter(ctx); err != nil {
+		return nil, err
+	}
+	defer s.leave()
 	if err := s.lease.check(); err != nil {
 		return nil, err
 	}
-	r, err := s.Source.RunAt(off, limit)
+	r, err := carrier.RunAtContext(ctx, s.Source, off, limit)
 	if err != nil {
 		return nil, err
 	}

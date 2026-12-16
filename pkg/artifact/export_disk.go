@@ -384,7 +384,7 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 			streams[i] = layer.Stream
 		}
 		// The joined stream owns its children and retains hole/zero semantics.
-		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: layers[0].size, live: identity}}
+		layers = []savedDiskLayer{{Stream: publicationLayers(streams, p.live != nil), size: layers[0].size, live: identity}}
 	}
 	return layers, nil
 }

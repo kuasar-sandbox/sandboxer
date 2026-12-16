@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"golang.org/x/net/http2"
 )
 
@@ -215,7 +216,10 @@ func (s *serverStream) sendLayout() {
 			binary.BigEndian.PutUint64(b[:8], start)
 			var count uint16
 			for count < MaxRuns && offset < s.artifact.Metadata.Size {
-				run, err := s.artifact.Source.RunAt(offset, s.artifact.Metadata.Size-offset)
+				run, err := carrier.RunAtContext(s.ctx, s.artifact.Source, offset, s.artifact.Metadata.Size-offset)
+				if s.ctx.Err() != nil {
+					return errorFrame(0, "CANCELLED")
+				}
 				if err != nil || run == nil || run.Offset() != offset || run.End() <= offset || run.End() > s.artifact.Metadata.Size || run.Kind() > sparse.Data {
 					return errorFrame(0, "INTEGRITY")
 				}
@@ -307,7 +311,10 @@ func (s *serverStream) read(ctx context.Context, id uint64, r readRequest) {
 		if r.length == 0 || r.length > MaxRead || r.offset >= s.artifact.Metadata.Size || uint64(r.length) > s.artifact.Metadata.Size-r.offset {
 			return errorFrame(id, "RANGE")
 		}
-		run, err := s.artifact.Source.RunAt(r.offset, uint64(r.length))
+		run, err := carrier.RunAtContext(ctx, s.artifact.Source, r.offset, uint64(r.length))
+		if ctx.Err() != nil {
+			return errorFrame(id, "CANCELLED")
+		}
 		if err != nil || run == nil {
 			return errorFrame(id, "IO")
 		}

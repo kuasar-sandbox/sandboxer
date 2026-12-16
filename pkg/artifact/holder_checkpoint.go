@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
@@ -50,7 +51,7 @@ type checkpointDiskStream struct {
 }
 
 func (s *checkpointDiskStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
-	return checkpointLayout(ctx, s.Source, off, limit)
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
 }
 
 func (s *checkpointDiskStream) Close() error { s.once.Do(func() { s.err = s.close() }); return s.err }
