@@ -315,3 +315,42 @@ func TestInvalidLocalLayoutCannotPublishCompletion(t *testing.T) {
 		t.Fatalf("published invalid output: %+v", record)
 	}
 }
+
+type coverageOnlyDisk struct {
+	fetch.Stream
+	p byte
+}
+
+func (d *coverageOnlyDisk) PresenceBitmap(context.Context) ([]byte, error) {
+	return []byte{d.p}, nil
+}
+func (*coverageOnlyDisk) RunAt(uint64, uint64) (sparse.Run, error) {
+	return nil, errors.New("disk lookup during startup or handoff")
+}
+
+func TestDiskHandoffKeepsOriginalCoverage(t *testing.T) {
+	ctx := context.Background()
+	origin := Origin{Kind: "disk"}
+	raw, err := localStream(make([]byte, 2*diskPageSize))(ctx, Record{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := &coverageOnlyDisk{Stream: raw, p: 1}
+	stable, err := newHolderStream(ctx, origin, disk.Size(), disk.Size(), disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stable.Close()
+	if err = equalHolderLayout(ctx, origin, stable, disk); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a nested switch. The new view must still be compared to
+	// captured evidence even when both readers now return the same bitmap.
+	disk.p = 2
+	if err = equalHolderLayout(ctx, origin, stable, disk); !errors.Is(err, ErrConflict) {
+		t.Fatalf("coverage mismatch: %v", err)
+	}
+	if err = equalHolderLayout(ctx, origin, stable, raw); !errors.Is(err, ErrConflict) {
+		t.Fatalf("missing coverage: %v", err)
+	}
+}

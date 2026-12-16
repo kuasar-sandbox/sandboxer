@@ -2,6 +2,7 @@ package diffstore
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
@@ -107,11 +108,20 @@ func (d *checkpointDiff) discard(ctx context.Context, off, n int64) error {
 	return d.store.Discard(ctx, off, n)
 }
 func (d *checkpointDiff) scanDirtyBlocks() ([]uint64, error) {
-	bitmap := make([]uint64, (d.logicalSize/cowBlockSize+63)/64)
 	p, err := d.store.PresenceBitmap(context.Background())
 	if err != nil {
 		return nil, err
 	}
+	return frontendBitmap(p, d.logicalSize)
+}
+
+// The writable frontend must never alias its frozen predecessor.
+func frontendBitmap(p []byte, size int64) ([]uint64, error) {
+	pages := size / cowBlockSize
+	if int64(len(p)) != (pages+7)/8 || pages%8 != 0 && p[len(p)-1]>>(pages%8) != 0 {
+		return nil, errors.New("diffstore: invalid logical presence bitmap")
+	}
+	bitmap := make([]uint64, (pages+63)/64)
 	for i, v := range p {
 		bitmap[i/8] |= uint64(v) << (8 * (i % 8))
 	}

@@ -90,3 +90,73 @@ func TestSwitchLocalDoesNotWaitForOldReadAndOldRunUsesNewReader(t *testing.T) {
 		t.Fatal("local reader leaked")
 	}
 }
+
+type pendingDiskRun struct {
+	*switchingTestBackend
+	started, resume chan struct{}
+}
+
+func (d *pendingDiskRun) RunAt(off, limit uint64) (sparse.Run, error) {
+	close(d.started)
+	<-d.resume
+	return d.Source.RunAt(off, limit)
+}
+
+// TestRaceDiskRunSwitch exercises backend retirement while RunAt holds an I/O
+// reference, followed by a read through that run after the original disk closed.
+func TestRaceDiskRunSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	oldSource, _ := sparse.NewSource(bytes.NewReader(bytes.Repeat([]byte("a"), 4096)), 4096, nil)
+	nextSource, _ := sparse.NewSource(bytes.NewReader(bytes.Repeat([]byte("b"), 4096)), 4096, nil)
+	old := &pendingDiskRun{switchingTestBackend: &switchingTestBackend{Source: oldSource, closed: make(chan struct{})}, started: make(chan struct{}), resume: make(chan struct{})}
+	next := &switchingTestBackend{Source: nextSource, closed: make(chan struct{})}
+	coverage := []byte{1}
+	disk, err := NewSwitchingDisk(old, coverage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	unblock := sync.OnceFunc(func() { close(old.resume) })
+	defer unblock()
+	coverage[0] = 0
+	var run sparse.Run
+	done := make(chan error, 1)
+	go func() { var err error; run, err = disk.RunAt(10, 3); done <- err }()
+	select {
+	case <-old.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err = disk.SwitchLocal(next); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-old.closed:
+		t.Fatal("retired a busy disk")
+	default:
+	}
+	unblock()
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	disk.WaitRemoteDrained()
+	select {
+	case <-old.closed:
+	default:
+		t.Fatal("previous disk still held")
+	}
+	p, err := disk.PresenceBitmap(ctx)
+	if err != nil || !bytes.Equal(p, []byte{1}) {
+		t.Fatalf("lost frozen coverage %x: %v", p, err)
+	}
+	dst := make([]byte, 3)
+	if _, err = run.ReadAt(ctx, dst, 0); err != nil || string(dst) != "bbb" {
+		t.Fatalf("retained run read %q: %v", dst, err)
+	}
+}

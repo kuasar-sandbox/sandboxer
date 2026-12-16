@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
 )
 
 var ErrOwnershipPending = errors.New("diffstore: checkpoint disk ownership pending")
@@ -214,24 +215,43 @@ func (d *followingDiff) cleanupWriteFailure(p []pageWrite) error {
 	return d.active.cleanupWriteFailure(p)
 }
 func (d *followingDiff) scanDirtyBlocks() ([]uint64, error) {
-	result := make([]uint64, (d.spec.Size/cowBlockSize+63)/64)
-	for off := uint64(0); off < uint64(d.spec.Size); {
-		r, err := d.spec.Upper.RunAt(off, uint64(d.spec.Size)-off)
+	if src, ok := d.spec.Upper.(interface {
+		PresenceBitmap(context.Context) ([]byte, error)
+	}); ok {
+		p, err := src.PresenceBitmap(context.Background())
 		if err != nil {
 			return nil, err
 		}
-		if (r.End()-r.Offset()) == 0 || r.Offset() != off || (r.End()-r.Offset())%uint64(cowBlockSize) != 0 || (r.End()-r.Offset()) > uint64(d.spec.Size)-off {
-			return nil, errors.New("diffstore: invalid frozen Upper layout")
+		if p != nil {
+			return frontendBitmap(p, d.spec.Size)
+		}
+	}
+	// Compatibility path for providers with a complete sparse layout only.
+	result := make([]uint64, (d.spec.Size/cowBlockSize+63)/64)
+	for off := uint64(0); off < uint64(d.spec.Size); {
+		r, err := d.upperRun(context.Background(), off, uint64(d.spec.Size)-off)
+		if err != nil {
+			return nil, err
 		}
 		if r.Kind() != sparse.Hole {
-			for b := off / uint64(cowBlockSize); b < (off+(r.End()-r.Offset()))/uint64(cowBlockSize); b++ {
-				result[b/64] |= 1 << (b % 64)
-			}
+			setBitmapRange(result, off/cowBlockSize, r.End()/cowBlockSize)
 		}
-		off += (r.End() - r.Offset())
+		off = r.End()
 	}
 	return result, nil
 }
+
+func (d *followingDiff) upperRun(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	r, err := versioned.RunAtContext(ctx, d.spec.Upper, off, limit)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.Offset() != off || r.End() <= off || r.End()%cowBlockSize != 0 || r.End()-off > limit || r.Kind() > sparse.Data {
+		return nil, errors.New("diffstore: invalid frozen Upper layout")
+	}
+	return r, nil
+}
+
 func (d *followingDiff) payloadPresence(ctx context.Context, start uint64, dst []bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -247,12 +267,18 @@ func (d *followingDiff) payloadPresence(ctx context.Context, start uint64, dst [
 	if start > uint64(d.spec.Size/cowBlockSize) || uint64(len(dst)) > uint64(d.spec.Size/cowBlockSize)-start {
 		return io.EOF
 	}
-	for i := range dst {
-		r, err := d.spec.Upper.RunAt((start+uint64(i))*uint64(cowBlockSize), uint64(cowBlockSize))
+	for len(dst) > 0 {
+		off := start * cowBlockSize
+		r, err := d.upperRun(ctx, off, uint64(min(len(dst), MaxPresencePages))*cowBlockSize)
 		if err != nil {
 			return err
 		}
-		dst[i] = r.Kind() == sparse.Data
+		count := (r.End() - off) / cowBlockSize
+		for i := range dst[:count] {
+			dst[i] = r.Kind() == sparse.Data
+		}
+		start += count
+		dst = dst[count:]
 	}
 	return nil
 }

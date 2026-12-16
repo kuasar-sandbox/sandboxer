@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
 )
 
 // Disk provides a COW (copy-on-write) read-write block view on top
@@ -580,7 +581,7 @@ func (c *Disk) materializeContents(ctx context.Context, template TemplateSource)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		run, err := template.RunAt(offset, template.Size()-offset)
+		run, err := versioned.RunAtContext(ctx, template, offset, template.Size()-offset)
 		if err != nil {
 			return err
 		}

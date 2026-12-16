@@ -30,6 +30,14 @@ committed identity remains visible if member creation is interrupted. Normal
 opens can repair missing disk completion after the writer exits, but only from
 the exact named version and generation.
 
+At startup the Holder combines the committed presence bitmap with the sealed
+Data and Zero entries. Both kinds mask the parent. Local readers open with this
+bitmap and query the index for exact runs on demand. An unread index error may
+therefore surface at first access or export. The Holder verifies coverage after
+replay and against the pinned named version before switching readers. Older
+local peers can still exchange the full run list. The registration deadline
+and the cross-host Live protocol are unchanged.
+
 A same-sandbox successor protects the group and claims an exact RunID and token.
 Before takeover, selection and filesystem preflight use the frozen view. Reads
 and partial writes resolve private cache, frozen Upper, then Base. Writes and

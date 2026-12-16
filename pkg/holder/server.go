@@ -96,7 +96,8 @@ func (s *Service) serve(conn *net.UnixConn) {
 	if err != nil {
 		return
 	}
-	if m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
+	disk := m.Type == "open-disk"
+	if !disk && m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
@@ -146,6 +147,10 @@ func (s *Service) serve(conn *net.UnixConn) {
 		return
 	}
 	defer guard.Close()
+	if disk && r.Origin.Kind != "disk" {
+		_ = writeFrame(conn, message{Type: "error", Code: "CONFLICT"}, nil)
+		return
+	}
 	if r.Complete {
 		_ = writeFrame(conn, message{Type: "source", Provider: r.Provider, Metadata: r.Metadata}, nil)
 		return
@@ -191,15 +196,34 @@ func (s *Service) serve(conn *net.UnixConn) {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
+	var presence []byte
+	if disk {
+		presence, err = diskPresence(ctx, source)
+		if err == nil && presence == nil {
+			err = ErrProtocol
+		}
+		if err != nil {
+			_ = writeFrame(conn, message{Type: "error", Code: errorCode(err)}, nil)
+			return
+		}
+	}
 	var sendMu sync.Mutex
 	send := func(m message, b []byte) error { sendMu.Lock(); defer sendMu.Unlock(); return writeFrame(conn, m, b) }
 	if err = send(message{Type: "source", Provider: &s.provider, Metadata: &metadata}, nil); err != nil {
 		return
 	}
-	if err = encodeLayouts(source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
+	if disk {
+		for start := uint64(0); start < uint64(len(presence)); {
+			b := presence[start:min(start+MaxRead, uint64(len(presence)))]
+			if err = send(message{Type: "presence", Offset: &start, Bytes: uint32(len(b))}, b); err != nil {
+				return
+			}
+			start += uint64(len(b))
+		}
+	} else if err = encodeLayouts(ctx, source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
 		return
 	}
-	// Initial layout is complete before a notification can obtain the writer.
+	// Send the entire initial bitmap or layout before any change notification.
 	var workers sync.WaitGroup
 	workers.Add(1)
 	go func() {
@@ -229,7 +253,8 @@ func (s *Service) serve(conn *net.UnixConn) {
 		case <-ctx.Done():
 			return
 		}
-		if m.Type != "read" || m.ID == nil || m.Offset == nil {
+		query := disk && m.Type == "get-layout"
+		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil {
 			_ = send(message{Type: "error", Code: "PROTOCOL"}, nil)
 			return
 		}
@@ -257,10 +282,24 @@ func (s *Service) serve(conn *net.UnixConn) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			body := make([]byte, length)
-			n, err := source.ReadAt(ctx, body, off)
-			if err == nil && n != len(body) {
-				err = io.ErrUnexpectedEOF
+			var body []byte
+			var err error
+			reply := "data"
+			if query {
+				reply = "disk-layout"
+				end := off + uint64(length)
+				var next uint64
+				body, next, err = encodeLayoutRange(ctx, source, off, end, true)
+				if err == nil && next != end {
+					err = ErrProtocol
+				}
+			} else {
+				body = make([]byte, length)
+				var n int
+				n, err = source.ReadAt(ctx, body, off)
+				if err == nil && n != len(body) {
+					err = io.ErrUnexpectedEOF
+				}
 			}
 			// Never hold the frame writer while performing source I/O. Keep
 			// admission serialized with reply completion: the peer may receive
@@ -269,7 +308,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 			if err != nil {
 				err = send(message{Type: "error", ID: &id, Code: errorCode(err)}, nil)
 			} else {
-				err = send(message{Type: "data", ID: &id, Bytes: length}, body)
+				err = send(message{Type: reply, ID: &id, Bytes: uint32(len(body))}, body)
 			}
 			delete(requests, id)
 			requestsMu.Unlock()

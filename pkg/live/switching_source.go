@@ -1,6 +1,7 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 type SwitchingSource struct {
 	metadata     Metadata
 	layout       []layoutRun
+	presence     []byte // Frozen disk coverage, independent of the current reader.
 	mu           sync.Mutex
 	active       *sourceBackend
 	refs         int
@@ -52,8 +54,33 @@ func NewSwitchingStream(size, payload uint64, stream fetch.Stream) (*SwitchingSo
 	return newSwitchingSource(Metadata{Size: size, PayloadSize: payload}, stream)
 }
 
+func switchingBackend(metadata Metadata, stream fetch.Stream) *SwitchingSource {
+	return &SwitchingSource{metadata: metadata, active: &sourceBackend{stream: stream, drained: make(chan struct{})}, refs: 1, closedSignal: make(chan struct{})}
+}
+
+// NewSwitchingDisk pins the immutable coverage of a local checkpoint disk.
+// The caller verifies disk identity and coverage before each SwitchLocal.
+// Data and explicit Zero are distinguished only when a run is requested.
+func NewSwitchingDisk(stream fetch.Stream, presence []byte) (*SwitchingSource, error) {
+	if stream == nil || len(presence) == 0 || stream.Size()%4096 != 0 || uint64(len(presence)) != (stream.Size()/4096+7)/8 {
+		return nil, ErrProtocol
+	}
+	s := switchingBackend(Metadata{Size: stream.Size(), PayloadSize: stream.Size()}, stream)
+	s.presence = bytes.Clone(presence)
+	return s, nil
+}
+
+// PresenceBitmap returns a private copy. A nil bitmap means that this stream
+// carries an ordinary verified run list instead of checkpoint disk coverage.
+func (s *SwitchingSource) PresenceBitmap(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(s.presence), nil
+}
+
 func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSource, error) {
-	s := &SwitchingSource{metadata: metadata, active: &sourceBackend{stream: stream, drained: make(chan struct{})}, refs: 1, closedSignal: make(chan struct{})}
+	s := switchingBackend(metadata, stream)
 	if remote, ok := stream.(interface {
 		Metadata() Metadata
 		verifiedLayout() []layoutRun
@@ -91,30 +118,71 @@ func (s *SwitchingSource) ReadAt(ctx context.Context, b []byte, off uint64) (int
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return 0, io.ErrClosedPipe
+	backend, err := s.acquireBackend()
+	if err != nil {
+		return 0, err
 	}
-	backend := s.active
-	backend.users++
-	s.mu.Unlock()
-	n, err := backend.stream.ReadAt(ctx, b, off)
+	defer s.releaseBackend(backend)
+	return backend.stream.ReadAt(ctx, b, off)
+}
+
+func (s *SwitchingSource) acquireBackend() (*sourceBackend, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, io.ErrClosedPipe
+	}
+	s.active.users++
+	return s.active, nil
+}
+
+func (s *SwitchingSource) releaseBackend(backend *sourceBackend) {
 	s.mu.Lock()
 	backend.users--
 	if backend.retired && backend.users == 0 {
 		close(backend.drained)
 	}
 	s.mu.Unlock()
-	return n, err
 }
 
 func (s *SwitchingSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), off, limit)
+}
+
+// RunAtContext allows a following disk to cancel a pending layout RPC.
+func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if off >= s.Size() {
 		return nil, io.EOF
 	}
 	if limit == 0 {
 		return nil, errors.New("live: zero run limit")
+	}
+	if s.presence != nil {
+		backend, err := s.acquireBackend()
+		if err != nil {
+			return nil, err
+		}
+		defer s.releaseBackend(backend)
+		limit = min(limit, s.Size()-off)
+		var run sparse.Run
+		if source, ok := backend.stream.(interface {
+			RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+		}); ok {
+			run, err = source.RunAtContext(ctx, off, limit)
+		} else {
+			run, err = backend.stream.RunAt(off, limit)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit || run.Kind() > sparse.Data {
+			return nil, ErrProtocol
+		}
+		// Never let a run keep the old writer or RPC stream after this call.
+		return switchingRun{s, off, run.End(), run.Kind()}, nil
 	}
 	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > off })
 	if i == len(s.layout) {

@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/presence"
 	"golang.org/x/sys/unix"
 )
 
@@ -219,20 +220,54 @@ func (p *FrozenPages) Replay(ctx context.Context, store *Store) error {
 	return nil
 }
 
+// FrozenUpper owns the capture's logical coverage independently of replay.
+// A set bit covers the lower layer with either Data or explicit Zero.
+type FrozenUpper interface {
+	sparse.Source
+	RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+	PresenceBitmap(context.Context) ([]byte, error)
+}
+
 func (p *FrozenPages) Upper(store *Store) (sparse.Source, error) {
+	return p.FrozenUpper(store)
+}
+
+// FrozenUpper also exposes the independent coverage captured before replay.
+func (p *FrozenPages) FrozenUpper(store *Store) (FrozenUpper, error) {
 	if uint64(store.Size()) != p.size {
 		return nil, fmt.Errorf("diffstore: frozen Upper capacity mismatch")
 	}
-	return &frozenUpper{pack: p, store: store}, nil
+	bitmap, err := store.PresenceBitmap(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	for _, page := range p.pages {
+		presence.Set(bitmap, page.block)
+	}
+	return &frozenUpper{pack: p, store: store, bitmap: bitmap}, nil
 }
 
 type frozenUpper struct {
-	pack  *FrozenPages
-	store *Store
+	pack   *FrozenPages
+	store  *Store
+	bitmap []byte
 }
 
 func (s *frozenUpper) Size() uint64 { return s.pack.size }
+func (s *frozenUpper) PresenceBitmap(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), s.bitmap...), nil
+}
 func (s *frozenUpper) RunAt(off, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), off, limit)
+}
+
+func (s *frozenUpper) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if off >= s.Size() {
 		return nil, io.EOF
 	}
@@ -240,40 +275,48 @@ func (s *frozenUpper) RunAt(off, limit uint64) (sparse.Run, error) {
 		return nil, fmt.Errorf("diffstore: empty frozen range")
 	}
 	end := off + min(limit, s.Size()-off)
-	first := off / 4096
-	end = min(end, (first+MaxPresencePages)*4096)
-	n := (end+4095)/4096 - first
-	var presence, payload [MaxPresencePages]bool
-	if err := s.store.Presence(context.Background(), first, presence[:n]); err != nil {
-		return nil, err
+	first := off / PageSize
+	if !presence.Has(s.bitmap, first) {
+		stop := presence.End(s.bitmap, first, (end+PageSize-1)/PageSize)
+		return frozenUpperRun{s, off, min(end, stop*PageSize), sparse.Hole}, nil
 	}
-	if err := s.store.PayloadPresence(context.Background(), first, payload[:n]); err != nil {
-		return nil, err
-	}
-	kind := func(block uint64) sparse.RunKind {
-		i := sort.Search(len(s.pack.pages), func(i int) bool { return s.pack.pages[i].block >= block })
-		if i < len(s.pack.pages) && s.pack.pages[i].block == block {
-			if s.pack.pages[i].offset == math.MaxUint64 {
-				return sparse.Zero
+	stop := presence.End(s.bitmap, first, min(first+MaxPresencePages, (end+PageSize-1)/PageSize))
+	// Dirty entries are authoritative throughout replay. Avoid touching even
+	// the old payload mapping for an overwritten or discarded page.
+	pages := s.pack.pages
+	i := sort.Search(len(pages), func(i int) bool { return pages[i].block >= first })
+	kind := sparse.Data
+	if i < len(pages) && pages[i].block == first {
+		zero := pages[i].offset == math.MaxUint64
+		if zero {
+			kind = sparse.Zero
+		}
+		block := first + 1
+		for _, next := range pages[i+1:] {
+			if block == stop || next.block != block || (next.offset == math.MaxUint64) != zero {
+				break
 			}
-			return sparse.Data
+			block++
 		}
-		if !presence[block-first] {
-			return sparse.Hole
-		}
-		if payload[block-first] {
-			return sparse.Data
-		}
-		return sparse.Zero
+		return frozenUpperRun{s, off, min(end, block*PageSize), kind}, nil
 	}
-	k := kind(first)
-	for b := first + 1; b < first+n; b++ {
-		if kind(b) != k {
-			end = b * 4096
+	if i < len(pages) {
+		stop = min(stop, pages[i].block)
+	}
+	var payload [MaxPresencePages]bool
+	if err := s.store.PayloadPresence(ctx, first, payload[:stop-first]); err != nil {
+		return nil, err
+	}
+	if !payload[0] {
+		kind = sparse.Zero
+	}
+	for b := first + 1; b < stop; b++ {
+		if payload[b-first] != payload[0] {
+			stop = b
 			break
 		}
 	}
-	return frozenUpperRun{s, off, end, k}, nil
+	return frozenUpperRun{s, off, min(end, stop*PageSize), kind}, nil
 }
 func (s *frozenUpper) ReadAt(ctx context.Context, p []byte, off uint64) (int, error) {
 	if off > s.Size() {
