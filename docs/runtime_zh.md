@@ -709,6 +709,11 @@ ready 行前离开 R0 的 systemd 清理范围，不接收 R0 的 token。Split 
 覆盖子进程；Split 后，持久 H0 账户在范围分离或启动失败期间保留固定额度。对象已经
 完成时，关闭继承 FD，不注册待转移账户，也不要求 Split。
 
+受管 Holder 在注册前构建冻结磁盘布局。每次上报新校验的逻辑区间时，Runtime
+都会重置 `holder_pending` 的 30 秒空闲计时。若连续 30 秒没有收到进度，且控制器
+仍返回 `holder_pending`，Runtime 会结束该子进程并保留冻结源重试。仅凭传输
+错误不能中止子进程。Split 成功后不再适用此超时。
+
 逻辑退役停止旧执行、封存 usage，并释放普通磁盘、网络及 RunDir 所有权。原 Runtime
 独立等待 VMM 实际退出，解除自己的私有 backing 映射并释放自身 CID。成功接管后不等待
 Holder 本地化。若 H0 在接管前退出且 Split 已提交，R0 先在既有额度覆盖下本地化保留来源；

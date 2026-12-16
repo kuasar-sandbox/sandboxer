@@ -39,20 +39,26 @@ func NewSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 	if stream == nil || metadata.Validate() != nil || stream.Size() != metadata.Size {
 		return nil, errors.New("live: invalid switching source")
 	}
-	return newSwitchingSource(metadata, stream)
+	return newSwitchingSource(metadata, stream, nil)
 }
 
 // NewSwitchingStream shares the same backend lifetime and immutable layout
 // machinery with local content providers that do not have a Live reference.
 // Their caller validates the content identity before constructing this stream.
 func NewSwitchingStream(size, payload uint64, stream fetch.Stream) (*SwitchingSource, error) {
+	return NewSwitchingStreamWithProgress(size, payload, stream, nil)
+}
+
+// NewSwitchingStreamWithProgress reports the logical length of each validated
+// run during construction only. Reads and backend switches never report progress.
+func NewSwitchingStreamWithProgress(size, payload uint64, stream fetch.Stream, advance func(uint64)) (*SwitchingSource, error) {
 	if stream == nil || payload > size || stream.Size() != size {
 		return nil, errors.New("live: invalid switching stream")
 	}
-	return newSwitchingSource(Metadata{Size: size, PayloadSize: payload}, stream)
+	return newSwitchingSource(Metadata{Size: size, PayloadSize: payload}, stream, advance)
 }
 
-func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSource, error) {
+func newSwitchingSource(metadata Metadata, stream fetch.Stream, advance func(uint64)) (*SwitchingSource, error) {
 	s := &SwitchingSource{metadata: metadata, active: &sourceBackend{stream: stream, drained: make(chan struct{})}, refs: 1, closedSignal: make(chan struct{})}
 	if remote, ok := stream.(interface {
 		Metadata() Metadata
@@ -74,6 +80,9 @@ func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 				return nil, ErrProtocol
 			}
 			s.layout = append(s.layout, layoutRun{start: off, end: run.End(), kind: run.Kind()})
+			if advance != nil {
+				advance(run.End() - off)
+			}
 			off = run.End()
 		}
 	}

@@ -160,7 +160,10 @@ func holderCmd(args []string) int {
 		}
 		inputs.Memory = file
 		var cleanup func() error
+		advance, finishScan := holder.InheritedScanReporter()
+		inputs.ScanProgress = advance
 		tasks, cleanup, err = storage.HolderCheckpointTasks(ctx, directory, group.ID, owner, *mode, inputs)
+		finishScan()
 		if err != nil {
 			return fail(1, err)
 		}

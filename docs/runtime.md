@@ -827,6 +827,13 @@ H0 account retains its fixed charge through separation and startup failures.
 An already complete object closes the inherited FD without registering a pending
 account or requiring Split.
 
+Before registering, a managed Holder builds the frozen disk layout. Each
+advance through verified logical ranges refreshes the Runtime's 30-second
+idle timeout for `holder_pending`. If no progress is reported for 30 seconds
+and the controller still reports `holder_pending`, the Runtime stops that
+child and retries with the frozen source. A transport error alone cannot
+authorize an abort. This timeout does not apply after Split.
+
 Logical retirement fences execution, seals usage, and releases ordinary disk,
 network and RunDir ownership. The original Runtime independently joins actual
 VMM exit, unmaps its private backing and releases its own CID. After successful

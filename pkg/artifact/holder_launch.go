@@ -95,6 +95,12 @@ func (s *ProcessStorage) holderStorageConfig() (config.ManifestConfig, error) {
 // anonymous file, keeping resolved keys out of argv, logs and the filesystem.
 // The caller retains original input FDs; only the child inherits its copies.
 func (s *ProcessStorage) StartHolder(executable string, args []string, files []*os.File, stderr io.Writer) (*holder.Process, error) {
+	return s.StartHolderWithScanProgress(executable, args, files, stderr, nil)
+}
+
+// StartHolderWithScanProgress passes an optional per-child eventfd after all
+// numbered inputs. The caller owns progress for the registration attempt.
+func (s *ProcessStorage) StartHolderWithScanProgress(executable string, args []string, files []*os.File, stderr io.Writer, progress *os.File) (*holder.Process, error) {
 	cfg, err := s.holderStorageConfig()
 	if err != nil {
 		return nil, err
@@ -122,9 +128,14 @@ func (s *ProcessStorage) StartHolder(executable string, args []string, files []*
 	args = append(append([]string(nil), args...), "--manifest-config", fmt.Sprintf("/proc/self/fd/%d", 3+len(files)))
 	var env []string
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "MANIFEST_KEY=") {
+		if !strings.HasPrefix(entry, "MANIFEST_KEY=") && !strings.HasPrefix(entry, holder.ScanProgressEnv+"=") {
 			env = append(env, entry)
 		}
 	}
-	return holder.Start(holder.Launch{Executable: executable, Args: args, Files: append(append([]*os.File(nil), files...), file), Env: env, Stderr: stderr})
+	inherited := append(append([]*os.File(nil), files...), file)
+	if progress != nil {
+		env = append(env, fmt.Sprintf("%s=%d", holder.ScanProgressEnv, 3+len(inherited)))
+		inherited = append(inherited, progress)
+	}
+	return holder.Start(holder.Launch{Executable: executable, Args: args, Files: inherited, Env: env, Stderr: stderr})
 }

@@ -23,6 +23,8 @@ type CheckpointInputs struct {
 	Directory *os.File
 	Disks     map[string]CheckpointDiskFiles
 	Memory    *os.File
+	// ScanProgress receives validated logical byte deltas before registration.
+	ScanProgress func(uint64)
 }
 
 type checkpointInputOwner struct {
@@ -235,7 +237,7 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		// Late remote reads may outlive disk persistence. Switch their frozen
 		// input to a pinned named version before publishing completion, then
 		// release the writer without waiting for the Holder's outer readers.
-		stable, err := live.NewSwitchingStream(upper.Size(), upper.Size(), stream)
+		stable, err := live.NewSwitchingStreamWithProgress(upper.Size(), upper.Size(), stream, inputs.ScanProgress)
 		if err != nil {
 			return nil, cleanup, err
 		}

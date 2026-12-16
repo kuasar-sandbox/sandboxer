@@ -117,11 +117,18 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer storage.Close()
-	tasks, cleanup, err := storage.HolderCheckpointTasks(ctx, directory, gid, gid, "local", CheckpointInputs{Directory: dirFD, Disks: map[string]CheckpointDiskFiles{"root": {Data: frozen.Data, Lock: frozen.Lock, Dirty: frozen.Pages.File}}})
+	var scanned uint64
+	tasks, cleanup, err := storage.HolderCheckpointTasks(ctx, directory, gid, gid, "local", CheckpointInputs{
+		Directory: dirFD, Disks: map[string]CheckpointDiskFiles{"root": {Data: frozen.Data, Lock: frozen.Lock, Dirty: frozen.Pages.File}},
+		ScanProgress: func(delta uint64) { scanned += delta },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
+	if scanned != 4*4096 {
+		t.Fatalf("scanned %d logical bytes, want complete Data, Zero and Hole layout", scanned)
+	}
 	gate := make(chan struct{})
 	entered := make(chan struct{})
 	save := tasks[0].Save

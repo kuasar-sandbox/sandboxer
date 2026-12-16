@@ -321,6 +321,28 @@ func (s *checkpointMemorySave) startUntilOwned(opts RunOptions) {
 	}
 }
 
+const holderRegistrationIdle = 30 * time.Second
+
+// Only an explicit controller response can authorize aborting the child.
+// A completed run advances a finite immutable layout, a heartbeat cannot.
+type registrationWatch struct {
+	lastAdvance  time.Time
+	logicalBytes uint64
+}
+
+func (w *registrationWatch) shouldAbort(now time.Time, delta uint64, splitErr error) bool {
+	if delta > 0 {
+		w.lastAdvance = now
+		w.logicalBytes += delta
+	}
+	var rejected *resource.ControllerError
+	if !errors.As(splitErr, &rejected) {
+		return false
+	}
+	return rejected.Reason == "split_not_committed" ||
+		rejected.Reason == "holder_pending" && now.Sub(w.lastAdvance) >= holderRegistrationIdle
+}
+
 func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 	storage := opts.checkpointStorage
 	owned := false
@@ -387,8 +409,16 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 		args = append(args, "--resource-ctl", s.hooks.ControllerSocket(), "--resource-id", s.holderID, "--resource-from", s.hooks.ClientID())
 	}
 	process := s.process
+	var progress *os.File
 	if process == nil {
-		process, err = storage.StartHolder(s.executable, args, files, os.Stderr)
+		if s.managed() && s.group != nil && len(s.group.disks) != 0 {
+			progress, err = holder.NewScanProgress()
+			if err != nil {
+				return err
+			}
+			defer progress.Close()
+		}
+		process, err = storage.StartHolderWithScanProgress(s.executable, args, files, os.Stderr, progress)
 		if err != nil {
 			return err
 		}
@@ -406,7 +436,9 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 		}
 	}()
 	split := !s.managed()
-	registrationDeadline := time.Now().Add(30 * time.Second)
+	started := time.Now()
+	watch := registrationWatch{lastAdvance: started}
+	nextLog := started.Add(holderRegistrationIdle)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		ready, err := process.WaitReady(ctx)
@@ -439,16 +471,18 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 			if err == nil {
 				split = true
 			} else {
-				var rejected *resource.ControllerError
-				if errors.As(err, &rejected) {
-					if rejected.Reason == "split_not_committed" || rejected.Reason == "holder_pending" && time.Now().After(registrationDeadline) {
-						// An explicit reply follows Split replay lookup. No uncertain
-						// transport result is treated as permission to drop the source.
-						stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						cleanupErr := process.AbortUnregistered(stop)
-						cancel()
-						return errors.Join(err, cleanupErr)
-					}
+				now := time.Now()
+				abort := watch.shouldAbort(now, holder.DrainScanProgress(progress), err)
+				if s.logf != nil && (abort || !now.Before(nextLog)) {
+					s.logf("checkpoint memory: waiting for holder pid=%d elapsed=%s scanned_logical_bytes=%d idle=%s abort=%t: %v",
+						process.PID(), now.Sub(started), watch.logicalBytes, now.Sub(watch.lastAdvance), abort, err)
+					nextLog = now.Add(holderRegistrationIdle)
+				}
+				if abort {
+					stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					cleanupErr := process.AbortUnregistered(stop)
+					cancel()
+					return errors.Join(err, cleanupErr)
 				}
 			}
 		}
