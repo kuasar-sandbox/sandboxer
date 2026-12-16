@@ -50,12 +50,7 @@ type checkpointDiskStream struct {
 }
 
 func (s *checkpointDiskStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
-	if src, ok := s.Source.(interface {
-		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
-	}); ok {
-		return src.RunAtContext(ctx, off, limit)
-	}
-	return s.RunAt(off, limit)
+	return checkpointLayout(ctx, s.Source, off, limit)
 }
 
 func (s *checkpointDiskStream) Close() error { s.once.Do(func() { s.err = s.close() }); return s.err }

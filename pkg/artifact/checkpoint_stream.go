@@ -13,6 +13,27 @@ import (
 
 const checkpointWindowSize = diffstore.MaxPresencePages * diffstore.PageSize
 
+// checkpointExportView scopes sparse.Source lookups to a single export.
+// A pin may be reused by later operations. Live readers also outlive the
+// publication call, so neither should retain this context.
+type checkpointExportView struct {
+	*diffstore.View
+	ctx context.Context
+}
+
+func (v checkpointExportView) RunAt(off, limit uint64) (sparse.Run, error) {
+	return v.View.RunAtContext(v.ctx, off, limit)
+}
+
+func checkpointLayout(ctx context.Context, source sparse.Source, off, limit uint64) (sparse.Run, error) {
+	if src, ok := source.(interface {
+		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+	}); ok {
+		return src.RunAtContext(ctx, off, limit)
+	}
+	return source.RunAt(off, limit)
+}
+
 // checkpointStream borrows a pinned, concurrent random-access DIFF view.
 // Only Data reads start work, so metadata walks never read payload.
 // The owner must close the stream before releasing the underlying pin.
@@ -136,8 +157,13 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 		if ctx.Err() != nil {
 			return
 		}
-		run, err := s.Source.RunAt(off, checkpointWindowSize)
+		run, err := checkpointLayout(ctx, s.Source, off, checkpointWindowSize)
 		if err != nil {
+			// Like a canceled payload read, a canceled speculative lookup
+			// is a cache miss for the next caller.
+			if cause := ctx.Err(); cause != nil && errors.Is(err, cause) {
+				return
+			}
 			w.err = err
 			return
 		}

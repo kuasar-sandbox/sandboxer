@@ -271,3 +271,107 @@ func TestCheckpointStreamCancelsPrefetchOnWriteFailure(t *testing.T) {
 		}
 	})
 }
+
+// A pending disk lookup can block before the prefetch reaches ReadAt.
+type waitingLayoutSource struct {
+	sparse.Source
+	entered, release chan struct{}
+}
+
+func (s waitingLayoutSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), off, limit)
+}
+func (s waitingLayoutSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if off != 0 {
+		close(s.entered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.release:
+		}
+	}
+	return s.Source.RunAt(off, limit)
+}
+
+// Closing or canceling a speculative layout lookup must drain the goroutine
+// without waiting for the peer, or leaking its error into a fresh reader.
+func TestRaceCheckpointStreamLayoutCancellation(t *testing.T) {
+	for _, mode := range []string{"write-failure", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = checkpointWindowSize
+				raw := publishSource(t, bytes.Repeat([]byte{7}, 2*size))
+				src := waitingLayoutSource{raw, make(chan struct{}), make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := &checkpointStream{Source: src}
+				defer s.close()
+				defer close(src.release)
+				if mode == "write-failure" {
+					_, _, err := tarstream.WriteTo(ctx, failedPrefetchDestination{src.entered}, "sandbox", s)
+					if !errors.Is(err, syscall.ENOSPC) {
+						t.Fatal(err)
+					}
+					done := make(chan struct{})
+					go func() { s.close(); close(done) }()
+					synctest.Wait()
+					select {
+					case <-done:
+						if ctx.Err() != nil {
+							t.Fatal("parent canceled")
+						}
+					default:
+						t.Fatal("close blocked on layout lookup")
+					}
+					return
+				}
+				run, err := s.RunAt(0, raw.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, size)
+				if _, err = run.ReadAt(ctx, buf, 0); err != nil {
+					t.Fatal(err)
+				}
+				<-src.entered
+				cancel()
+				synctest.Wait()
+				select {
+				case <-s.next.ready:
+				default:
+					t.Fatal("prefetch ignored cancellation")
+				}
+				clear(buf)
+				if _, err = run.ReadAt(t.Context(), buf, size); err != nil || buf[0] != 7 {
+					t.Fatalf("fresh read inherited cancellation: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckpointExportLayoutContextScopedToOperation(t *testing.T) {
+	f := newDiffCheckpointFixture(t)
+	storage, err := NewProcessStorage(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	pins, err := storage.PinDiffCheckpoints(t.Context(), f.dir, f.cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	first := pins.content(ctx, pins.Root)
+	cancel()
+	if _, err = first.RunAt(0, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lookup ignored export cancellation: %v", err)
+	}
+	first.close()
+	next := pins.content(t.Context(), pins.Root)
+	defer next.close()
+	if _, err = next.RunAt(0, 1); err != nil {
+		t.Fatal("canceled operation poisoned pin", err)
+	}
+}

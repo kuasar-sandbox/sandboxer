@@ -146,10 +146,13 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	_, location := p.target.(*locationPublishTarget)
 	tarDisk := location && p.live == nil && p.outputFormat("") == "local"
 	diskContent := func(view *diffstore.View) sparse.Source {
-		if !tarDisk {
+		if p.live != nil {
 			return view
 		}
-		content := pins.content(view)
+		if !tarDisk {
+			return checkpointExportView{view, ctx}
+		}
+		content := pins.content(ctx, view)
 		closes = append(closes, func() error { content.close(); return nil })
 		return content
 	}
@@ -161,7 +164,11 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 		var raw string
 		identity := liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, pins.Disks[disk.Name])
 		if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
-			view, e := p.checkpointFullDisk(ctx, scope, disk, pins.Disks[disk.Name])
+			var top fetch.Stream = pins.Disks[disk.Name]
+			if p.live == nil {
+				top = checkpointExportView{pins.Disks[disk.Name], ctx}
+			}
+			view, e := p.checkpointFullDisk(ctx, scope, disk, top)
 			if e != nil {
 				return nil, nil, e
 			}
