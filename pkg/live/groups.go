@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -17,6 +18,8 @@ import (
 // not close a data FD. files are borrowed and indexed by run's FD number (or
 // by an already validated SDK mapping), never persisted by this package.
 type SourceSet struct {
+	pin     io.Closer
+	release sync.Once
 	aliases map[string]*Group
 	groups  []*Group
 	cancel  context.CancelFunc
@@ -116,6 +119,9 @@ func (s *SourceSet) Group(name string) (*Group, error) {
 	return nil, fmt.Errorf("live: no binding for source %q", name)
 }
 
+// HoldUntilClosed attaches the binding pin before any source is opened.
+func (s *SourceSet) HoldUntilClosed(pin io.Closer) { s.pin = pin }
+
 func (s *SourceSet) Close() error {
 	if s == nil {
 		return nil
@@ -125,6 +131,11 @@ func (s *SourceSet) Close() error {
 	for _, group := range s.groups {
 		err = errors.Join(err, group.Close())
 	}
+	s.release.Do(func() {
+		if s.pin != nil {
+			err = errors.Join(err, s.pin.Close())
+		}
+	})
 	return err
 }
 

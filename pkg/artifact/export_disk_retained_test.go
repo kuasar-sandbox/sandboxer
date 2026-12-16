@@ -3,9 +3,12 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -287,5 +290,131 @@ func TestExportDiskTransformsPublishedLegacySandboxLayer(t *testing.T) {
 	requireDiskIO(t, os.RemoveAll(sourceDir))
 	if !bytes.Equal(readExportedDisk(t, storage, disk, output), bytes.Repeat([]byte{7}, 8192)) {
 		t.Fatal("legacy Sandbox payload conversion changed disk content")
+	}
+}
+
+func TestManagedLiveDiskRetainedBaseProjection(t *testing.T) {
+	ctx := context.Background()
+	dir, parents := t.TempDir(), t.TempDir()
+	base := testRefOverlay(t, parents, "shared", nil, bytes.Repeat([]byte{1}, 16384)).String()
+	sink := snapshot.NewFileSink(dir, "local", nil, false, nil)
+	defer sink.Close()
+	lower, _, err := sink.AbsorbOverlay(ctx, bytes.NewReader(make([]byte, 8192)), nil)
+	requireDiskIO(t, err)
+	_, path := exportDiskSource(t, sink, config.PortableDiskConfig{
+		Name: "work", PureBlock: true,
+		PortableRootConfig: config.PortableRootConfig{Base: base, BaseFromRefs: []string{lower}},
+	})
+	p := liveTestPublisher(t)
+	p.locations = config.RefLocations{"shared": parents}
+	full, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", "cp")
+	requireDiskIO(t, err)
+	frozen, err := full.Checkpoint()
+	requireDiskIO(t, err)
+	requireDiskIO(t, full.Close())
+	d, r, err := frozen.SelectDisk("work")
+	requireDiskIO(t, err)
+	if d.Size == nil || *d.Size != 16384 || d.Base != base || len(r.LiveRefs) != 1 || len(d.BaseFromRefs) != 1 || d.BaseFromRefs[0] != r.LiveRefs[0] {
+		t.Fatalf("retained top or Live parent lost: %+v %+v", d, r)
+	}
+	selected, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path, DiskName: "work"}, "owner", "cp")
+	requireDiskIO(t, err)
+	defer selected.Close()
+	if d.Identity() != selected.Disk.Identity() || !slices.Equal(r.LiveRefs, selected.References()) {
+		t.Fatal("reopened disk differs from frozen projection")
+	}
+}
+
+func TestManagedLiveDiskPortableOnlyStaysOffline(t *testing.T) {
+	ctx := context.Background()
+	base := "file://retained.overlay@digest:" + strings.Repeat("c", 64) + "@location:unmapped"
+	sink := snapshot.NewFileSink(t.TempDir(), "local", nil, false, nil)
+	defer sink.Close()
+	_, path := exportDiskSource(t, sink, config.PortableDiskConfig{
+		Name: "work", PureBlock: true, PortableRootConfig: config.PortableRootConfig{Base: base},
+	})
+	full, err := liveTestPublisher(t).PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", "cp")
+	requireDiskIO(t, err)
+	frozen, err := full.Checkpoint()
+	requireDiskIO(t, err)
+	requireDiskIO(t, full.Close())
+	d, r, err := frozen.SelectDisk("work")
+	requireDiskIO(t, err)
+	requireDiskIO(t, d.Validate())
+	if r.Live || d.Size != nil || d.Base != base {
+		t.Fatal("portable disk requires no Live service or asserted size")
+	}
+}
+
+func TestManagedLiveDiskUnwrapsRetainedLegacySandbox(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent=%t", parent), func(t *testing.T) {
+			ctx := t.Context()
+			dir, shared := t.TempDir(), t.TempDir()
+			ref, _ := testRefSandbox(t, shared, "", nil)
+			wrapped := locatedTestRef(t, ref, "shared").String()
+			sink := snapshot.NewFileSink(dir, "local", nil, false, nil)
+			defer sink.Close()
+			d := config.PortableDiskConfig{Name: "work", PortableRootConfig: config.PortableRootConfig{Base: wrapped}}
+			if parent {
+				top, _, err := sink.AbsorbOverlay(ctx, bytes.NewReader(make([]byte, 16384)), nil)
+				requireDiskIO(t, err)
+				d.Base, d.BaseFromRefs = top, []string{wrapped}
+			}
+			_, path := exportDiskSource(t, sink, d)
+			p := liveTestPublisher(t)
+			p.locations = config.RefLocations{"shared": shared}
+			src := FrozenPublishSource{Reference: path}
+			full, err := p.PlanCheckpointLive(ctx, src, "owner", "cp")
+			requireDiskIO(t, err)
+			frozen, err := full.Checkpoint()
+			requireDiskIO(t, err)
+			requireDiskIO(t, full.Close())
+			raw, err := json.Marshal(frozen)
+			requireDiskIO(t, err)
+			var restored LiveCheckpoint
+			requireDiskIO(t, json.Unmarshal(raw, &restored))
+			disk, report, err := restored.SelectDisk(d.Name)
+			requireDiskIO(t, err)
+			src.DiskName = d.Name
+			selected, err := p.PlanCheckpointLive(ctx, src, "owner", "cp")
+			requireDiskIO(t, err)
+			defer selected.Close()
+			if !slices.Contains(frozen.Report.SandboxRefs, wrapped) || disk.Identity() != selected.Disk.Identity() || disk.Size == nil || *disk.Size != *selected.Disk.Size || !reflect.DeepEqual(report, selected.DiskReport) {
+				t.Fatalf("legacy projection differs on reopen: %+v / %+v; %+v / %+v", disk, *selected.Disk, report, selected.DiskReport)
+			}
+			key := disk.Base
+			if parent {
+				key = disk.BaseFromRefs[0]
+			}
+			object, ok := selected.owner.objects[key]
+			if !ok || object.source.Size() != 8192 || slices.Contains(frozen.Report.LiveRefs, key) {
+				t.Fatal("disk-only payload must exclude the legacy metadata and stay out of whole-E inventory")
+			}
+			var b [1]byte
+			_, err = object.source.ReadAt(ctx, b[:], 8191)
+			requireDiskIO(t, err)
+			if b[0] != 7 {
+				t.Fatal("unexpected legacy payload")
+			}
+		})
+	}
+}
+
+func TestManagedLiveOfflineLegacyDiskIsNotABlockRecipe(t *testing.T) {
+	ctx := t.Context()
+	sink := snapshot.NewFileSink(t.TempDir(), "local", nil, false, nil)
+	defer sink.Close()
+	base := "file://legacy.sandbox@digest:" + strings.Repeat("c", 64) + "@location:unmapped"
+	_, path := exportDiskSource(t, sink, config.PortableDiskConfig{
+		Name: "work", PortableRootConfig: config.PortableRootConfig{Base: base},
+	})
+	full, err := liveTestPublisher(t).PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", "cp")
+	requireDiskIO(t, err)
+	defer full.Close()
+	frozen, err := full.Checkpoint()
+	requireDiskIO(t, err)
+	if _, _, err := frozen.SelectDisk("work"); !errors.Is(err, ErrDiskLayout) || !slices.Contains(frozen.Report.SandboxRefs, base) {
+		t.Fatal("unreadable legacy E must remain a whole-E dependency only")
 	}
 }

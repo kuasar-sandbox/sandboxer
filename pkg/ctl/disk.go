@@ -27,6 +27,7 @@ type BindDiskRequest struct {
 	RefLocations  config.RefLocations `json:"ref_locations,omitempty"`
 	LiveFrom      []LiveBindSource    `json:"live_from,omitempty"`
 	AttemptID     string              `json:"attempt_id,omitempty"`
+	ReconcileOnly bool                `json:"reconcile_only,omitempty"`
 	ExpectedRunID string              `json:"expected_run_id,omitempty"`
 }
 

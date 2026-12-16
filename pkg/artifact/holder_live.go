@@ -108,6 +108,12 @@ func (s *ProcessStorage) HolderLiveTasks(ctx context.Context, directory, owner, 
 		if err != nil {
 			return nil, nil, err
 		}
+		pin, err := store.PinLiveSource(binding.ID)
+		if err != nil {
+			sources.Close()
+			return nil, nil, err
+		}
+		sources.HoldUntilClosed(pin)
 		group, err = sources.Group(input.Source)
 		if err != nil {
 			sources.Close()

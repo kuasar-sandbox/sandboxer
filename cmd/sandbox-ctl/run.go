@@ -49,6 +49,7 @@ func runCmd(args []string) int {
 
 	enableCheckpoint := fs.Bool("enable-checkpoint", false, "retain versioned writable disks in BaseRoot/PathID/checkpoint")
 	checkpointMode := fs.String("checkpoint-mode", "", "carrier for new checkpoint data: local|bundle (default local; requires --enable-checkpoint)")
+	prestarted := fs.Bool("live-prestarted", false, "use a prestarted checkpoint receiver for a deferred Live slot bind")
 	var liveInputs liveInputFlags
 	fs.Var(&liveInputs, "live-from", "Live source [name=]uds:/path|tcp:host:port|fd:N (repeatable; requires --enable-checkpoint)")
 	retainInstance := fs.String("retain-instance", "", "parent object instance owning the current disks (requires --run-id)")
@@ -124,6 +125,10 @@ func runCmd(args []string) int {
 	mode, err := sandbox.NormalizeCheckpointMode(*enableCheckpoint, *checkpointMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sandbox-ctl run: %v\n", err)
+		return 2
+	}
+	if *prestarted && (!*enableCheckpoint || *sandboxID == "" || len(liveInputs) != 0) {
+		fmt.Fprintln(os.Stderr, "sandbox-ctl run: --live-prestarted requires --enable-checkpoint, --sandbox-id and no --live-from")
 		return 2
 	}
 	if len(liveInputs) > 0 && !*enableCheckpoint {
@@ -354,7 +359,7 @@ func runCmd(args []string) int {
 	ctx, stopRunSignals := sandbox.RunSignalContext(context.Background(), runSignals)
 	defer stopRunSignals()
 	var liveOwner *artifact.LiveOwner
-	if len(liveInputs) > 0 || strings.HasPrefix(*fromRef, "live://") || strings.HasPrefix(restoreR, "live://") {
+	if *prestarted || len(liveInputs) > 0 || needsRunLive(cfg, *fromRef, restoreR) {
 		if *sandboxID == "" {
 			*sandboxID = "sb-" + sandboxfile.NewFrozenGeneration()
 		}

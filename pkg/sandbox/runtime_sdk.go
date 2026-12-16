@@ -918,6 +918,15 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	if err != nil {
 		return fail(err)
 	}
+	// A new disk on an image or existing root can still carry a launch-local
+	// alias. Bind its authenticated private identity before deriving the DIFF
+	// base ID so retention and later capture see the very same disk graph.
+	if artifact.HasLiveGraph(portable) {
+		portable, err = r.storage.ScopeLiveGraph(portable)
+		if err != nil {
+			return fail(err)
+		}
+	}
 	// Record the verified Guest features and the current VMM negotiation.
 	// Old single-mount E artifacts stay byte-compatible.
 	required := portable.RequiredDiskCapabilities()

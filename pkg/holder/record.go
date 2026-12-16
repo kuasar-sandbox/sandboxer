@@ -699,3 +699,27 @@ func (s *Store) RecoverCompletion(id string, resolve func(Record) error) error {
 	}
 	return resolve(r)
 }
+
+// PinLiveSource covers the upstream lifetime, including the gap between the
+// last durable completion and closing the connection. Shared pins permit
+// independent fixed batches under the same binding. Process exit releases it.
+func (s *Store) PinLiveSource(binding string) (io.Closer, error) {
+	if binding == "" {
+		return nil, ErrProtocol
+	}
+	return lockFile(filepath.Join(s.records, s.key(binding)+".upstream"), unix.LOCK_SH)
+}
+
+func (s *Store) LiveSourceIdle(binding string) (bool, error) {
+	if binding == "" {
+		return false, ErrProtocol
+	}
+	f, err := lockFile(filepath.Join(s.records, s.key(binding)+".upstream"), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, f.Close()
+}

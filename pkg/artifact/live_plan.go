@@ -3,8 +3,8 @@ package artifact
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
@@ -67,7 +68,20 @@ func (p *LivePlan) Server(key [32]byte, maxStreams uint32) (*live.Server, error)
 
 // PlanLive uses the same frozen graph traversal as ordinary publication. The
 // returned plan owns independent readers; Publisher.Close does not close it.
-func (p *Publisher) PlanLive(ctx context.Context, source FrozenPublishSource, options RewriteOptions) (_ *LivePlan, retErr error) {
+func (p *Publisher) PlanLive(ctx context.Context, source FrozenPublishSource, options RewriteOptions) (*LivePlan, error) {
+	return p.planLive(ctx, source, options, "", "")
+}
+
+// PlanCheckpointLive binds every projection to one managed logical version.
+// DiskName is evaluated against its frozen E, never against a running guest.
+func (p *Publisher) PlanCheckpointLive(ctx context.Context, source FrozenPublishSource, sandboxID, checkpointID string) (*LivePlan, error) {
+	if sandboxID == "" || checkpointID == "" || source.Reference == "" || source.Disk != nil {
+		return nil, errors.New("managed Live publication requires a retained checkpoint")
+	}
+	return p.planLive(ctx, source, RewriteOptions{}, sandboxID, checkpointID)
+}
+
+func (p *Publisher) planLive(ctx context.Context, source FrozenPublishSource, options RewriteOptions, sandboxID, checkpointID string) (_ *LivePlan, retErr error) {
 	if p == nil || p.storage == nil {
 		return nil, errors.New("Live publication requires storage")
 	}
@@ -76,6 +90,7 @@ func (p *Publisher) PlanLive(ctx context.Context, source FrozenPublishSource, op
 	}
 	ctx = context.WithValue(ctx, liveMetadataProofKey{}, true)
 	target := newLivePublishTarget()
+	target.sandboxID, target.checkpointID = sandboxID, checkpointID
 	op := *p
 	op.target, op.live = target, target
 	// A reference memo from a previous plan is not an independent reader pin.
@@ -99,6 +114,31 @@ func (p *Publisher) PlanLive(ctx context.Context, source FrozenPublishSource, op
 	if err != nil {
 		return nil, err
 	}
+	if sandboxID != "" && target.sandbox != nil {
+		if err := op.projectRetainedDisks(ctx, source); err != nil {
+			return nil, err
+		}
+	}
+	if sandboxID != "" && result.Role == RoleSnapshot {
+		if target.sandbox == nil {
+			return nil, errors.New("missing frozen sandbox")
+		}
+		runtime, err := manifest.ParseBaseRef(target.sandbox.Boot.Runtime)
+		if err != nil || runtime.Scheme != manifest.RefSchemeFile || runtime.DigestScheme != "digest" {
+			return nil, errors.New("invalid captured runtime")
+		}
+		captured := manifest.RuntimeIdentity{Basename: runtime.Path, Digest: runtime.Digest}
+		if err = captured.Validate(); err != nil {
+			return nil, err
+		}
+		if r, e := manifest.ParseRef(result.Ref); e != nil || !r.Runtime.IsZero() && r.Runtime != captured {
+			return nil, errors.New("snapshot runtime contradicts frozen sandbox")
+		}
+		result, err = result.withSnapshotRuntime(captured, source.Reference)
+		if err != nil {
+			return nil, err
+		}
+	}
 	report, err := result.Report()
 	if err != nil {
 		return nil, err
@@ -115,20 +155,45 @@ type liveIdentity struct {
 	SandboxID, CheckpointID, Anchor string
 }
 
+// liveObjectID uses the immutable recipe and metadata tail only. Neither
+// local paths, endpoint aliases, nor the current backing store are inputs.
+func liveObjectID(identity liveIdentity, role, entry string, size, payloadSize uint64, tail [32]byte) [32]byte {
+	h := sha256.New()
+	var b [8]byte
+	for _, v := range []string{"kuasar/live/object", identity.SandboxID, identity.CheckpointID, role, identity.Anchor, entry} {
+		binary.BigEndian.PutUint32(b[:4], uint32(len(v)))
+		h.Write(b[:4])
+		h.Write([]byte(v))
+	}
+	binary.BigEndian.PutUint64(b[:], size)
+	h.Write(b[:])
+	binary.BigEndian.PutUint64(b[:], payloadSize)
+	h.Write(b[:])
+	h.Write(tail[:])
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
 type liveObject struct {
 	metadata live.Metadata
 	source   sparse.Source
 }
 
 type livePublishTarget struct {
-	objects map[string]liveObject
-	closes  []func() error
-	pins    map[string]*liveFilePin
-	mu      sync.Mutex
-	readers int
-	closing bool
-	done    chan struct{}
-	err     error
+	// A managed export binds every object, including inherited layers, to
+	// the same frozen checkpoint. Standalone plans retain their own anchors.
+	sandboxID, checkpointID string
+	sandbox                 *config.PortableSandboxConfig
+	retainedDisks           map[string]LiveCheckpointDisk
+	objects                 map[string]liveObject
+	closes                  []func() error
+	pins                    map[string]*liveFilePin
+	mu                      sync.Mutex
+	readers                 int
+	closing                 bool
+	done                    chan struct{}
+	err                     error
 }
 
 func newLivePublishTarget() *livePublishTarget {
@@ -222,18 +287,10 @@ func (t *livePublishTarget) put(ctx context.Context, role LogicalRole, source sp
 			return "", errors.Join(io.ErrUnexpectedEOF, err)
 		}
 	}
-	view, _ := json.Marshal(struct {
-		Entry             string
-		Size, PayloadSize uint64
-		Tail              [32]byte
-	}{entry, source.Size(), payloadSize, sha256.Sum256(tail)})
-	anchor := sha256.Sum256([]byte(identity.Anchor))
-	projection := sha256.Sum256(view)
-	ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: identity.SandboxID, CheckpointID: identity.CheckpointID,
-		ArtifactID: serviceRole + "/" + hex.EncodeToString(anchor[:]) + "/" + hex.EncodeToString(projection[:])})
-	if err != nil {
-		return "", err
+	if t.sandboxID != "" {
+		identity.SandboxID, identity.CheckpointID = t.sandboxID, t.checkpointID
 	}
+	ref := manifest.NewLiveObjectRef(liveObjectID(identity, serviceRole, entry, source.Size(), payloadSize, sha256.Sum256(tail)))
 	if provider, ok := source.(tarstream.IdentityProvider); ok {
 		if digest, known := provider.TarStreamDigest(entry); known {
 			ref.DigestScheme, ref.Digest = "digest", hex.EncodeToString(digest[:])

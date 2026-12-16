@@ -432,6 +432,7 @@ func TestMaterializeCheckpointOnMaximumDepthPureDisk(t *testing.T) {
 	requireDiskIO(t, writer.Checkpoint(ctx, f.cp.CheckpointID))
 	requireDiskIO(t, writer.Close())
 	f.cp.Disks[0].DiffID = id
+	f.cp.Generation = sandboxfile.NewFrozenGeneration()
 	saved, err := sandboxfile.BuildCheckpointSource(ctx, f.cfg, f.cp)
 	requireDiskIO(t, err)
 	raw, path, err := sink.AbsorbSandbox(ctx, saved)
@@ -462,6 +463,25 @@ func TestMaterializeCheckpointOnMaximumDepthPureDisk(t *testing.T) {
 	if buf[0] != 'T' || buf[4096] != 'B' {
 		t.Fatal("lost written or inherited blocks")
 	}
+	livePublisher := liveTestPublisher(t)
+	whole, err := livePublisher.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", f.cp.CheckpointID)
+	requireDiskIO(t, err)
+	frozen, err := whole.Checkpoint()
+	requireDiskIO(t, err)
+	requireDiskIO(t, whole.Close())
+	projected, _, err := frozen.SelectDisk(d.Name)
+	requireDiskIO(t, err)
+	single, err := livePublisher.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path, DiskName: d.Name}, "owner", f.cp.CheckpointID)
+	requireDiskIO(t, err)
+	if projected.Base != single.Disk.Base || len(single.References()) != 1 {
+		t.Fatalf("unexpected compacted Live projection: %s != %s", projected.Base, single.Disk.Base)
+	}
+	_, err = single.owner.objects[projected.Base].source.ReadAt(ctx, buf, 0)
+	requireDiskIO(t, err)
+	if buf[0] != 'T' || buf[4096] != 'B' {
+		t.Fatal("incomplete compacted Live disk")
+	}
+	requireDiskIO(t, single.Close())
 	// Single-disk export also has to compact this complete graph, even when
 	// ordinary publication would retain its already-located immutable layers.
 	for i, raw := range refs {

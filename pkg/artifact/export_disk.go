@@ -272,7 +272,24 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 		upper = &checkpointDiskStream{Source: view, close: pins.Close}
 		if p.live != nil {
 			p.live.retain(pins.Close)
-			upper = &liveFrozenSource{Source: view, identity: liveDiffIdentity(cp.Generation, cp.CheckpointID, view)}
+			identity := liveDiffIdentity(cp.Generation, cp.CheckpointID, view)
+			// At the depth limit whole E and selected-disk must use the same
+			// pinned overlay recipe. Its BaseID commits to the ordered parent list.
+			if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
+				// This branch bypasses openDiskLayers. Restore the exact
+				// bindings before opening readers so the plan closes them last.
+				refs := append([]string{disk.Base}, disk.BaseFromRefs...)
+				scope, _, err := p.liveDiskAccess(ctx, scope, refs...)
+				if err != nil {
+					return nil, err
+				}
+				full, err := p.checkpointFullDisk(ctx, scope, disk, view)
+				if err != nil {
+					return nil, err
+				}
+				return []savedDiskLayer{{Stream: full, size: full.Size(), live: identity}}, nil
+			}
+			upper = &liveFrozenSource{Source: view, identity: identity}
 		}
 	}
 	return p.openDiskLayers(ctx, disk, scope, upper)

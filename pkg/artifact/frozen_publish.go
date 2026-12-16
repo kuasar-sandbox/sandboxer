@@ -85,6 +85,21 @@ func (p *Publisher) PublishFrozen(ctx context.Context, source FrozenPublishSourc
 	}
 	op := *p
 	op.sourceDirectory = source.Directory
+	if strings.HasPrefix(source.Reference, "live://") && source.Directory != "" {
+		access, closer, err := p.storage.OpenCheckpointLiveAccess(ctx, source.Directory)
+		if err != nil {
+			return PublishResult{}, err
+		}
+		op.storage = access
+		if closer != nil {
+			if p.live != nil {
+				p.live.retain(closer.Close)
+			} else {
+				result, err := op.PublishWithOptions(ctx, source.Reference, options)
+				return result, errors.Join(err, closer.Close())
+			}
+		}
+	}
 	return op.PublishWithOptions(ctx, source.Reference, options)
 }
 

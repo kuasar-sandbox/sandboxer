@@ -1663,3 +1663,16 @@ completed artifacts are adapted only at the ordinary read boundary.
 [Runtime: start, control, capture and restore](runtime.md) | [Sandbox configuration reference](configuration.md) | [Guest memory and lazy restore](memory.md) | [Block storage: devices, writable state and checkpoints](block-storage.md) | [Resource control and usage accounting](resources.md) | [Guest ABI: boot, applications and host protocols](guest-abi.md) | [VMM integration and Cloud Hypervisor patches](vmm.md)
 
 [Component entry](../README.md) · [Native builds and patch materials](../native-deps/README.md)
+
+### Managed Live publication
+
+`PlanCheckpointLive` derives short `live://` object references from the source sandbox, retained checkpoint and immutable artifact recipe. A snapshot carries its captured runtime. Use `LivePlan.Checkpoint` to persist the whole plan and project its sandbox and disks. Reopen the same frozen E for a disk or cold start. Compare the actual inventory before granting access. Drain earlier Live publications before upgrading publishers.
+
+The dedicated launcher supplies an already connected stream on FD 3 and a local Unix control stream on FD 4. `publish --live=fd:3 --live-gate-fd=4` accepts one PREPARE, emits READY with the selected report, then waits for a complete GO. The launcher may consume the PREPARE type byte together with the descriptor and set `KUASAR_LIVE_PREPARE_TYPE=1`. Aborting or closing the control stream before GO prevents data transfer. The original standalone FD mode is unchanged.
+
+`LiveCheckpointStatus` checks the specified bindings locally. A usable writer can satisfy reads while localization is still false. `ctl.ReconcileLiveDisk` checks the original run and bind intent without sending replacement descriptors. Pending requests remain pending. A negative result fences the attempt against late delivery.
+
+For a deferred slot bind, the initial configuration can contain only an empty slot.
+Use `run --live-prestarted` with `--enable-checkpoint` and the same `--sandbox-id`
+as the receiver. This keeps the existing receiver available until the runtime
+binds the selected disk. It cannot be combined with `--live-from`.

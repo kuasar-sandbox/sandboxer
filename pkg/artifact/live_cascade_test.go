@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,47 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	directoryOwner.Close()
+	t.Run("compacted-disk-retained-source", func(t *testing.T) {
+		f := newDiffCheckpointFixture(t)
+		requireDiskIO(t, access.RetainLiveAccess(f.owner))
+		f.cfg.Version = 2
+		d := &f.cfg.Boot.Disks[0]
+		d.PureBlock = true
+		target := snapshot.NewFileSink(f.dir, "depth", nil, false, nil)
+		defer target.Close()
+		refs := make([]string, config.MaxPortableLayerRefs+1)
+		for i := range refs[:len(refs)-1] {
+			refs[i], _, err = target.AbsorbOverlay(ctx, bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 4096)), nil)
+			requireDiskIO(t, err)
+		}
+		refs[len(refs)-1] = retainedPortable.Boot.Root.BaseFromRefs[0]
+		d.Base, d.BaseFromRefs = refs[0], refs[1:]
+		const id = "live-deep"
+		w, err := diffstore.Create(filepath.Join(f.dir, "diffs", id+".diff"), diffstore.Options{
+			DiffID: id, BaseID: DiffCheckpointBaseID(d.PortableRootConfig), LogicalSize: 8192,
+		})
+		requireDiskIO(t, err)
+		requireDiskIO(t, w.Checkpoint(ctx, f.cp.CheckpointID))
+		requireDiskIO(t, w.Close())
+		f.cp.Generation = sandboxfile.NewFrozenGeneration()
+		f.cp.Disks[0].DiffID = id
+		saved, err := sandboxfile.BuildCheckpointSource(ctx, f.cfg, f.cp)
+		requireDiskIO(t, err)
+		_, file, err := target.AbsorbSandbox(ctx, saved)
+		requireDiskIO(t, err)
+		p, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
+		requireDiskIO(t, err)
+		defer p.Close()
+		plan, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: file, DiskName: d.Name}, "B", f.cp.CheckpointID)
+		requireDiskIO(t, err)
+		defer plan.Close()
+		var inherited [1]byte
+		_, err = plan.owner.objects[plan.Disk.Base].source.ReadAt(ctx, inherited[:], 4096)
+		requireDiskIO(t, err)
+		if inherited[0] != 0x5b || len(plan.References()) != 1 {
+			t.Fatal("compaction lost the retained Live parent")
+		}
+	})
 	t.Run("selected-disk-retained-source", func(t *testing.T) {
 		publisher, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
 		if err != nil {
@@ -272,11 +314,11 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		loc, err := manifest.ParseLiveLocator(r.Path)
+		_, err = manifest.ParseLiveObjectID(r.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if loc.SandboxID != "B" || r.Source != "" {
+		if planB.owner.objects[raw].source.(*liveFrozenSource).identity.SandboxID != "B" || r.Source != "" {
 			t.Fatalf("C received non-B identity: %s", raw)
 		}
 	}
@@ -291,9 +333,7 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 	}
 	var layer string
 	for _, raw := range planB.References() {
-		r, _ := manifest.ParseRef(raw)
-		loc, _ := manifest.ParseLiveLocator(r.Path)
-		if strings.HasPrefix(loc.ArtifactID, "overlay/") {
+		if planB.owner.objects[raw].metadata.Role == "overlay" {
 			layer = raw
 		}
 	}
@@ -308,11 +348,40 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 	if _, err := fromB.ReadAt(ctx, got[:], 100); err != nil || got[0] != 0x5b {
 		t.Fatalf("pending cascade: %x %v", got, err)
 	}
+	if ready, err := storage.LiveCheckpointStatus(ctx, dest, "B", planA.References()); err != nil || ready.Localized || ready.NeedsSource {
+		t.Fatalf("receiving: %+v %v", ready, err)
+	}
 	unblock()
 	if err := owner.Wait(ctx); err != nil {
 		t.Fatal(err)
 	}
 	stopA()
+	t.Run("ordinary-offline-frozen-root", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := NewPublisher(storage, PublicationTarget{Kind: PublicationDirectory, Directory: dir}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		result, err := p.PublishFrozen(ctx, FrozenPublishSource{Reference: ref.String(), Directory: dest}, RewriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Role != RoleSandbox || strings.Contains(result.Ref, "live://") {
+			t.Fatal(result.Ref)
+		}
+		for _, raw := range result.SandboxRefs {
+			if strings.HasPrefix(raw, "live://") {
+				t.Fatal("unmaterialized parent", raw)
+			}
+		}
+	})
+	if ready, err := storage.LiveCheckpointStatus(ctx, dest, "B", planA.References()); err != nil || !ready.Localized || ready.NeedsSource {
+		t.Fatalf("localized: %+v %v", ready, err)
+	}
+	if ready, err := storage.LiveCheckpointStatus(ctx, dest, "other", planA.References()); err == nil || ready.Localized {
+		t.Fatalf("wrong owner: %+v %v", ready, err)
+	}
 	if _, err := fromB.ReadAt(ctx, got[:], 4096); err != nil || got[0] != 0x5b {
 		t.Fatalf("cascade changed after B completion: %x %v", got, err)
 	}

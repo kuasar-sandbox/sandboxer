@@ -80,6 +80,9 @@ func removableReference(ref manifest.Ref) bool {
 }
 
 func (p *Publisher) sandboxGroup(cfg *config.PortableSandboxConfig) {
+	if p.live != nil {
+		p.live.sandbox = cfg
+	}
 	p.report.sandboxRefs = p.report.sandboxRefs[:0]
 	for _, dep := range portableDiskRefs(cfg) {
 		p.report.sandboxRefs = append(p.report.sandboxRefs, dep.raw)
@@ -90,6 +93,9 @@ func (p *Publisher) sandboxGroup(cfg *config.PortableSandboxConfig) {
 // file is already independently addressable and is never opened for reporting.
 // For manifest aliases, select only metadata through the existing source view.
 func (p *Publisher) retainedSandboxGroup(ctx context.Context, cfg *config.PortableSandboxConfig, scope publishScope) error {
+	if p.live != nil {
+		p.live.sandbox = cfg
+	}
 	p.report.sandboxRefs = p.report.sandboxRefs[:0]
 	for _, dep := range portableDiskRefs(cfg) {
 		ref, err := p.boundReportReference(ctx, dep.raw, scope)

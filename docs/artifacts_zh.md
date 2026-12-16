@@ -1444,3 +1444,15 @@ CH 延迟退出只延迟 R0 资源结束和 H0 最终额度释放，不阻塞逻
 [Runtime：启动、控制、捕获与恢复](runtime_zh.md) | [Sandbox 配置参考](configuration_zh.md) | [Guest 内存与按需恢复](memory_zh.md) | [块存储：设备、可写状态与 Checkpoint](block-storage_zh.md) | [资源控制与 Usage 计量](resources_zh.md) | [Guest ABI：启动、应用与 Host 协议](guest-abi_zh.md) | [VMM 集成与 Cloud Hypervisor 补丁](vmm_zh.md)
 
 [组件入口](../README_zh.md) · [构建与补丁材料](../native-deps/README_zh.md)
+
+### 受管 Live 发布
+
+`PlanCheckpointLive` 按源沙箱、保留版本和冻结制品信息生成 `live://` 短引用。快照附带捕获时的 runtime。通过 `LivePlan.Checkpoint` 保存整机计划，选取纯磁盘视图或单盘。重建时指定原冻结 E，放行前核对实际服务集合。升级发布端前先排空旧的 Live 发布。
+
+专用启动器在 FD 3 交付已连接的数据流，在 FD 4 交付本机 Unix 控制流。`publish --live=fd:3 --live-gate-fd=4` 接收一次 PREPARE，用 READY 返回所选报告，完整收到 GO 后才开始传输。启动器随描述符读取消费 PREPARE 类型字节时设置 `KUASAR_LIVE_PREPARE_TYPE=1`。GO 前中止或断开控制流，数据连接不会发送内容。独立 FD 模式保持原行为。
+
+`LiveCheckpointStatus` 在本地核对指定的绑定。在线写入者可供读取时，接收端仍可能尚未本地化。`ctl.ReconcileLiveDisk` 无需补交描述符即可核对原运行代次和绑定请求。未决请求继续等待，确认未提交后同一尝试不能再迟到提交。
+
+模板预留空槽时，首次启动配置中还没有这块盘的 Live 引用。接收者已提前就绪的情况下，
+使用 `run --live-prestarted`，同时传入 `--enable-checkpoint` 及与接收者一致的
+`--sandbox-id`。运行时就绪后即可通过已有绑定接盘。此选项与 `--live-from` 互斥。

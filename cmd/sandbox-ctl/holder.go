@@ -193,6 +193,11 @@ func holderCmd(args []string) int {
 		}
 		if sources != nil {
 			defer sources.Close()
+			// NewSourceSet now owns a duplicate. Do not extend the upstream
+			// lifetime beyond its close, even while returning holder status.
+			if file != nil {
+				_ = file.Close()
+			}
 		}
 	}
 	var account *resource.HolderClient

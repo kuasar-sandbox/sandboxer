@@ -308,3 +308,26 @@ func TestLiveBindRejectsMalformedAncillaryWithoutLeakingFDs(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveReconcileRetainsIntentWithoutDescriptors(t *testing.T) {
+	req := liveBindRequest()
+	index := uint32(0)
+	req.LiveFrom = []LiveBindSource{{Source: "disk", FDIndex: &index}}
+	path := liveBindTestServer(t, func(_ context.Context, got BindDiskRequest, files []*os.File) error {
+		if len(files) != 0 || !got.ReconcileOnly || got.AttemptID != req.AttemptID || len(got.LiveFrom) != 1 || got.LiveFrom[0].FDIndex == nil {
+			t.Error("invalid query")
+		}
+		return ErrDiskNotFound
+	})
+	if err := ReconcileLiveDisk(context.Background(), path, req); !errors.Is(err, ErrDiskInvalid) {
+		t.Fatal(err)
+	}
+	req.ExpectedRunID = "run"
+	if err := ReconcileLiveDisk(context.Background(), path, req); !errors.Is(err, ErrDiskNotFound) {
+		t.Fatal(err)
+	}
+	req.ReconcileOnly = true
+	if err := req.ValidateLive(1); !errors.Is(err, ErrDiskInvalid) {
+		t.Fatal(err)
+	}
+}
