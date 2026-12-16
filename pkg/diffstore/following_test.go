@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 )
 
 func TestFollowingDiskWritesStayPrivateUntilGroupTakeover(t *testing.T) {
@@ -353,5 +356,145 @@ func TestTakeoverPublishesReadyAfterEveryWorkerTransition(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type countedFollowingView struct {
+	*View
+	runs  int
+	onRun context.CancelFunc
+}
+
+func (v *countedFollowingView) RunAt(off, limit uint64) (sparse.Run, error) {
+	return v.RunAtContext(context.Background(), off, limit)
+}
+
+func (v *countedFollowingView) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	v.runs++
+	if v.onRun != nil {
+		v.onRun()
+	}
+	return v.View.RunAtContext(ctx, off, limit)
+}
+
+func TestFollowingDiskStartsFromPinnedCoverageWithoutRuns(t *testing.T) {
+	const pages = MaxPresencePages + 4
+	const size = pages * PageSize
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "disk.diff")
+	store, err := Create(path, Options{DiffID: "root", LogicalSize: size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// Mapped zero bytes are Data. The discarded pages mask the parent,
+	// and the final page remains a Hole in C1 even after the active write.
+	if _, err = store.WriteAt(make([]byte, (pages-3)*PageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Discard(ctx, (pages-3)*PageSize, 2*PageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Checkpoint(ctx, "C1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.WriteAt(make([]byte, PageSize), (pages-1)*PageSize); err != nil {
+		t.Fatal(err)
+	}
+	named, err := store.Export(ctx, "C1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	upper := &countedFollowingView{View: named}
+	info := named.Info()
+	info.CurrentCheckpoint = "C1"
+	view, err := NewFrozenView(upper, info, "capture", named.FrozenGeneration())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := OpenFollowingDisk(FollowingDisk{Path: path, CheckpointID: "C1", DiffID: "root", Size: size, Upper: view}, nil, WithCheckpoint("root", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	if upper.runs != 0 {
+		t.Fatalf("opened frozen disk with %d layout queries", upper.runs)
+	}
+	for i := range pages {
+		if bitmapBlockDirty(disk.bitmap, int64(i)) != (i < pages-1) {
+			t.Fatalf("wrong C1 coverage on page %d", i)
+		}
+	}
+	var payload [pages]bool
+	if err = disk.following.payloadPresence(ctx, 0, payload[:]); err != nil {
+		t.Fatal(err)
+	}
+	if upper.runs != 4 {
+		t.Fatalf("got %d layout queries, want two Data, one Zero and one Hole", upper.runs)
+	}
+	for i, present := range payload {
+		if present != (i < pages-3) {
+			t.Fatalf("wrong payload state on page %d", i)
+		}
+	}
+	// Cancel inside the external provider so a dropped context at either
+	// wrapper would let the named lookup succeed.
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	upper.onRun = cancel
+	if err = disk.following.payloadPresence(request, 0, payload[:1]); !errors.Is(err, context.Canceled) {
+		t.Fatalf("provider lost layout request cancellation: %v", err)
+	}
+	request, cancel = context.WithCancel(ctx)
+	defer cancel()
+	upper.onRun = cancel
+	if _, err = readTemplateBase(request, view, nil, make([]byte, 1), 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("template lookup lost request cancellation: %v", err)
+	}
+}
+
+func TestFollowingBitmapRejectsTruncatedOrExcessCoverage(t *testing.T) {
+	for _, raw := range [][]byte{{}, {1}, {1, 2}, {1, 1, 0}} {
+		if _, err := frontendBitmap(raw, 9*PageSize); err == nil {
+			t.Fatalf("accepted invalid bitmap %x", raw)
+		}
+	}
+}
+
+type blockedLayoutSource struct {
+	ExportView
+	entered, closed chan struct{}
+}
+
+func (*blockedLayoutSource) Size() uint64 { return PageSize }
+func (s *blockedLayoutSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	close(s.entered)
+	select {
+	case <-s.closed:
+		return nil, io.ErrClosedPipe
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (s *blockedLayoutSource) Close() error { close(s.closed); return nil }
+
+func TestFrozenViewCloseInterruptsExternalLayout(t *testing.T) {
+	src := &blockedLayoutSource{entered: make(chan struct{}), closed: make(chan struct{})}
+	view, err := NewFrozenView(src, Info{LogicalSize: PageSize, DiffID: "root", CurrentCheckpoint: "C"}, "capture", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := view.RunAt(0, PageSize); done <- err }()
+	<-src.entered
+	go view.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("external layout query blocked View.Close")
 	}
 }

@@ -87,12 +87,29 @@ func TestFrozenDiskHandoffKeepsWriterAndFrozenUpper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pack.Close()
-	upper, err := pack.Upper(writer)
+	before := writer.Stats()
+	upper, err := pack.FrozenUpper(writer)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The sealed Data, Hole and overlaid Zero need neither the persisted
+	// mapping tree nor its cached root. Block 3 is the first payload query.
+	for i, kind := range []sparse.RunKind{sparse.Data, sparse.Hole, sparse.Zero} {
+		run, err := upper.RunAt(uint64(i)*PageSize, upper.Size())
+		if err != nil || run.Kind() != kind || run.End() != uint64(i+1)*PageSize {
+			t.Fatalf("frozen run %d: %v %v", i, run, err)
+		}
+	}
+	if after := writer.Stats(); after.IndexRead != before.IndexRead || after.CacheHits != before.CacheHits || after.DataRead != before.DataRead {
+		t.Fatalf("frozen coverage visited persisted mappings: before=%+v after=%+v", before, after)
+	}
 	check := func() {
 		t.Helper()
+		bitmap, err := upper.PresenceBitmap(ctx)
+		if err != nil || !bytes.Equal(bitmap, []byte{0b1101}) {
+			t.Fatalf("lost dirty Data, Zero or committed coverage: %x %v", bitmap, err)
+		}
+		clear(bitmap) // Caller mutation must not affect this or any subsequent lookup.
 		want := bytes.Repeat([]byte{'b'}, 4096)
 		copy(want[19:], []byte("capture"))
 		p := make([]byte, 4*4096)

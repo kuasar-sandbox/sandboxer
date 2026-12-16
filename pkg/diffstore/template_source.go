@@ -9,6 +9,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
 )
 
 // TemplateSource is one immutable logical provisioning image. It strengthens
@@ -66,7 +67,7 @@ func readTemplateBase(ctx context.Context, source sparse.Source, base BlockReade
 		kind := sparse.Hole
 		if source != nil && pos < source.Size() {
 			length = min(length, source.Size()-pos)
-			run, err := source.RunAt(pos, length)
+			run, err := versioned.RunAtContext(ctx, source, pos, length)
 			if err != nil {
 				return done, err
 			}

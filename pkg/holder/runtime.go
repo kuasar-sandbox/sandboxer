@@ -1,6 +1,7 @@
 package holder
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -223,6 +224,77 @@ func (o *object) ensure(ctx context.Context) (*live.SwitchingSource, Metadata, e
 	defer o.mu.Unlock()
 	return o.source, o.metadata, o.openErr
 }
+
+// A nil result means an older provider or a non-disk source. Only a verified
+// disk binding can opt into deferred lookup. Other sources keep their run list.
+func diskPresence(ctx context.Context, source sparse.Source) ([]byte, error) {
+	d, ok := source.(interface {
+		PresenceBitmap(context.Context) ([]byte, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	p, err := d.PresenceBitmap(ctx)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	if err = validateDiskPresence(source.Size(), p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func validateDiskPresence(size uint64, p []byte) error {
+	n, err := diskPresenceBytes(size)
+	if err != nil || uint64(len(p)) != n {
+		return ErrProtocol
+	}
+	pages := size / diskPageSize
+	if tail := pages % 8; tail != 0 && p[len(p)-1]>>tail != 0 {
+		return ErrProtocol
+	}
+	return nil
+}
+
+func newHolderStream(ctx context.Context, origin Origin, size, payload uint64, stream fetch.Stream) (*live.SwitchingSource, error) {
+	if origin.Kind == "disk" && stream != nil {
+		p, err := diskPresence(ctx, stream)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			if size != stream.Size() || payload != size {
+				return nil, ErrConflict
+			}
+			return live.NewSwitchingDisk(stream, p)
+		}
+	}
+	return live.NewSwitchingStream(size, payload, stream)
+}
+
+// Coverage is the same Hole vs. non-Hole invariant used by equalLayout.
+// Never consult the old provider after disconnect or compare two views of
+// the already-switched inner source.
+func equalHolderLayout(ctx context.Context, origin Origin, a, b sparse.Source) error {
+	if origin.Kind == "disk" {
+		before, err := diskPresence(ctx, a)
+		if err != nil {
+			return err
+		}
+		if before != nil {
+			after, err := diskPresence(ctx, b)
+			if err != nil {
+				return err
+			}
+			if a.Size() != b.Size() || !bytes.Equal(before, after) {
+				return ErrConflict
+			}
+			return nil
+		}
+	}
+	return equalLayout(a, b)
+}
+
 func (o *object) initialize(done chan struct{}) {
 	source, metadata, err := o.task.Prepare(o.ctx)
 	if err == nil && (metadata.Validate() != nil || source == nil || source.Size() != metadata.Size) {
@@ -230,7 +302,7 @@ func (o *object) initialize(done chan struct{}) {
 	}
 	var stable *live.SwitchingSource
 	if err == nil {
-		stable, err = live.NewSwitchingStream(metadata.Size, metadata.PayloadSize, source)
+		stable, err = newHolderStream(o.ctx, o.task.Record.Origin, metadata.Size, metadata.PayloadSize, source)
 	}
 	if err == nil {
 		// Prepare has transferred ownership of the only frozen source. Retry
@@ -491,7 +563,7 @@ func (o *object) work() {
 				return
 			}
 		}
-		if err = equalLayout(o.source, local); err != nil {
+		if err = equalHolderLayout(o.ctx, record.Origin, o.source, local); err != nil {
 			o.err = err
 			return
 		}
