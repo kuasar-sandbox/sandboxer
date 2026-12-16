@@ -18,6 +18,20 @@ func TestParseStopSignal(t *testing.T) {
 		{"sigkill", int(unix.SIGKILL), false},
 		{"15", 15, false},
 		{"9", 9, false},
+		{"SIGRTMIN", 34, false},
+		{"rtmin+3", 37, false},
+		{"SIGRTMIN+30", 64, false},
+		{"RTMAX", 64, false},
+		{"sigrtmax-3", 61, false},
+		{"SIGRTMAX-30", 34, false},
+		{"SIGRTMIN+31", 0, true},
+		{"SIGRTMAX-31", 0, true},
+		{"RTMIN+", 0, true},
+		{"RTMIN++3", 0, true},
+		{"RTMIN-1", 0, true},
+		{"RTMAX+1", 0, true},
+		{"RTMAX--3", 0, true},
+		{"RTMAX-99999999999999999999", 0, true},
 		{"SIGNOPE", 0, true},
 		{"0", 0, true},
 		{"-3", 0, true},
@@ -37,6 +51,40 @@ func TestParseStopSignal(t *testing.T) {
 		if got != c.want {
 			t.Errorf("config.ParseStopSignal(%q) = %d, want %d", c.in, got, c.want)
 		}
+	}
+}
+
+func TestRealtimeStopSignalLaunch(t *testing.T) {
+	image, err := LoadImageConfigBytes([]byte(`{"Cmd":["/app"],"StopSignal":"SIGRTMIN+3"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		override string
+		want     int
+		saved    string
+	}{
+		{"", 37, "37"},
+		{"SIGTERM", 15, "15"},
+		{"SIGRTMAX-1", 63, "63"},
+	} {
+		cfg := &config.SandboxConfig{Launch: config.LaunchConfig{StopSignal: tc.override}}
+		spec, err := MergeLaunch(image, cfg.Launch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spec.Exec != "/app" || spec.StopSignal != tc.want {
+			t.Fatalf("override %q: got exec %q, signal %d", tc.override, spec.Exec, spec.StopSignal)
+		}
+		if err := MaterializeImageDefaults(cfg, image); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Launch.StopSignal != tc.saved {
+			t.Fatalf("override %q: saved %q, want %q", tc.override, cfg.Launch.StopSignal, tc.saved)
+		}
+	}
+	if _, err := config.ParseRestoreSignal("SIGRTMIN+3"); err == nil {
+		t.Fatal("stop signal syntax leaked into restore_signal")
 	}
 }
 

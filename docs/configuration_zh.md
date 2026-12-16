@@ -367,6 +367,14 @@ sandbox-ctl disk bind --path-id receiver --disk input --disk-spec "$OUT/work.dis
 | `init[].timeout` | Duration；空/零无限制 | 非零退出或 timeout 中止初始化 |
 | `metadata` | String map；空 | Opaque portable 值，runtime 不解释 |
 
+### 停止信号
+
+非空的 `launch.stop_signal` 在解析前覆盖镜像的 OCI `StopSignal`。两者都为空时，
+Guest 向主进程发送 `SIGTERM`。在 Linux amd64 和 arm64 上，两个字段均支持
+`SIGRTMIN`（34）、`SIGRTMAX`（64）、`SIGRTMIN+n` 和 `SIGRTMAX-n`，
+十进制偏移量范围为 0 到 30。例如，`SIGRTMIN+3` 解析为 37。
+宿主将解析后的数字保存在可移植启动配置中。已有镜像无需重新展平。
+
 ### 恢复信号策略
 
 支持 `restore_signal: SIGUSR1`、`restore_signal: USR1` 或 `restore_signal: "10"`。
