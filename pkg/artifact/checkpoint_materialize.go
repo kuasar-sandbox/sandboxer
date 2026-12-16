@@ -234,7 +234,7 @@ func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, 
 			return nil, errors.New("checkpoint immutable layer exceeds writable capacity")
 		}
 	}
-	return fetch.NewLayered(streams...), nil
+	return publicationLayers(streams, p.live != nil), nil
 }
 
 func (p *Publisher) keepPortable(ctx context.Context, raw string, scope publishScope) (string, bool, error) {

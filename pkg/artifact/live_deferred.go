@@ -6,6 +6,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"io"
@@ -161,7 +162,10 @@ func (s *deferredLiveDisk) ReadAt(ctx context.Context, b []byte, off uint64) (in
 	return n, err
 }
 func (s *deferredLiveDisk) RunAt(off, limit uint64) (sparse.Run, error) {
-	stream, err := s.open(s.ctx)
+	return s.RunAtContext(s.ctx, off, limit)
+}
+func (s *deferredLiveDisk) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	stream, err := s.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +178,7 @@ func (s *deferredLiveDisk) RunAt(off, limit uint64) (sparse.Run, error) {
 	if off >= stream.Size() {
 		return liveDeferredHole{off, off + min(limit, s.size-off)}, nil
 	}
-	return stream.RunAt(off, min(limit, stream.Size()-off))
+	return carrier.RunAtContext(ctx, stream, off, min(limit, stream.Size()-off))
 }
 
 type liveDeferredHole struct{ start, end uint64 }

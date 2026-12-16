@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
@@ -23,15 +24,6 @@ type checkpointExportView struct {
 
 func (v checkpointExportView) RunAt(off, limit uint64) (sparse.Run, error) {
 	return v.View.RunAtContext(v.ctx, off, limit)
-}
-
-func checkpointLayout(ctx context.Context, source sparse.Source, off, limit uint64) (sparse.Run, error) {
-	if src, ok := source.(interface {
-		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
-	}); ok {
-		return src.RunAtContext(ctx, off, limit)
-	}
-	return source.RunAt(off, limit)
 }
 
 // checkpointStream borrows a pinned, concurrent random-access DIFF view.
@@ -157,7 +149,7 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 		if ctx.Err() != nil {
 			return
 		}
-		run, err := checkpointLayout(ctx, s.Source, off, checkpointWindowSize)
+		run, err := carrier.RunAtContext(ctx, s.Source, off, checkpointWindowSize)
 		if err != nil {
 			// Like a canceled payload read, a canceled speculative lookup
 			// is a cache miss for the next caller.
