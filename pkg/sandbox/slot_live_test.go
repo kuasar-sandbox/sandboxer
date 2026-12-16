@@ -498,3 +498,75 @@ func TestLiveSlotRejectsMismatchedCapacity(t *testing.T) {
 		})
 	}
 }
+
+// Hold an opening guard beyond the caller's cleanup budget. Nothing else
+// in this test runs checkpoint GC until after the assertions.
+func TestLiveSlotRetirementOutlivesOpeningGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
+	defer cancel()
+	r := newLiveSlotRuntime(t, ctx, 1)
+	fixed := int64(16384)
+	r.diskInventory[0].dynamic = false
+	r.diskInventory[0].SizeBytes = &fixed
+	payload := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(payload) })
+	defer unblock()
+	endpoint, ref, entered, release := serveLiveSlotSource(t, ctx, heldSlotPayload{release: payload})
+	defer release()
+	req := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID(), ExpectedRunID: r.RunID()}
+	result := make(chan error, 1)
+	go func() { result <- r.BindDisk(ctx, req) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	store, err := holder.NewStore(filepath.Join(r.checkpointDirectoryOwner().Directory, ".live", "binds", req.AttemptID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := store.PinOpening()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop := sync.OnceFunc(func() {
+		if err := guard.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	defer drop()
+	release()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ctl.ErrDiskCapacity) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	probe := req
+	probe.ReconcileOnly = true
+	if err := r.BindDisk(ctx, probe); !errors.Is(err, ctl.ErrDiskNotFound) || r.diskInventory[0].State != diskUnbound {
+		t.Fatal("reconcile", err)
+	}
+	if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskNotFound) {
+		t.Fatal("replay opened a retiring receiver", err)
+	}
+	drop()
+	unblock()
+	for {
+		records, err := store.Records()
+		if err != nil || len(records) != 1 {
+			t.Fatal("records", len(records), err)
+		}
+		if records[0].Deleted {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("receiver still active after guard release")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	r.opsWG.Wait()
+}

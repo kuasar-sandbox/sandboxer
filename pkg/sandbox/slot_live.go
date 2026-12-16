@@ -52,6 +52,42 @@ func retirePrivateBind(storage *artifact.ProcessStorage, directory, sandboxID st
 	}
 }
 
+func absentLiveBind(intent, run string) *liveBindAttempt {
+	fenced := &liveBindAttempt{intent: intent, run: run, slot: -1, done: make(chan struct{}), err: ctl.ErrDiskNotFound}
+	close(fenced.done)
+	return fenced
+}
+
+// A delayed close can outlive the bind RPC. The caller still owns an opsWG
+// slot and fences the attempt ID against reuse before releasing its slot.
+// Runtime shutdown joins this worker before releasing checkpoint storage.
+func (r *Runtime) retryPrivateBindCleanup(storage *artifact.ProcessStorage, directory string) {
+	r.opsWG.Go(func() {
+		for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+			select {
+			case <-r.lifeCtx.Done():
+				return
+			case <-time.After(delay):
+			}
+			r.mu.Lock()
+			running := r.state == runtimeRunning
+			r.mu.Unlock()
+			if !running {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.lifeCtx, 5*time.Second)
+			err := storage.CleanupHolderTasks(ctx, artifact.Checkpoint{Directory: directory, SandboxID: r.sandboxID, Retain: []artifact.CheckpointSource{}})
+			cancel()
+			if err == nil {
+				return
+			}
+			if _, statErr := os.Lstat(directory); os.IsNotExist(statErr) {
+				return
+			}
+		}
+	})
+}
+
 func liveBindIntent(req BindDiskRequest) (string, error) {
 	req.AttemptID, req.ExpectedRunID, req.ReconcileOnly = "", "", false
 	req.LiveFrom = slices.Clone(req.LiveFrom)
@@ -134,9 +170,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			if r.liveBindAttempts == nil {
 				r.liveBindAttempts = map[string]*liveBindAttempt{}
 			}
-			fenced := &liveBindAttempt{intent: intent, run: runID, slot: -1, done: make(chan struct{}), err: ctl.ErrDiskNotFound}
-			close(fenced.done)
-			r.liveBindAttempts[req.AttemptID] = fenced
+			r.liveBindAttempts[req.AttemptID] = absentLiveBind(intent, runID)
 			h.capture.finish(false)
 			return ctl.ErrDiskNotFound
 		}
@@ -234,6 +268,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	h.capture.finish(false)
 	var privateDir string
 	defer func() {
+		var deferred bool
 		// Closing the owner leaves an independent holder running. Retire
 		// only a private, never imported receiver before advertising absence.
 		// Do not hold the capture gate during cancellation or cleanup.
@@ -242,7 +277,11 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 				retErr = errors.Join(retErr, attempt.owner.Close())
 			}
 			if privateDir != "" {
-				retErr = errors.Join(retErr, retirePrivateBind(baseAccess, privateDir, r.sandboxID))
+				if err := retirePrivateBind(baseAccess, privateDir, r.sandboxID); err != nil {
+					retErr = errors.Join(retErr, err)
+					deferred = true
+					r.retryPrivateBindCleanup(baseAccess, privateDir)
+				}
 			}
 		}
 		// Joining this attempt cannot race retirement: opsWG includes this cleanup.
@@ -253,7 +292,13 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 				r.diskInventory[ordinal].liveAttempt = ""
 				r.diskStateMu.Unlock()
 			}
-			delete(r.liveBindAttempts, req.AttemptID)
+			if deferred {
+				// Reconciliation may confirm absence, but a replay must
+				// never reopen a directory owned by the cleanup worker.
+				r.liveBindAttempts[req.AttemptID] = absentLiveBind(intent, runID)
+			} else {
+				delete(r.liveBindAttempts, req.AttemptID)
+			}
 		}
 		attempt.err = retErr
 		if attempt.committed {
