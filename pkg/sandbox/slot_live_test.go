@@ -17,6 +17,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
 )
@@ -132,6 +133,11 @@ func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
 
 func serveSlowLiveSlot(t *testing.T, ctx context.Context, stops ...*func()) (string, string, <-chan struct{}, func()) {
 	t.Helper()
+	return serveLiveSlotSource(t, ctx, liveSlotBytes{}, stops...)
+}
+
+func serveLiveSlotSource(t *testing.T, ctx context.Context, source sparse.Source, stops ...*func()) (string, string, <-chan struct{}, func()) {
+	t.Helper()
 	ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: "publisher", CheckpointID: "frozen", ArtifactID: "overlay/g1"})
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +150,7 @@ func serveSlowLiveSlot(t *testing.T, ctx context.Context, stops ...*func()) (str
 			return nil, ctx.Err()
 		case <-release:
 		}
-		return &live.Artifact{Metadata: live.Metadata{Ref: ref.String(), Role: "overlay", Entry: "overlay", Size: 8192, PayloadSize: 8192}, Source: liveSlotBytes{}, Close: func() error { return nil }}, nil
+		return &live.Artifact{Metadata: live.Metadata{Ref: ref.String(), Role: "overlay", Entry: "overlay", Size: 8192, PayloadSize: 8192}, Source: source, Close: func() error { return nil }}, nil
 	}}, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -404,5 +410,91 @@ func TestRetainAuthenticatedLiveDiskGraph(t *testing.T) {
 	}
 	if err := retainCurrentDiskPlan(ctx, r.diskStorage, record, r.checkpointOwner, run, cfg, c0, "", plan, []int64{8192, 8192}, nil); err != nil || !recorded {
 		t.Fatalf("retention recorded=%v: %v", recorded, err)
+	}
+}
+
+// Keep all payload reads pending until the negative reconciliation. Opening
+// metadata is enough to discover a mismatch when no size was declared.
+type heldSlotPayload struct {
+	liveSlotBytes
+	release <-chan struct{}
+}
+
+func (s heldSlotPayload) RunAt(off, limit uint64) (sparse.Run, error) {
+	run, err := s.liveSlotBytes.RunAt(off, limit)
+	if err != nil {
+		return nil, err
+	}
+	return heldSlotRun{run, s.release}, nil
+}
+
+type heldSlotRun struct {
+	sparse.Run
+	release <-chan struct{}
+}
+
+func (r heldSlotRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-r.release:
+		return r.Run.ReadAt(ctx, b, off)
+	}
+}
+
+func TestLiveSlotRejectsMismatchedCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared bool
+	}{{"declared", true}, {"discovered", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r := newLiveSlotRuntime(t, ctx, 1)
+			fixed := int64(16384)
+			r.diskInventory[0].dynamic = false
+			r.diskInventory[0].SizeBytes = &fixed
+			payload := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(payload) })
+			defer unblock()
+			endpoint, ref, entered, release := serveLiveSlotSource(t, ctx, heldSlotPayload{release: payload})
+			release()
+			req := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID(), ExpectedRunID: r.RunID()}
+			if tc.declared {
+				size := int64(8192)
+				req.Disk.Size = &size
+			}
+			if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskCapacity) {
+				t.Fatal("capacity", err)
+			}
+			req.ReconcileOnly = true
+			if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskNotFound) || r.diskInventory[0].State != diskUnbound {
+				t.Fatal("not absent", err)
+			}
+			unblock()
+			dir := filepath.Join(r.checkpointDirectoryOwner().Directory, ".live", "binds", req.AttemptID)
+			if tc.declared {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) || len(entered) != 0 {
+					t.Fatal("known mismatch opened publisher or receiver", err)
+				}
+				return
+			}
+			if len(entered) == 0 {
+				t.Fatal("missing capacity probe")
+			}
+			store, err := holder.NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := store.Records()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rec := range records {
+				if !rec.Deleted {
+					t.Fatal("private transfer still retained", rec.ID)
+				}
+			}
+		})
 	}
 }
