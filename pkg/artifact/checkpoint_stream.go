@@ -8,10 +8,23 @@ import (
 	"sync"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
 const checkpointWindowSize = diffstore.MaxPresencePages * diffstore.PageSize
+
+// checkpointExportView scopes sparse.Source lookups to a single export.
+// A pin may be reused by later operations. Live readers also outlive the
+// publication call, so neither should retain this context.
+type checkpointExportView struct {
+	*diffstore.View
+	ctx context.Context
+}
+
+func (v checkpointExportView) RunAt(off, limit uint64) (sparse.Run, error) {
+	return v.View.RunAtContext(v.ctx, off, limit)
+}
 
 // checkpointStream borrows a pinned, concurrent random-access DIFF view.
 // Only Data reads start work, so metadata walks never read payload.
@@ -136,8 +149,13 @@ func (s *checkpointStream) prefetch(ctx context.Context, off uint64) {
 		if ctx.Err() != nil {
 			return
 		}
-		run, err := s.Source.RunAt(off, checkpointWindowSize)
+		run, err := carrier.RunAtContext(ctx, s.Source, off, checkpointWindowSize)
 		if err != nil {
+			// Like a canceled payload read, a canceled speculative lookup
+			// is a cache miss for the next caller.
+			if cause := ctx.Err(); cause != nil && errors.Is(err, cause) {
+				return
+			}
 			w.err = err
 			return
 		}

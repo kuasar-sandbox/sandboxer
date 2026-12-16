@@ -25,6 +25,7 @@ type readResult struct {
 	err  error
 }
 type pendingRead struct {
+	layout bool
 	size   uint32
 	result chan readResult
 }
@@ -35,6 +36,8 @@ type rpcSource struct {
 	conn     net.Conn
 	metadata Metadata
 	layout   []layoutRun
+	presence []byte
+	window   []layoutRun // last validated disk query, protected by mu
 	writeMu  sync.Mutex
 	mu       sync.Mutex
 	pending  map[uint64]*pendingRead
@@ -84,7 +87,21 @@ func dialProvider(ctx context.Context, p Provider) (*net.UnixConn, error) {
 	return u, nil
 }
 
+var errLegacyOpen = errors.New("holder: peer closed before disk OPEN reply")
+
 func connectSource(ctx context.Context, r Record) (*rpcSource, *Provider, error) {
+	if r.Origin.Kind == "disk" {
+		source, redirect, err := openRPC(ctx, r, "open-disk")
+		if err != errLegacyOpen {
+			return source, redirect, err
+		}
+		// Older holders close on an unknown opcode without sending any
+		// response. Retry OPEN once against the same verified process.
+	}
+	return openRPC(ctx, r, "open")
+}
+
+func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, error) {
 	if r.Provider == nil {
 		return nil, nil, ErrUnavailable
 	}
@@ -100,11 +117,17 @@ func connectSource(ctx context.Context, r Record) (*rpcSource, *Provider, error)
 			conn.Close()
 		}
 	}()
-	if err = writeFrame(conn, message{Version: Version, Type: "open", ArtifactID: r.ID}, nil); err != nil {
+	if err = writeFrame(conn, message{Version: Version, Type: op, ArtifactID: r.ID}, nil); err != nil {
 		return nil, nil, err
 	}
-	m, err := readHeader(conn)
+	// Count both the length prefix and the JSON body. Even a partial
+	// response rules out a legacy retry.
+	header := &io.LimitedReader{R: conn, N: 4 + MaxJSON}
+	m, err := readHeader(header)
 	if err != nil {
+		if op == "open-disk" && header.N == 4+MaxJSON && err == io.EOF && ctx.Err() == nil {
+			return nil, nil, errLegacyOpen
+		}
 		return nil, nil, err
 	}
 	if m.Type == "error" {
@@ -123,25 +146,32 @@ func connectSource(ctx context.Context, r Record) (*rpcSource, *Provider, error)
 		return nil, nil, ErrStale
 	}
 	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), slots: make(chan struct{}, MaxPending), changed: make(chan struct{}, 1)}
-	var covered uint64
-	for covered < s.Size() {
-		m, err = readHeader(conn)
+	if op == "open-disk" {
+		s.presence, err = readDiskPresence(conn, s.Size())
 		if err != nil {
 			return nil, nil, err
 		}
-		if m.Type != "layout" {
-			return nil, nil, ErrProtocol
+	} else {
+		var covered uint64
+		for covered < s.Size() {
+			m, err = readHeader(conn)
+			if err != nil {
+				return nil, nil, err
+			}
+			if m.Type != "layout" {
+				return nil, nil, ErrProtocol
+			}
+			body := make([]byte, m.Bytes)
+			if _, err = io.ReadFull(conn, body); err != nil {
+				return nil, nil, err
+			}
+			var runs []layoutRun
+			runs, covered, err = decodeLayout(body, covered, s.Size())
+			if err != nil {
+				return nil, nil, err
+			}
+			s.layout = append(s.layout, runs...)
 		}
-		body := make([]byte, m.Bytes)
-		if _, err = io.ReadFull(conn, body); err != nil {
-			return nil, nil, err
-		}
-		var runs []layoutRun
-		runs, covered, err = decodeLayout(body, covered, s.Size())
-		if err != nil {
-			return nil, nil, err
-		}
-		s.layout = append(s.layout, runs...)
 	}
 	if !stop() || ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -190,7 +220,7 @@ func (s *rpcSource) receive() {
 			}
 			continue
 		}
-		if (m.Type != "data" && m.Type != "error") || m.ID == nil {
+		if (m.Type != "data" && m.Type != "disk-layout" && m.Type != "error") || m.ID == nil {
 			s.fail(ErrProtocol)
 			return
 		}
@@ -202,8 +232,8 @@ func (s *rpcSource) receive() {
 			return
 		}
 		result := readResult{}
-		if m.Type == "data" {
-			if m.Bytes != p.size {
+		if m.Type != "error" {
+			if (m.Type == "disk-layout") != p.layout || !p.layout && m.Bytes != p.size {
 				s.fail(ErrProtocol)
 				return
 			}
@@ -224,19 +254,19 @@ func (s *rpcSource) receive() {
 		s.mu.Unlock()
 	}
 }
-func (s *rpcSource) read(ctx context.Context, b []byte, off uint64) error {
+func (s *rpcSource) request(ctx context.Context, op string, off uint64, length uint32) ([]byte, error) {
 	select {
 	case s.slots <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-s.done:
-		return s.failure()
+		return nil, s.failure()
 	}
 	s.writeMu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.writeMu.Unlock()
 		<-s.slots
-		return err
+		return nil, err
 	}
 	s.mu.Lock()
 	if s.err != nil {
@@ -244,7 +274,7 @@ func (s *rpcSource) read(ctx context.Context, b []byte, off uint64) error {
 		s.mu.Unlock()
 		s.writeMu.Unlock()
 		<-s.slots
-		return err
+		return nil, err
 	}
 	s.next++
 	id := s.next
@@ -253,38 +283,46 @@ func (s *rpcSource) read(ctx context.Context, b []byte, off uint64) error {
 		s.writeMu.Unlock()
 		<-s.slots
 		s.fail(ErrProtocol)
-		return ErrProtocol
+		return nil, ErrProtocol
 	}
-	p := &pendingRead{size: uint32(len(b)), result: make(chan readResult, 1)}
+	p := &pendingRead{size: length, layout: op == "get-layout", result: make(chan readResult, 1)}
 	s.pending[id] = p
 	s.mu.Unlock()
-	err := writeFrame(s.conn, message{Type: "read", ID: &id, Offset: &off, Length: p.size}, nil)
+	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size}, nil)
 	s.writeMu.Unlock()
 	if err != nil {
 		s.fail(err)
 	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case r := <-p.result:
 		if r.err != nil {
-			return r.err
+			return nil, r.err
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		copy(b, r.data)
-		return nil
+		return r.data, nil
 	}
 }
 func (s *rpcSource) failure() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
 func (s *rpcSource) Size() uint64   { return s.metadata.Size }
 func (s *rpcSource) RunAt(off, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), off, limit)
+}
+func (s *rpcSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if off >= s.Size() {
 		return nil, io.EOF
 	}
 	if limit == 0 {
 		return nil, ErrProtocol
+	}
+	if s.presence != nil {
+		return s.diskRun(ctx, off, min(limit, s.Size()-off))
 	}
 	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > off })
 	if i == len(s.layout) {
@@ -305,16 +343,26 @@ func (s *rpcSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 	length := int(min(uint64(len(b)), s.Size()-off))
 	n := 0
 	for n < length {
-		r, err := s.RunAt(off+uint64(n), uint64(length-n))
+		count := min(length-n, MaxRead)
+		if s.presence == nil {
+			r, err := s.RunAt(off+uint64(n), uint64(count))
+			if err != nil {
+				return n, err
+			}
+			count = int(r.End() - r.Offset())
+			if r.Kind() != sparse.Data {
+				clear(b[n : n+count])
+				n += count
+				continue
+			}
+		}
+		// The local disk source reads through holes and explicit zeroes.
+		// A byte read never needs to request layout first.
+		data, err := s.request(ctx, "read", off+uint64(n), uint32(count))
 		if err != nil {
 			return n, err
 		}
-		count := int(min(r.End()-r.Offset(), uint64(MaxRead)))
-		if r.Kind() != sparse.Data {
-			clear(b[n : n+count])
-		} else if err = s.read(ctx, b[n:n+count], r.Offset()); err != nil {
-			return n, err
-		}
+		copy(b[n:n+count], data)
 		n += count
 	}
 	if n < len(b) {
@@ -416,7 +464,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 		stream.Close()
 		return nil, ErrProtocol
 	}
-	switcher, err := live.NewSwitchingStream(r.Metadata.Size, r.Metadata.PayloadSize, stream)
+	switcher, err := newHolderStream(ctx, r.Origin, r.Metadata.Size, r.Metadata.PayloadSize, stream)
 	if err != nil {
 		stream.Close()
 		return nil, err
@@ -454,7 +502,7 @@ func (s *Source) watch(ctx context.Context, store *Store, original Record, open 
 		stream, err = open(ctx, r)
 	}
 	if err == nil {
-		err = equalLayout(s.SwitchingSource, stream)
+		err = equalHolderLayout(ctx, original.Origin, s.SwitchingSource, stream)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -505,40 +553,62 @@ func (s *Source) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) 
 	if err == nil || errors.Is(err, io.EOF) && (off >= s.Size() || uint64(n) >= s.Size()-off) || ctx.Err() != nil || wasLocal {
 		return n, err
 	}
+	if err = s.afterRemoteError(ctx, err); err != nil {
+		return n, err
+	}
+	return s.SwitchingSource.ReadAt(ctx, b, off)
+}
+
+// A transport error can race the local completion notification. Only
+// retry after watch has verified the completed record and switched.
+func (s *Source) afterRemoteError(ctx context.Context, err error) error {
 	s.mu.Lock()
 	closed, local := s.closed, s.local
 	s.mu.Unlock()
 	if closed {
-		return n, io.ErrClosedPipe
+		return io.ErrClosedPipe
 	}
 	if !local {
 		select {
 		case <-s.remote.done:
 			select {
 			case <-ctx.Done():
-				return n, ctx.Err()
+				return ctx.Err()
 			case <-s.done:
 			}
 		default:
-			return n, err
+			return err
 		}
 	}
 	s.mu.Lock()
 	closed, local, switchErr := s.closed, s.local, s.switchErr
 	s.mu.Unlock()
 	if closed {
-		return n, io.ErrClosedPipe
+		return io.ErrClosedPipe
 	}
 	if switchErr != nil {
-		return n, switchErr
+		return switchErr
 	}
 	if !local {
-		return n, err
+		return err
 	}
-	return s.SwitchingSource.ReadAt(ctx, b, off)
+	return nil
 }
+
 func (s *Source) RunAt(off, limit uint64) (sparse.Run, error) {
-	r, err := s.SwitchingSource.RunAt(off, limit)
+	return s.RunAtContext(context.Background(), off, limit)
+}
+
+func (s *Source) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	s.mu.Lock()
+	wasLocal := s.local
+	s.mu.Unlock()
+	r, err := s.SwitchingSource.RunAtContext(ctx, off, limit)
+	if err != nil && ctx.Err() == nil && !wasLocal {
+		if err = s.afterRemoteError(ctx, err); err == nil {
+			r, err = s.SwitchingSource.RunAtContext(ctx, off, limit)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

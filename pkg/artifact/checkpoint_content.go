@@ -21,9 +21,9 @@ type checkpointContent struct {
 	pin *pinnedPayload
 }
 
-func (pins *PinnedDiffCheckpoints) content(view *diffstore.View) *checkpointContent {
+func (pins *PinnedDiffCheckpoints) content(ctx context.Context, view *diffstore.View) *checkpointContent {
 	value, _ := pins.payloads.LoadOrStore(view, &pinnedPayload{gate: make(chan struct{}, 1)})
-	return &checkpointContent{checkpointStream: &checkpointStream{Source: view}, pin: value.(*pinnedPayload)}
+	return &checkpointContent{checkpointStream: &checkpointStream{Source: checkpointExportView{view, ctx}}, pin: value.(*pinnedPayload)}
 }
 
 func (c *checkpointContent) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {

@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -577,7 +578,7 @@ func (p *publicationRewrite) chain(ctx context.Context, selector string, base *s
 		}
 		chain.values = append(chain.values, value)
 	}
-	chain.source = layeredRewriteValues(chain.values)
+	chain.source = layeredRewriteValues(chain.values, p.p.live != nil)
 	if chain.reduced && target != "" {
 		if use == rewriteMemory && embedded != nil {
 			chain.target, err = p.memoryTarget(ctx, target, scope, top.payload.Size())
@@ -635,7 +636,10 @@ func (c *rewriteChain) validateReferencePositions() error {
 type rewriteSourceStream struct{ sparse.Source }
 
 func (rewriteSourceStream) Close() error { return nil }
-func layeredRewriteValues(values []*rewriteValue) sparse.Source {
+func (s rewriteSourceStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
+}
+func layeredRewriteValues(values []*rewriteValue, live bool) sparse.Source {
 	if len(values) == 1 {
 		return values[0].payload
 	}
@@ -643,7 +647,7 @@ func layeredRewriteValues(values []*rewriteValue) sparse.Source {
 	for i, v := range values {
 		streams[i] = rewriteSourceStream{v.payload}
 	}
-	return fetch.NewLayered(streams...)
+	return publicationLayers(streams, live)
 }
 func (p *publicationRewrite) emitValue(ctx context.Context, value *rewriteValue) (ref string, retErr error) {
 	if value.published != "" {

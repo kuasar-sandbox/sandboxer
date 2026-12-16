@@ -95,17 +95,33 @@ func AppendZIP(payload sparse.Source, tail []byte) (sparse.Source, error) {
 	if err != nil {
 		return nil, err
 	}
+	view := zipView{Source: src, IdentityProvider: src.(tarstream.IdentityProvider), payload: payload}
 	if _, ok := payload.(TarStreamProvider); !ok {
-		return src, nil
+		return &view, nil
 	}
-	return &appended{Source: src, IdentityProvider: src.(tarstream.IdentityProvider), payload: payload, tail: tail}, nil
+	return &appended{zipView: view, tail: tail}, nil
 }
 
-type appended struct {
+// Keep layout forwarding separate from native producer capability.
+type zipView struct {
 	sparse.Source
 	tarstream.IdentityProvider
 	payload sparse.Source
-	tail    []byte
+}
+
+func (a *zipView) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if off >= a.payload.Size() || limit == 0 {
+		return a.Source.RunAt(off, limit)
+	}
+	return sectionRunAt(ctx, tailzip.Section{Source: a.payload, Length: a.payload.Size()}, off, limit)
+}
+
+type appended struct {
+	zipView
+	tail []byte
 }
 
 func (a *appended) PrepareTarStream(ctx context.Context, name string) (*tarstream.Prepared, error) {
@@ -143,6 +159,28 @@ func sectionOwner(src sparse.Source) sparse.Source {
 type Section struct {
 	tailzip.Section
 	TarStreamProvider
+}
+
+// Adapt only the local copy used by tailzip for clipping, run validation
+// and offset translation. The returned run still belongs to the producer.
+type layoutRequest struct {
+	sparse.Source
+	ctx context.Context
+}
+
+func (r layoutRequest) RunAt(off, limit uint64) (sparse.Run, error) {
+	return RunAtContext(r.ctx, r.Source, off, limit)
+}
+
+func sectionRunAt(ctx context.Context, view tailzip.Section, off, limit uint64) (sparse.Run, error) {
+	if view.Source != nil {
+		view.Source = layoutRequest{Source: view.Source, ctx: ctx}
+	}
+	return view.RunAt(off, limit)
+}
+
+func (s Section) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return sectionRunAt(ctx, s.Section, off, limit)
 }
 
 // BindSection preserves full declarations and measures a selected legacy

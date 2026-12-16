@@ -181,8 +181,19 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer view.Close()
+	checkCoverage := func(v *diffstore.View) {
+		t.Helper()
+		p, err := v.PresenceBitmap(ctx)
+		if err != nil || !bytes.Equal(p, []byte{3}) {
+			t.Fatalf("disk coverage %x: %v", p, err)
+		}
+	}
+	checkCoverage(view)
+	if n := held.queries.Load(); n != 0 {
+		t.Fatalf("preparation and opening enumerated %d disk runs", n)
+	}
 	pins := &PinnedDiffCheckpoints{Root: view}
-	content := pins.content(view)
+	content := pins.content(ctx, view)
 	defer content.close()
 	prepared, err := content.PrepareTarStream(ctx, "overlay")
 	if err != nil {
@@ -327,6 +338,7 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer later.Close()
+	checkCoverage(later)
 	if got := liveDiffIdentity(g.Generation, g.CheckpointID, later); got != identity {
 		t.Fatal("Live identity changed at local switch")
 	}
@@ -427,8 +439,18 @@ func checkpointHolderPublication(t *testing.T, ctx context.Context, storage *Pro
 // underlying completion hook that releases frozen mappings after readers drain.
 type checkpointHeldRead struct {
 	fetch.Stream
+	queries          atomic.Int64
 	armed            atomic.Bool
 	entered, release chan struct{}
+}
+
+func (r *checkpointHeldRead) PresenceBitmap(ctx context.Context) ([]byte, error) {
+	return r.Stream.(*live.SwitchingSource).PresenceBitmap(ctx)
+}
+
+func (r *checkpointHeldRead) RunAt(off, limit uint64) (sparse.Run, error) {
+	r.queries.Add(1)
+	return r.Stream.RunAt(off, limit)
 }
 
 func (r *checkpointHeldRead) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {

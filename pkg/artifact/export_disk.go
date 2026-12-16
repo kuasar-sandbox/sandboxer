@@ -269,7 +269,7 @@ func (p *Publisher) openSavedDisk(ctx context.Context, cfg *config.PortableSandb
 		if view.Info().BaseID != DiffCheckpointBaseID(disk.PortableRootConfig) {
 			return nil, errors.Join(fmt.Errorf("checkpoint disk %s base binding mismatch", disk.Name), pins.Close())
 		}
-		upper = &checkpointDiskStream{Source: view, close: pins.Close}
+		upper = &checkpointDiskStream{Source: checkpointExportView{view, ctx}, close: pins.Close}
 		if p.live != nil {
 			p.live.retain(pins.Close)
 			upper = &liveFrozenSource{Source: view, identity: liveDiffIdentity(cp.Generation, cp.CheckpointID, view)}
@@ -367,7 +367,7 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 			streams[i] = layer.Stream
 		}
 		// The joined stream owns its children and retains hole/zero semantics.
-		layers = []savedDiskLayer{{Stream: fetch.NewLayered(streams...), size: layers[0].size, live: identity}}
+		layers = []savedDiskLayer{{Stream: publicationLayers(streams, p.live != nil), size: layers[0].size, live: identity}}
 	}
 	return layers, nil
 }
