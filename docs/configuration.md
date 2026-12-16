@@ -412,6 +412,15 @@ The receiver still needs corresponding location mappings, keys and retained pare
 | `init[].timeout` | Duration; empty/zero means no timeout | Nonzero exit or timeout aborts initialization |
 | `metadata` | String map; empty | Opaque portable values; runtime does not interpret them |
 
+### Stop signal
+
+A nonempty `launch.stop_signal` overrides the image's OCI `StopSignal` before
+parsing. If both are empty, the guest sends `SIGTERM` to the primary process.
+On Linux amd64 and arm64, both fields accept `SIGRTMIN` (34), `SIGRTMAX` (64),
+`SIGRTMIN+n` and `SIGRTMAX-n` with decimal offsets from 0 to 30. For example,
+`SIGRTMIN+3` resolves to 37. The host saves the resolved number in the
+portable launch configuration. Existing images need no conversion.
+
 ### Restore signal policy
 
 Use `restore_signal: SIGUSR1`, `restore_signal: USR1` or `restore_signal: "10"`.
