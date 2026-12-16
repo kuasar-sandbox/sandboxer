@@ -193,7 +193,7 @@ func TestCheckpointHolderServesBeforeReplayAndReleasesWriter(t *testing.T) {
 		t.Fatalf("preparation and opening enumerated %d disk runs", n)
 	}
 	pins := &PinnedDiffCheckpoints{Root: view}
-	content := pins.content(view)
+	content := pins.content(ctx, view)
 	defer content.close()
 	prepared, err := content.PrepareTarStream(ctx, "overlay")
 	if err != nil {

@@ -207,7 +207,7 @@ func TestProviderPinReuseAndRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pins.Close()
-	first := pins.content(pins.Root)
+	first := pins.content(ctx, pins.Root)
 	defer first.close()
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -227,7 +227,7 @@ func TestProviderPinReuseAndRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	fresh := other.content(other.Root)
+	fresh := other.content(ctx, other.Root)
 	defer fresh.close()
 	if fresh.pin.commitment != nil {
 		t.Fatal("commitment leaked to another pin")
