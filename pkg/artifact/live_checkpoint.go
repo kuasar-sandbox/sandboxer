@@ -17,39 +17,55 @@ type LiveCheckpoint struct {
 }
 
 type LiveCheckpointDisk struct {
-	Name      string  `json:"name"`
-	SizeBytes int64   `json:"sizeBytes"`
-	Unbound   bool    `json:"unbound,omitempty"`
-	Disk      *DiskV1 `json:"disk,omitempty"`
+	Name        string   `json:"name"`
+	SizeBytes   int64    `json:"sizeBytes"`
+	Unbound     bool     `json:"unbound,omitempty"`
+	Disk        *DiskV1  `json:"disk,omitempty"`
+	RemovedRefs []string `json:"removedRefs,omitempty"`
 }
 
-// A portable top above a Live parent has no service object of its own.
-// A managed Live disk needs an exact capacity. Use the selected-disk reader
-// for just that top, without pinning it or opening any parents. Wholly
-// portable graphs can keep their optional size unset and stay offline.
-func (p *Publisher) measureRetainedBases(ctx context.Context) error {
-	reader := *p
-	reader.live, reader.report = nil, nil
+// The whole-E recipe is not always a DiskV1. A legacy retained layer can
+// contain an E trailer, and a retained top over a Live parent
+// needs a capacity. Use the same selected reader and report as admission.
+// Its temporary inventory must never expand the whole-E service.
+func (p *Publisher) projectRetainedDisks(ctx context.Context, src FrozenPublishSource) error {
 	served := func(ref string) bool { _, ok := p.live.objects[ref]; return ok }
 	for _, d := range p.live.sandbox.Boot.Disks {
-		if d.Unbound() || d.Binding != nil || d.Overlay != nil {
+		if d.Unbound() || d.Overlay != nil {
 			continue
 		}
-		if served(d.Base) || !slices.ContainsFunc(d.BaseFromRefs, served) {
+		retained := func(ref string) bool { return !served(ref) }
+		legacy := !d.PureBlock && (retained(d.Base) || slices.ContainsFunc(d.BaseFromRefs, retained))
+		needsSize := d.Binding == nil && retained(d.Base) && slices.ContainsFunc(d.BaseFromRefs, served)
+		if !legacy && !needsSize {
 			continue
 		}
-		d.BaseFromRefs = nil
-		layers, err := reader.openDiskLayers(ctx, d, publishScope{}, nil)
-		if err != nil {
-			return fmt.Errorf("measure retained disk %s: %w", d.Name, err)
+		src.DiskName = d.Name
+		reader := *p
+		target := newLivePublishTarget()
+		target.sandboxID, target.checkpointID = p.live.sandboxID, p.live.checkpointID
+		reader.target, reader.live = target, target
+		view := &LivePlan{owner: target}
+		err := reader.planLiveDisk(ctx, src, view)
+		closeErr := view.Close()
+		if closeErr != nil || ctx.Err() != nil {
+			return errors.Join(err, closeErr, ctx.Err())
 		}
-		if err := closeDiskLayers(layers); err != nil {
-			return err
+		entry := LiveCheckpointDisk{Name: d.Name}
+		if d.Binding != nil {
+			entry.SizeBytes = d.Binding.SizeBytes
 		}
-		if p.live.retainedSizes == nil {
-			p.live.retainedSizes = make(map[string]int64)
+		// An inaccessible retained carrier can still be forwarded as
+		// part of E. Never present its unchecked bytes as a DiskV1.
+		if err == nil {
+			entry.SizeBytes, entry.Disk, entry.RemovedRefs = *view.Disk.Size, view.Disk, view.DiskReport.RemovedRefs
+		} else if !legacy {
+			return fmt.Errorf("project retained disk %s: %w", d.Name, err)
 		}
-		p.live.retainedSizes[d.Name] = int64(layers[0].size)
+		if p.live.retainedDisks == nil {
+			p.live.retainedDisks = make(map[string]LiveCheckpointDisk)
+		}
+		p.live.retainedDisks[d.Name] = entry
 	}
 	return nil
 }
@@ -60,6 +76,10 @@ func (p *LivePlan) Checkpoint() (LiveCheckpoint, error) {
 	}
 	out := LiveCheckpoint{Version: 1, Report: p.Report}
 	for _, d := range p.owner.sandbox.Boot.Disks {
+		if projected, ok := p.owner.retainedDisks[d.Name]; ok {
+			out.Disks = append(out.Disks, projected)
+			continue
+		}
 		entry := LiveCheckpointDisk{Name: d.Name, Unbound: d.Unbound()}
 		switch {
 		case d.Unbound():
@@ -73,8 +93,6 @@ func (p *LivePlan) Checkpoint() (LiveCheckpoint, error) {
 		default:
 			if object, served := p.owner.objects[d.Base]; served {
 				entry.SizeBytes = int64(object.metadata.PayloadSize)
-			} else {
-				entry.SizeBytes = p.owner.retainedSizes[d.Name]
 			}
 		}
 		if !entry.Unbound && d.Overlay == nil && d.Base != "" {
@@ -118,7 +136,7 @@ func (c LiveCheckpoint) SelectDisk(name string) (DiskV1, LiveDiskReport, error) 
 		}
 		d := *entry.Disk
 		layers := append([]string{d.Base}, d.BaseFromRefs...)
-		report, err := (DiskExportResult{Disk: d, DiskRefs: layers, RemovedRefs: []string{}}).Report()
+		report, err := (DiskExportResult{Disk: d, DiskRefs: layers, RemovedRefs: append([]string{}, entry.RemovedRefs...)}).Report()
 		if err != nil {
 			return DiskV1{}, LiveDiskReport{}, err
 		}
