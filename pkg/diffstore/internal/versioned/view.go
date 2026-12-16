@@ -37,6 +37,36 @@ type View struct {
 func (v *View) Info() Info   { return v.info }
 func (v *View) Size() uint64 { return uint64(v.info.LogicalSize) }
 
+// PresenceBitmap returns private logical coverage for this pinned version.
+// An external source without bitmap support returns nil, nil so an older
+// provider can still be opened using its verified sparse runs.
+func (v *View) PresenceBitmap(ctx context.Context) ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, os.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if v.external != nil {
+		if src, ok := v.external.(interface {
+			PresenceBitmap(context.Context) ([]byte, error)
+		}); ok {
+			return src.PresenceBitmap(ctx)
+		}
+		return nil, nil
+	}
+	// Keep the root check on open. Descendant boundaries are validated by
+	// payloadRange when the corresponding interval is requested.
+	if v.root != 0 {
+		if _, err := inspectNode(v, v.root); err != nil {
+			return nil, err
+		}
+	}
+	return append([]byte(nil), v.presence...), nil
+}
+
 // FrozenGeneration identifies the selected fixed version without reading data.
 // An active view has no frozen identity.
 func (v *View) FrozenGeneration() uint64 { return v.generation }
@@ -269,11 +299,30 @@ func (r viewRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) 
 	}
 	return r.v.ReadAt(ctx, b, r.off+off)
 }
+
+// RunAtContext propagates cancellation through optional layout providers.
+// Older sources expose only a synchronous local run list.
+func RunAtContext(ctx context.Context, source sparse.Source, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s, ok := source.(interface {
+		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+	}); ok {
+		return s.RunAtContext(ctx, off, limit)
+	}
+	return source.RunAt(off, limit)
+}
+
 func (v *View) RunAt(off, limit uint64) (sparse.Run, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
-		return nil, os.ErrClosed
+	return v.RunAtContext(context.Background(), off, limit)
+}
+
+// RunAtContext uses the request lifetime for both local index traversal
+// and a pending layout query to an external Holder.
+func (v *View) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if off >= v.Size() {
 		return nil, io.EOF
@@ -281,9 +330,18 @@ func (v *View) RunAt(off, limit uint64) (sparse.Run, error) {
 	if limit == 0 {
 		return nil, fmt.Errorf("diffstore: zero run limit")
 	}
-	if v.external != nil {
-		return v.external.RunAt(off, limit)
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		return nil, os.ErrClosed
 	}
+	if external := v.external; external != nil {
+		// The Holder manages in-flight requests. Let Close interrupt a blocked
+		// lookup even for callers of RunAt without a cancellation context.
+		v.mu.Unlock()
+		return RunAtContext(ctx, external, off, limit)
+	}
+	defer v.mu.Unlock()
 	end := v.Size()
 	if limit < end-off {
 		end = off + limit
@@ -301,7 +359,7 @@ func (v *View) RunAt(off, limit uint64) (sparse.Run, error) {
 	var mapped [MaxPresencePages]bool
 	pages := (end+PageSize-1)/PageSize - block
 	if v.root != 0 {
-		if err := payloadRange(context.Background(), v, v.root, block, block+pages, mapped[:pages], 0, v.Size()/PageSize-1, 0); err != nil {
+		if err := payloadRange(ctx, v, v.root, block, block+pages, mapped[:pages], 0, v.Size()/PageSize-1, 0); err != nil {
 			return nil, err
 		}
 	}

@@ -161,6 +161,9 @@ func TestPresenceDefersUnrelatedCorruptionAndFailsSticky(t *testing.T) {
 	s, path := newTestStore(t, 1024, nil)
 	stopTestGC(s)
 	fillPresenceTree(t, s, 1024)
+	if err := s.Checkpoint(ctx, "pinned"); err != nil {
+		t.Fatal(err)
+	}
 	s.mu.Lock()
 	n, err := readNode(storeReader{s}, s.ctrl.Root)
 	s.mu.Unlock()
@@ -172,6 +175,22 @@ func TestPresenceDefersUnrelatedCorruptionAndFailsSticky(t *testing.T) {
 		t.Fatal(err)
 	}
 	corruptPresencePage(t, path, last, func(b []byte) []byte { b[0] ^= 1; return b })
+	v, err := OpenExport(ctx, path, "pinned", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	bitmap, err := v.PresenceBitmap(ctx)
+	if err != nil || len(bitmap) != 1024/8 {
+		t.Fatalf("pinned coverage visited an unrelated leaf: %v", err)
+	}
+	clear(bitmap)
+	if _, err = v.RunAt(0, PageSize); err != nil {
+		t.Fatal("local query visited an unrelated leaf", err)
+	}
+	if _, err = v.RunAt(1023*PageSize, PageSize); err == nil {
+		t.Fatal("corrupt leaf presented as a valid run")
+	}
 	s, err = Open(path, Options{})
 	if err != nil {
 		t.Fatal("open scanned an unrelated child", err)

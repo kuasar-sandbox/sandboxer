@@ -3,12 +3,14 @@
 package carrier
 
 import (
+	"context"
+	"io"
+
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
-	"io"
 )
 
 type ExactManifest struct {
@@ -50,6 +52,24 @@ type sourceInfo struct {
 
 func bindSource(source sparse.Source, info Info) sourceInfo {
 	return sourceInfo{Source: source, info: info, provider: Frozen(source)}
+}
+
+// RunAtContext forwards one layout request through a carrier without tying
+// an immutable source or any of its other users to the request lifetime.
+func RunAtContext(ctx context.Context, src sparse.Source, off, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s, ok := src.(interface {
+		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+	}); ok {
+		return s.RunAtContext(ctx, off, limit)
+	}
+	return src.RunAt(off, limit)
+}
+
+func (s *sourceInfo) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return RunAtContext(ctx, s.Source, off, limit)
 }
 
 func (s *sourceInfo) ArtifactCarrier() Info { return s.info }

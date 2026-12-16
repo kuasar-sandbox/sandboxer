@@ -4,6 +4,7 @@ package holder
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,11 @@ const MaxJSON = 64 << 10
 const MaxRead = live.MaxRead
 const MaxPending = live.MaxPending
 const maxLayout = 10 + 9*live.MaxRuns
+
+// Disk OPEN uses one presence bit per logical page. Only mapped ranges
+// require a second, bounded query to distinguish Data from explicit Zero.
+const diskPageSize = 4096
+const diskWindowPages = 256
 
 var ErrProtocol = errors.New("holder: PROTOCOL")
 var ErrStale = errors.New("holder: STALE")
@@ -164,9 +170,14 @@ func readHeader(r io.Reader) (message, error) {
 	allowed := map[string]bool{"type": true}
 	var required []string
 	switch m.Type {
-	case "open", "delete", "save-status":
+	case "open", "open-disk", "delete", "save-status":
 		required = []string{"version", "artifact_id"}
 		if m.Version != Version || m.ArtifactID == "" {
+			return m, ErrProtocol
+		}
+	case "get-layout":
+		required = []string{"id", "offset", "length"}
+		if m.ID == nil || m.Offset == nil || *m.Offset%diskPageSize != 0 || m.Length == 0 || m.Length%diskPageSize != 0 || m.Length > diskPageSize*diskWindowPages {
 			return m, ErrProtocol
 		}
 	case "read":
@@ -185,7 +196,9 @@ func readHeader(r io.Reader) (message, error) {
 		}
 	case "layout":
 		required = []string{"bytes"}
-	case "data":
+	case "presence":
+		required = []string{"offset", "bytes"}
+	case "disk-layout", "data":
 		required = []string{"id", "bytes"}
 	case "error":
 		required = []string{"code"}
@@ -214,8 +227,12 @@ func readHeader(r io.Reader) (message, error) {
 		if m.ID == nil || m.Bytes == 0 || m.Bytes > MaxRead {
 			return m, ErrProtocol
 		}
-	} else if m.Type == "layout" {
-		if m.ID != nil || m.Bytes < 19 || m.Bytes > maxLayout {
+	} else if m.Type == "presence" {
+		if m.Offset == nil || m.Bytes == 0 || m.Bytes > MaxRead {
+			return m, ErrProtocol
+		}
+	} else if m.Type == "layout" || m.Type == "disk-layout" {
+		if m.Bytes < 19 || m.Bytes > maxLayout {
 			return m, ErrProtocol
 		}
 	} else if m.Bytes != 0 {
@@ -249,32 +266,58 @@ func decodeLayout(b []byte, start, size uint64) ([]layoutRun, uint64, error) {
 	return out, start, nil
 }
 
-func encodeLayouts(source sparse.Source, emit func([]byte) error) error {
+func encodeLayouts(ctx context.Context, source sparse.Source, emit func([]byte) error) error {
 	for start := uint64(0); start < source.Size(); {
-		b := make([]byte, 10, maxLayout)
-		binary.BigEndian.PutUint64(b[:8], start)
-		count := 0
-		for count < live.MaxRuns && start < source.Size() {
-			r, err := source.RunAt(start, source.Size()-start)
-			if err != nil {
-				return err
-			}
-			if r.Offset() != start || r.End() <= start || r.End() > source.Size() || r.Kind() > sparse.Data {
-				return ErrProtocol
-			}
-			var item [9]byte
-			item[0] = byte(r.Kind())
-			binary.BigEndian.PutUint64(item[1:], r.End()-start)
-			b = append(b, item[:]...)
-			count++
-			start = r.End()
-		}
-		binary.BigEndian.PutUint16(b[8:10], uint16(count))
-		if err := emit(b); err != nil {
+		b, next, err := encodeLayoutRange(ctx, source, start, source.Size(), false)
+		if err != nil {
 			return err
 		}
+		if err = emit(b); err != nil {
+			return err
+		}
+		start = next
 	}
 	return nil
+}
+
+// A disk request covers at most diskWindowPages whole pages, so even
+// alternating Data and Zero pages fit into a single response. After a short
+// run, limit lookahead to twice its length. This bounds total index work
+// instead of repeatedly traversing the entire remaining fragmented range.
+func encodeLayoutRange(ctx context.Context, source sparse.Source, start, end uint64, disk bool) ([]byte, uint64, error) {
+	b := make([]byte, 10, maxLayout)
+	binary.BigEndian.PutUint64(b[:8], start)
+	runAt := source.RunAt
+	if stream, ok := source.(interface {
+		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+	}); ok {
+		runAt = func(off, limit uint64) (sparse.Run, error) { return stream.RunAtContext(ctx, off, limit) }
+	}
+	count := 0
+	limit := end - start
+	for count < live.MaxRuns && start < end {
+		if err := ctx.Err(); err != nil {
+			return nil, start, err
+		}
+		r, err := runAt(start, limit)
+		if err != nil {
+			return nil, start, err
+		}
+		if r == nil || r.Offset() != start || r.End() <= start || r.End()-start > limit || r.Kind() > sparse.Data || disk && r.End()%diskPageSize != 0 {
+			return nil, start, ErrProtocol
+		}
+		length := r.End() - start
+		b = append(b, byte(r.Kind()))
+		b = binary.BigEndian.AppendUint64(b, length)
+		count++
+		start = r.End()
+		limit = end - start
+		if disk {
+			limit = min(limit, 2*length)
+		}
+	}
+	binary.BigEndian.PutUint16(b[8:10], uint16(count))
+	return b, start, nil
 }
 
 func errorCode(err error) string {

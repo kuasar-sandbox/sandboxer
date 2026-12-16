@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/checkpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
@@ -48,7 +50,30 @@ type checkpointDiskStream struct {
 	err   error
 }
 
+func (s *checkpointDiskStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
+}
+
 func (s *checkpointDiskStream) Close() error { s.once.Do(func() { s.err = s.close() }); return s.err }
+
+func matchesDiskVersion(view *diffstore.View, d checkpoint.Disk, generation uint64) bool {
+	info := view.Info()
+	return view.FrozenGeneration() == generation && info.DiffID == d.Info.DiffID && info.BaseID == d.Info.BaseID &&
+		info.LogicalSize == d.Info.LogicalSize && info.Encrypted == d.Info.Encrypted
+}
+
+func verifyDiskCoverage(ctx context.Context, frozen []byte, disk interface {
+	PresenceBitmap(context.Context) ([]byte, error)
+}) error {
+	covered, err := disk.PresenceBitmap(ctx)
+	if err != nil {
+		return err
+	}
+	if len(frozen) == 0 || !bytes.Equal(frozen, covered) {
+		return holder.ErrConflict
+	}
+	return nil
+}
 
 func (s *ProcessStorage) checkpointDiskLocal(directory string, g checkpoint.Manifest, d checkpoint.Disk) holder.LocalOpener {
 	return func(ctx context.Context, r holder.Record) (fetch.Stream, error) {
@@ -60,8 +85,7 @@ func (s *ProcessStorage) checkpointDiskLocal(directory string, g checkpoint.Mani
 		if err != nil {
 			return nil, err
 		}
-		info := view.Info()
-		if view.FrozenGeneration() != v.Generation || info.BaseID != d.Info.BaseID || info.LogicalSize != d.Info.LogicalSize || info.Encrypted != d.Info.Encrypted {
+		if !matchesDiskVersion(view, d, v.Generation) {
 			return nil, errors.Join(holder.ErrConflict, view.Close())
 		}
 		return view, nil
@@ -83,7 +107,7 @@ func (s *ProcessStorage) recoverCheckpointDisk(ctx context.Context, directory st
 	}
 	defer view.Close()
 	info, generation := view.Info(), view.FrozenGeneration()
-	if info.DiffID != d.Info.DiffID || generation != d.Generation || info.BaseID != d.Info.BaseID || info.LogicalSize != d.Info.LogicalSize || info.Encrypted != d.Info.Encrypted {
+	if !matchesDiskVersion(view, d, d.Generation) {
 		return r, holder.ErrConflict
 	}
 	v := checkpoint.DiskVersion{Version: 1, GroupID: g.ID, DiffID: info.DiffID, CheckpointID: g.CheckpointID, Generation: generation}
@@ -226,7 +250,7 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		if writer.Info().Encrypted != d.Info.Encrypted {
 			return nil, cleanup, errors.Join(holder.ErrConflict, writer.Close(), pack.Close())
 		}
-		upper, err := pack.Upper(writer)
+		upper, err := pack.FrozenUpper(writer)
 		if err != nil {
 			return nil, cleanup, errors.Join(err, writer.Close(), pack.Close())
 		}
@@ -235,7 +259,13 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 		// Late remote reads may outlive disk persistence. Switch their frozen
 		// input to a pinned named version before publishing completion, then
 		// release the writer without waiting for the Holder's outer readers.
-		stable, err := live.NewSwitchingStream(upper.Size(), upper.Size(), stream)
+		// Pin coverage before replay. The writer and both switching streams
+		// may already refer to the named version when completion is checked.
+		frozen, err := upper.PresenceBitmap(ctx)
+		if err != nil {
+			return nil, cleanup, err
+		}
+		stable, err := live.NewSwitchingDisk(stream, frozen)
 		if err != nil {
 			return nil, cleanup, err
 		}
@@ -249,6 +279,11 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 				if err = pack.Replay(ctx, writer); err != nil {
 					return holder.Completion{}, nil, fmt.Errorf("checkpoint disk %s replay: %w", d.ID, err)
 				}
+				// A visible name can be recovered after a crash. Reject a replay
+				// mismatch before making that name visible.
+				if err = verifyDiskCoverage(ctx, frozen, writer); err != nil {
+					return holder.Completion{}, nil, err
+				}
 				if err = writer.CheckpointForCapture(ctx, g.CheckpointID); err != nil {
 					return holder.Completion{}, nil, fmt.Errorf("checkpoint disk %s commit named version: %w", d.ID, err)
 				}
@@ -257,8 +292,11 @@ func (s *ProcessStorage) HolderCheckpointTasks(ctx context.Context, directory, g
 			if err != nil {
 				return holder.Completion{}, nil, err
 			}
-			if view.FrozenGeneration() != d.Generation {
+			if !matchesDiskVersion(view, d, d.Generation) {
 				return holder.Completion{}, nil, errors.Join(holder.ErrConflict, view.Close())
+			}
+			if err = verifyDiskCoverage(ctx, frozen, view); err != nil {
+				return holder.Completion{}, nil, errors.Join(err, view.Close())
 			}
 			v := checkpoint.DiskVersion{Version: 1, GroupID: g.ID, DiffID: d.Info.DiffID, CheckpointID: g.CheckpointID, Generation: view.FrozenGeneration()}
 			evidence, _ := json.Marshal(v)
