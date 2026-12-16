@@ -22,11 +22,39 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ParseStopSignal resolves a signal name ("SIGTERM", "TERM") or decimal
-// number ("15") to its number. Used host-side so the guest receives a plain
-// int (signal names are arch-independent for the x86_64/arm64 targets where
-// host and guest share the signal table).
+// ParseStopSignal resolves an OCI or launch stop signal before sending its
+// number to the guest. Use the Linux container convention for amd64/arm64,
+// independent of the host libc and the kernel's reserved signal slots.
 func ParseStopSignal(s string) (int, error) {
+	const rtMin, rtMax = 34, 64
+	name := strings.TrimPrefix(strings.ToUpper(s), "SIG")
+	switch name {
+	case "RTMIN":
+		return rtMin, nil
+	case "RTMAX":
+		return rtMax, nil
+	}
+
+	offset, fromMin := strings.CutPrefix(name, "RTMIN+")
+	if !fromMin {
+		var fromMax bool
+		offset, fromMax = strings.CutPrefix(name, "RTMAX-")
+		if !fromMax {
+			return parseSignal(s)
+		}
+	}
+	n, err := strconv.ParseUint(offset, 10, 8)
+	if err != nil || n > rtMax-rtMin {
+		return 0, fmt.Errorf("invalid real-time signal %q", s)
+	}
+	if fromMin {
+		return rtMin + int(n), nil
+	}
+	return rtMax - int(n), nil
+}
+
+// parseSignal is the common decimal and standard signal name parser.
+func parseSignal(s string) (int, error) {
 	if n, err := strconv.Atoi(s); err == nil {
 		if n <= 0 {
 			return 0, fmt.Errorf("invalid signal number %q", s)
@@ -50,7 +78,7 @@ func ParseRestoreSignal(s string) (int, error) {
 	if s == "" {
 		return 0, nil
 	}
-	n, err := ParseStopSignal(s)
+	n, err := parseSignal(s)
 	if err != nil {
 		return 0, err
 	}
