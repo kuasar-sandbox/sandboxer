@@ -75,6 +75,10 @@ func EncodeGate(kind GateFrame, body []byte, deadline time.Time) ([]byte, error)
 // ReadGate consumes exactly one frame in the expected phase. A partial GO
 // must never release a data connection. The caller owns the read deadline.
 func ReadGate(r io.Reader, expected GateFrame) ([]byte, time.Time, error) {
+	return readGate(r, expected, nil)
+}
+
+func readGate(r io.Reader, expected GateFrame, applyBudget func(time.Time) error) ([]byte, time.Time, error) {
 	var header [5]byte
 	var deadline time.Time
 	if _, err := io.ReadFull(r, header[:]); err != nil {
@@ -95,6 +99,11 @@ func ReadGate(r io.Reader, expected GateFrame) ([]byte, time.Time, error) {
 			return nil, deadline, errors.New("expired Live control budget")
 		}
 		deadline = time.Now().Add(time.Duration(ms) * time.Millisecond)
+		if applyBudget != nil {
+			if err := applyBudget(deadline); err != nil {
+				return nil, deadline, err
+			}
+		}
 		n -= 4
 	}
 	data := make([]byte, n)
@@ -117,7 +126,7 @@ func PrepareGate(control net.Conn, receivedType bool) (GateSelection, time.Time,
 	if receivedType {
 		r = io.MultiReader(bytes.NewReader([]byte{byte(GatePrepare)}), control)
 	}
-	body, deadline, err := ReadGate(r, GatePrepare)
+	body, deadline, err := readGate(r, GatePrepare, control.SetDeadline)
 	if err != nil {
 		return selection, deadline, err
 	}
@@ -126,7 +135,7 @@ func PrepareGate(control net.Conn, receivedType bool) (GateSelection, time.Time,
 	if err = dec.Decode(&selection); err != nil || selection.SandboxID == "" || selection.CheckpointID == "" {
 		return selection, deadline, errors.New("invalid Live selection")
 	}
-	return selection, deadline, control.SetDeadline(deadline)
+	return selection, deadline, nil
 }
 
 // ReleaseGate sends the public projection and waits for the admitting
@@ -143,7 +152,12 @@ func ReleaseGate(control, data net.Conn, ready []byte, deadline time.Time) error
 	if err = writeFull(control, frame); err != nil {
 		return err
 	}
-	response, until, err := ReadGate(control, GateGo)
+	response, until, err := readGate(control, GateGo, func(until time.Time) error {
+		if until.Before(deadline) {
+			return control.SetReadDeadline(until)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}

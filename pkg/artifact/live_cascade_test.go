@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +181,47 @@ func TestLiveCascadeBeforeReceiveAndAfterUpstreamStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	directoryOwner.Close()
+	t.Run("compacted-disk-retained-source", func(t *testing.T) {
+		f := newDiffCheckpointFixture(t)
+		requireDiskIO(t, access.RetainLiveAccess(f.owner))
+		f.cfg.Version = 2
+		d := &f.cfg.Boot.Disks[0]
+		d.PureBlock = true
+		target := snapshot.NewFileSink(f.dir, "depth", nil, false, nil)
+		defer target.Close()
+		refs := make([]string, config.MaxPortableLayerRefs+1)
+		for i := range refs[:len(refs)-1] {
+			refs[i], _, err = target.AbsorbOverlay(ctx, bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 4096)), nil)
+			requireDiskIO(t, err)
+		}
+		refs[len(refs)-1] = retainedPortable.Boot.Root.BaseFromRefs[0]
+		d.Base, d.BaseFromRefs = refs[0], refs[1:]
+		const id = "live-deep"
+		w, err := diffstore.Create(filepath.Join(f.dir, "diffs", id+".diff"), diffstore.Options{
+			DiffID: id, BaseID: DiffCheckpointBaseID(d.PortableRootConfig), LogicalSize: 8192,
+		})
+		requireDiskIO(t, err)
+		requireDiskIO(t, w.Checkpoint(ctx, f.cp.CheckpointID))
+		requireDiskIO(t, w.Close())
+		f.cp.Generation = sandboxfile.NewFrozenGeneration()
+		f.cp.Disks[0].DiffID = id
+		saved, err := sandboxfile.BuildCheckpointSource(ctx, f.cfg, f.cp)
+		requireDiskIO(t, err)
+		_, file, err := target.AbsorbSandbox(ctx, saved)
+		requireDiskIO(t, err)
+		p, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
+		requireDiskIO(t, err)
+		defer p.Close()
+		plan, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: file, DiskName: d.Name}, "B", f.cp.CheckpointID)
+		requireDiskIO(t, err)
+		defer plan.Close()
+		var inherited [1]byte
+		_, err = plan.owner.objects[plan.Disk.Base].source.ReadAt(ctx, inherited[:], 4096)
+		requireDiskIO(t, err)
+		if inherited[0] != 0x5b || len(plan.References()) != 1 {
+			t.Fatal("compaction lost the retained Live parent")
+		}
+	})
 	t.Run("selected-disk-retained-source", func(t *testing.T) {
 		publisher, err := NewPublisher(storage, PublicationTarget{Kind: PublicationLive}, nil, nil)
 		if err != nil {

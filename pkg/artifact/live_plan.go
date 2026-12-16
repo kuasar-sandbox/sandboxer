@@ -114,6 +114,11 @@ func (p *Publisher) planLive(ctx context.Context, source FrozenPublishSource, op
 	if err != nil {
 		return nil, err
 	}
+	if sandboxID != "" && target.sandbox != nil {
+		if err := op.measureRetainedBases(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if sandboxID != "" && result.Role == RoleSnapshot {
 		if target.sandbox == nil {
 			return nil, errors.New("missing frozen sandbox")
@@ -180,6 +185,7 @@ type livePublishTarget struct {
 	// the same frozen checkpoint. Standalone plans retain their own anchors.
 	sandboxID, checkpointID string
 	sandbox                 *config.PortableSandboxConfig
+	retainedSizes           map[string]int64
 	objects                 map[string]liveObject
 	closes                  []func() error
 	pins                    map[string]*liveFilePin

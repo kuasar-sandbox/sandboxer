@@ -289,3 +289,56 @@ func TestExportDiskTransformsPublishedLegacySandboxLayer(t *testing.T) {
 		t.Fatal("legacy Sandbox payload conversion changed disk content")
 	}
 }
+
+func TestManagedLiveDiskRetainedBaseProjection(t *testing.T) {
+	ctx := context.Background()
+	dir, parents := t.TempDir(), t.TempDir()
+	base := testRefOverlay(t, parents, "shared", nil, bytes.Repeat([]byte{1}, 16384)).String()
+	sink := snapshot.NewFileSink(dir, "local", nil, false, nil)
+	defer sink.Close()
+	lower, _, err := sink.AbsorbOverlay(ctx, bytes.NewReader(make([]byte, 8192)), nil)
+	requireDiskIO(t, err)
+	_, path := exportDiskSource(t, sink, config.PortableDiskConfig{
+		Name: "work", PureBlock: true,
+		PortableRootConfig: config.PortableRootConfig{Base: base, BaseFromRefs: []string{lower}},
+	})
+	p := liveTestPublisher(t)
+	p.locations = config.RefLocations{"shared": parents}
+	full, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", "cp")
+	requireDiskIO(t, err)
+	frozen, err := full.Checkpoint()
+	requireDiskIO(t, err)
+	requireDiskIO(t, full.Close())
+	d, r, err := frozen.SelectDisk("work")
+	requireDiskIO(t, err)
+	if d.Size == nil || *d.Size != 16384 || d.Base != base || len(r.LiveRefs) != 1 || len(d.BaseFromRefs) != 1 || d.BaseFromRefs[0] != r.LiveRefs[0] {
+		t.Fatalf("retained top or Live parent lost: %+v %+v", d, r)
+	}
+	selected, err := p.PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path, DiskName: "work"}, "owner", "cp")
+	requireDiskIO(t, err)
+	defer selected.Close()
+	if d.Identity() != selected.Disk.Identity() || !slices.Equal(r.LiveRefs, selected.References()) {
+		t.Fatal("reopened disk differs from frozen projection")
+	}
+}
+
+func TestManagedLiveDiskPortableOnlyStaysOffline(t *testing.T) {
+	ctx := context.Background()
+	base := "file://retained.overlay@digest:" + strings.Repeat("c", 64) + "@location:unmapped"
+	sink := snapshot.NewFileSink(t.TempDir(), "local", nil, false, nil)
+	defer sink.Close()
+	_, path := exportDiskSource(t, sink, config.PortableDiskConfig{
+		Name: "work", PureBlock: true, PortableRootConfig: config.PortableRootConfig{Base: base},
+	})
+	full, err := liveTestPublisher(t).PlanCheckpointLive(ctx, FrozenPublishSource{Reference: path}, "owner", "cp")
+	requireDiskIO(t, err)
+	frozen, err := full.Checkpoint()
+	requireDiskIO(t, err)
+	requireDiskIO(t, full.Close())
+	d, r, err := frozen.SelectDisk("work")
+	requireDiskIO(t, err)
+	requireDiskIO(t, d.Validate())
+	if r.Live || d.Size != nil || d.Base != base {
+		t.Fatal("portable disk requires no Live service or asserted size")
+	}
+}

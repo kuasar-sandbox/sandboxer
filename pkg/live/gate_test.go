@@ -10,7 +10,7 @@ import (
 )
 
 func TestGateOnlyWritesAfterCompleteGrant(t *testing.T) {
-	for _, action := range []string{"go", "abort", "ready", "partial", "oversized", "expired", "eof", "timeout"} {
+	for _, action := range []string{"go", "abort", "ready", "partial", "stalled", "oversized", "expired", "eof", "timeout"} {
 		t.Run(action, func(t *testing.T) {
 			control, child := net.Pipe()
 			peer, data := net.Pipe()
@@ -41,6 +41,9 @@ func TestGateOnlyWritesAfterCompleteGrant(t *testing.T) {
 				grant = grant[:5]
 			case "partial":
 				grant = grant[:len(grant)-1]
+			case "stalled":
+				binary.BigEndian.PutUint32(grant[5:], 60)
+				grant = grant[:len(grant)-1]
 			case "oversized":
 				binary.BigEndian.PutUint32(grant[1:], 1<<31)
 				grant = grant[:5]
@@ -55,7 +58,7 @@ func TestGateOnlyWritesAfterCompleteGrant(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if action != "timeout" {
+			if action != "timeout" && action != "stalled" {
 				control.Close()
 			}
 			peer.SetReadDeadline(time.Now().Add(time.Second))
@@ -69,8 +72,13 @@ func TestGateOnlyWritesAfterCompleteGrant(t *testing.T) {
 				}
 				return
 			}
-			if err = <-complete; err == nil {
-				t.Fatal("accepted incomplete grant")
+			select {
+			case err = <-complete:
+				if err == nil {
+					t.Fatal("accepted incomplete grant")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("GO body outlived admission budget")
 			}
 			data.Close()
 			if n, _ := peer.Read(make([]byte, 1)); n != 0 {
@@ -100,5 +108,37 @@ func TestGatePrepareExactBoundary(t *testing.T) {
 			t.Fatal("consumed next frame", err)
 		}
 		child.Close()
+	}
+}
+
+func TestPrepareGateBudgetBoundsPartialBody(t *testing.T) {
+	for _, prefix := range []bool{true, false} {
+		parent, child := net.Pipe()
+		defer parent.Close()
+		defer child.Close()
+		frame, err := EncodeGate(GatePrepare, []byte(`{"sandboxID":"s","checkpointID":"c"}`), time.Now().Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.BigEndian.PutUint32(frame[5:], 60)
+		if prefix {
+			frame = frame[1:]
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := PrepareGate(child, prefix)
+			done <- err
+		}()
+		if _, err = parent.Write(frame[:len(frame)-1]); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+				t.Fatalf("expected timeout on stalled PREPARE, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("PREPARE body outlived admission budget")
+		}
 	}
 }

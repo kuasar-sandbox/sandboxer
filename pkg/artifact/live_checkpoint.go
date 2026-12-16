@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -22,6 +23,37 @@ type LiveCheckpointDisk struct {
 	Disk      *DiskV1 `json:"disk,omitempty"`
 }
 
+// A portable top above a Live parent has no service object of its own.
+// A managed Live disk needs an exact capacity. Use the selected-disk reader
+// for just that top, without pinning it or opening any parents. Wholly
+// portable graphs can keep their optional size unset and stay offline.
+func (p *Publisher) measureRetainedBases(ctx context.Context) error {
+	reader := *p
+	reader.live, reader.report = nil, nil
+	served := func(ref string) bool { _, ok := p.live.objects[ref]; return ok }
+	for _, d := range p.live.sandbox.Boot.Disks {
+		if d.Unbound() || d.Binding != nil || d.Overlay != nil {
+			continue
+		}
+		if served(d.Base) || !slices.ContainsFunc(d.BaseFromRefs, served) {
+			continue
+		}
+		d.BaseFromRefs = nil
+		layers, err := reader.openDiskLayers(ctx, d, publishScope{}, nil)
+		if err != nil {
+			return fmt.Errorf("measure retained disk %s: %w", d.Name, err)
+		}
+		if err := closeDiskLayers(layers); err != nil {
+			return err
+		}
+		if p.live.retainedSizes == nil {
+			p.live.retainedSizes = make(map[string]int64)
+		}
+		p.live.retainedSizes[d.Name] = int64(layers[0].size)
+	}
+	return nil
+}
+
 func (p *LivePlan) Checkpoint() (LiveCheckpoint, error) {
 	if p == nil || p.owner == nil || p.owner.sandboxID == "" || p.owner.sandbox == nil || !p.Report.Refs || !p.Report.Live {
 		return LiveCheckpoint{}, errors.New("missing managed Live plan")
@@ -39,10 +71,17 @@ func (p *LivePlan) Checkpoint() (LiveCheckpoint, error) {
 		case d.Binding != nil:
 			entry.SizeBytes = d.Binding.SizeBytes
 		default:
-			entry.SizeBytes = int64(p.owner.objects[d.Base].metadata.PayloadSize)
+			if object, served := p.owner.objects[d.Base]; served {
+				entry.SizeBytes = int64(object.metadata.PayloadSize)
+			} else {
+				entry.SizeBytes = p.owner.retainedSizes[d.Name]
+			}
 		}
-		if !entry.Unbound && d.Overlay == nil && entry.SizeBytes > 0 {
-			entry.Disk = &DiskV1{Kind: "disk", Version: 1, Size: &entry.SizeBytes, Base: d.Base, BaseFromRefs: slices.Clone(d.BaseFromRefs)}
+		if !entry.Unbound && d.Overlay == nil && d.Base != "" {
+			entry.Disk = &DiskV1{Kind: "disk", Version: 1, Base: d.Base, BaseFromRefs: slices.Clone(d.BaseFromRefs)}
+			if entry.SizeBytes > 0 {
+				entry.Disk.Size = &entry.SizeBytes
+			}
 		}
 		out.Disks = append(out.Disks, entry)
 	}
