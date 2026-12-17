@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
@@ -20,6 +21,11 @@ import (
 )
 
 func TestPrepareSnapshotDependencyPlanMaterializesLocatedMemoryCheckpoint(t *testing.T) {
+	t.Run("reuse", func(t *testing.T) { checkMemoryImport(t, false) })
+	t.Run("compose", func(t *testing.T) { checkMemoryImport(t, true) })
+}
+
+func checkMemoryImport(t *testing.T, compose bool) {
 	ctx := context.Background()
 	directory := t.TempDir()
 	sink := snapshot.NewFileSink(directory, "sid", nil, false, nil)
@@ -53,6 +59,23 @@ func TestPrepareSnapshotDependencyPlanMaterializesLocatedMemoryCheckpoint(t *tes
 		t.Fatal(err)
 	}
 	descriptor := memorycheckpoint.Descriptor{Version: 1, MemoryID: "memory", CheckpointID: "checkpoint", Size: size, MapRef: mapRef, WorkingSet: true}
+	if compose {
+		// Only page 1 is present, already dirty in the top. The resulting
+		// memory bytes and dirty union must stay identical in both cases.
+		lower, err := sparse.NewSource(bytes.NewReader(data), size, []sparse.Extent{{Offset: 0, Size: 4096}, {Offset: 8192, Size: 4096}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := snapshotfile.BuildSource(lower, []byte("{}"), []byte("{}"), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, _, err := sink.AbsorbSnapshot(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		descriptor.Parents = []string{ref}
+	}
 	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, descriptor)
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +114,16 @@ func TestPrepareSnapshotDependencyPlanMaterializesLocatedMemoryCheckpoint(t *tes
 		t.Fatal(err)
 	}
 	defer plan.Close()
+	want := "local"
+	if compose {
+		want = ""
+	}
+	if len(plan.imports) != 1 {
+		t.Fatalf("imports = %d", len(plan.imports))
+	}
+	if got := carrier.Of(plan.imports[0].stream); got.Format != want || got.Exact != nil {
+		t.Fatalf("memory origin = %+v, want %q", got, want)
+	}
 	target := snapshot.NewFileSink(output, "new-snapshot", nil, false, nil)
 	defer target.Close()
 	replacements, err := plan.Emit(ctx, target, nil)

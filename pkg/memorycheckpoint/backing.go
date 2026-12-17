@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"golang.org/x/sys/unix"
@@ -35,6 +36,12 @@ type localReader struct {
 	mu     sync.RWMutex
 	file   fetch.Stream
 	closed bool
+}
+
+// The payload file can use a different carrier from its descriptor and map.
+// A new Snapshot envelope cannot reuse the file's exact manifest identity.
+func (r *localReader) ArtifactCarrier() carrier.Info {
+	return carrier.Info{Format: carrier.Of(r.file).Format}
 }
 
 func (r *localReader) ReadAt(p []byte, off int64) (int, error) {

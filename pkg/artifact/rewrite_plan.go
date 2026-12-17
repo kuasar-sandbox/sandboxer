@@ -217,6 +217,7 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 		}
 	}
 	if sroot.LocalCheckpoint != nil {
+		child.format = carrier.Of(sroot.Memory).Format
 		// An explicit root reduction consumes the complete local view plus
 		// its original external suffix. Do not first split W/H: that would
 		// require a 65th slot before reduction can repair a 64-parent root.
@@ -224,12 +225,13 @@ func (p *Publisher) PublishWithOptions(ctx context.Context, input string, opts R
 		// coverage and the separate all-dirty historical layer.
 		_, reducing := plan.rules.reduction(raw, len(scfg.FromRefs) != 0)
 		if !reducing {
-			materialized, cleanup, err := plan.p.materializeMemoryCheckpointRoot(ctx, sroot, child.format)
+			materialized, cleanup, err := plan.p.materializeMemoryCheckpointRoot(ctx, sroot)
 			if err != nil {
 				return result, err
 			}
 			plan.keep(cleanup, materialized.Close)
 			sroot = materialized
+			child.format = carrier.Of(sroot.FullStream).Format
 			scfg, err = readRewriteSnapshot(sroot)
 			if err != nil {
 				return result, err
@@ -455,6 +457,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 			if err != nil {
 				return nil, err
 			}
+			out.scope.format = carrier.Of(out.source).Format
 			out.forceWrite = true
 		}
 		return out, nil

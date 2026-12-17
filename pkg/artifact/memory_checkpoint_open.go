@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
@@ -318,11 +319,24 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	openObjectFile := func(ctx context.Context, raw string) (fetch.Stream, error) {
 		return openCarrier(ctx, raw, true)
 	}
+	var payloadFormat string
 	var backing io.Closer
 	var backingReader io.ReaderAt
 	var backingMap *memory.CaptureView
 	options := memorycheckpoint.OpenOptions{Directory: directory, OpenFile: openObjectFile, SkipDirectoryPin: true, Local: s.projectedMemoryLocal(directory, *descriptor, openObjectFile)}
 	if unified {
+		// Completed DIFFs returned above. Only an already-complete, file-backed
+		// Holder can pass on its format. In particular a pending Holder must not
+		// change this plan when it switches readers during publication.
+		if objectRecord.Complete {
+			options.Local = func(ctx context.Context, r holder.Record) (fetch.Stream, error) {
+				file, err := openObjectFile(ctx, r.LocalRef)
+				if err == nil {
+					payloadFormat = carrier.Of(file).Format
+				}
+				return file, err
+			}
+		}
 		opened, openErr := memorycheckpoint.OpenObject(ctx, *descriptor, options)
 		err = openErr
 		if err == nil {
@@ -333,6 +347,9 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 		err = openErr
 		if err == nil {
 			backing, backingReader, backingMap = opened, opened.Reader, opened.Map
+			if provider, ok := backingReader.(carrier.Provider); ok {
+				payloadFormat = provider.ArtifactCarrier().Format
+			}
 		}
 	}
 	if err != nil {
@@ -343,6 +360,9 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	topSource, dirty, err := snapshot.CaptureMemory(backingReader, backingMap, descriptor.WorkingSet)
 	if err != nil {
 		return nil, err
+	}
+	if payloadFormat != "" {
+		topSource = carrier.WithInfo(topSource, carrier.Info{Format: payloadFormat})
 	}
 	candidates, err := snapshot.DirtyMemory(topSource, dirty)
 	if err != nil {
@@ -455,7 +475,11 @@ func (f *memoryOpenFrame) compose(ctx context.Context) (*memoryOpenNode, *snapsh
 		candidates = layerMemorySources(f.candidates, historyCandidates)
 	}
 	var dirty sparse.Source
-	if f.topEmpty && history != nil {
+	if history == nil {
+		// DirtyMemory already selected these values from the only input.
+		// With no filtering it is the original payload, including its format.
+		dirty = candidates
+	} else if f.topEmpty {
 		// An all-Hole capture leaves the already-selected history unchanged.
 		// Reuse that expression instead of wrapping it in another identity selection.
 		values, dirty, candidates = history, history, historyCandidates

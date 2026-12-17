@@ -2812,7 +2812,9 @@ func prepareSnapshotDependencyPlan(
 		}
 		if dependency.role == dependencyMemorySnapshot && transformed {
 			// A named location does not make a node-local descriptor portable.
-			// Its selected source has already proved that it needs materialization.
+			// The prepared memory view owns the payload provenance. The small
+			// descriptor's format and manifest identity do not describe this S.
+			origin = carrier.Of(prepared)
 			retain = false
 		}
 		if retain {
