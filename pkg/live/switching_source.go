@@ -19,7 +19,6 @@ import (
 type SwitchingSource struct {
 	metadata     Metadata
 	layout       []layoutRun
-	ranges       *layoutCache
 	presence     []byte // Frozen disk coverage, independent of the current reader.
 	mu           sync.Mutex
 	active       *sourceBackend
@@ -33,6 +32,7 @@ type SwitchingSource struct {
 
 type sourceBackend struct {
 	stream   fetch.Stream
+	ranges   *layoutCache // Incremental layout used by this backend only.
 	users    int
 	retired  bool
 	local    bool
@@ -93,11 +93,12 @@ func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 		if metadata.Ref != "" && metadata != verified || metadata.Size != verified.Size || metadata.PayloadSize != verified.PayloadSize {
 			return nil, errors.New("live: switching source metadata changed")
 		}
-		// The transport already validated and owns this immutable layout.
+		// Eager layouts are immutable. A negotiated peer can still
+		// deliver replies to its cache while this backend drains.
 		s.layout = remote.verifiedLayout()
-		s.ranges = remote.verifiedRanges()
+		s.active.ranges = remote.verifiedRanges()
 	} else if carrier.DiskRole(metadata.Role) {
-		s.ranges = &layoutCache{}
+		s.active.ranges = &layoutCache{}
 	} else {
 		for off := uint64(0); off < stream.Size(); {
 			run, err := stream.RunAt(off, stream.Size()-off)
@@ -167,7 +168,9 @@ func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (
 	if limit == 0 {
 		return nil, errors.New("live: zero run limit")
 	}
-	if s.presence != nil || s.ranges != nil {
+	// Any nonempty eager source has at least one verified run. Both
+	// presence disks and ranged disks borrow the current backend.
+	if s.layout == nil {
 		for {
 			backend, err := s.acquireBackend()
 			if err != nil {
@@ -191,12 +194,12 @@ func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (
 // backendRun borrows a single backend for the lookup. Never hold the switch
 // lock across I/O. If the backend retired, repeat against the current one.
 func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend, off, limit uint64) (sparse.Run, bool, error) {
-	if s.ranges != nil {
+	if backend.ranges != nil {
 		// A follower may have exposed only part of a logical Zero when the
 		// verified local carrier starts serving it as zero-filled Data. Preserve
 		// every published boundary and consult local storage only for gaps.
 		capture := !backend.local && readPriority(ctx) == 1
-		run, hit, err := s.ranges.find(off, off+limit, capture)
+		run, hit, err := backend.ranges.find(off, off+limit, capture)
 		if err != nil {
 			return nil, false, err
 		}
@@ -212,7 +215,7 @@ func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend
 	if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit || run.Kind() > sparse.Data {
 		return nil, false, ErrProtocol
 	}
-	if s.ranges != nil {
+	if backend.ranges != nil {
 		// Publish atomically with respect to SwitchLocal. A late result cannot
 		// override an interval already served by the new backend.
 		s.mu.Lock()
@@ -220,7 +223,7 @@ func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend
 		if backend != s.active {
 			return nil, true, nil
 		}
-		if err := s.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
+		if err := backend.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
 			return nil, false, err
 		}
 		// Re-read the merged logical run from its original offset. A
@@ -286,7 +289,17 @@ func (s *SwitchingSource) SwitchLocal(local fetch.Stream) error {
 		return io.ErrClosedPipe
 	}
 	old := s.active
-	s.active = &sourceBackend{stream: local, local: true, drained: make(chan struct{})}
+	ranges := old.ranges
+	if _, shared := old.stream.(interface{ verifiedRanges() *layoutCache }); shared && ranges != nil {
+		// A pending GET_RUNS updates the transport cache before backendRun
+		// can check retirement. It must not overwrite a local Data/Zero edge.
+		var err error
+		ranges, err = ranges.localSnapshot(s.Size())
+		if err != nil {
+			return err
+		}
+	}
+	s.active = &sourceBackend{stream: local, local: true, ranges: ranges, drained: make(chan struct{})}
 	s.retireLocked(old, true)
 	return nil
 }
@@ -294,6 +307,10 @@ func (s *SwitchingSource) SwitchLocal(local fetch.Stream) error {
 type sourceBorrow struct {
 	*SwitchingSource
 	once sync.Once
+}
+
+func (b *sourceBorrow) AllReadInputs(check carrier.InputCheck) bool {
+	return check(b.SwitchingSource)
 }
 
 func (b *sourceBorrow) Close() error {

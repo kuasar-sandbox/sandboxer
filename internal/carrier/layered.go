@@ -52,8 +52,7 @@ func (s *Layers) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) 
 	return s.bind(ctx).ReadAt(ctx, b, off)
 }
 
-// All checks a property of the selected layers without exposing ownership.
-func (s *Layers) All(check func(sparse.Source) bool) bool {
+func (s *Layers) AllReadInputs(check InputCheck) bool {
 	for _, layer := range s.layers {
 		if !check(layer) {
 			return false

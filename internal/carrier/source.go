@@ -54,6 +54,17 @@ func bindSource(source sparse.Source, info Info) sourceInfo {
 	return sourceInfo{Source: source, info: info, provider: Frozen(source)}
 }
 
+// ReadComposition describes immutable wrappers whose concurrent read safety
+// depends only on their inputs. A wrapper with its own mutable read state
+// must provide its own synchronization or leave this capability absent.
+type ReadComposition interface {
+	AllReadInputs(InputCheck) bool
+}
+
+type InputCheck func(sparse.Source) bool
+
+func (s *sourceInfo) AllReadInputs(check InputCheck) bool { return check(s.Source) }
+
 type contextLayout interface {
 	RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
 }

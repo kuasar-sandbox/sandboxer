@@ -15,6 +15,9 @@ import (
 )
 
 type registration struct {
+	// Actually waiting for this registration to drain, by priority. Unlike
+	// Close and Completed these requests can be withdrawn (session.mu).
+	contenders                         [2]int
 	session                            *Session
 	source                             *Source
 	priority                           uint8

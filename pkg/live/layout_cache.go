@@ -52,6 +52,23 @@ func (c *layoutCache) complete(size uint64) bool {
 	return c.err == nil && c.covered == size
 }
 
+// localSnapshot detaches the verified intervals from the transport pump.
+// Once fully covered, add only compares overlapping data and cannot change
+// any interval. Share that immutable slice on the normal completed path.
+// A partial handoff copies just the known runs, never querying a gap.
+func (c *layoutCache) localSnapshot(size uint64) (*layoutCache, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.err != nil {
+		return nil, c.err
+	}
+	runs := c.runs
+	if c.covered != size {
+		runs = slices.Clone(runs)
+	}
+	return &layoutCache{runs: runs, covered: c.covered}, nil
+}
+
 func (c *layoutCache) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

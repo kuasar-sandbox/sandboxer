@@ -154,6 +154,30 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 // open on peers whose maximum concurrent stream setting is one.
 func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, promote <-chan struct{}) (*registration, error) {
 	refusedRetry := false
+	// Reconnecting a follower may have to repeat OPEN before its READ or
+	// GET_RUNS exists. The downstream request can still be promoted then.
+	metadata := priority != 0 && promote == nil
+	if metadata {
+		promote = livepriority.Demand(ctx)
+	}
+	// A busy registration remains usable until it drains. A competitor
+	// withdraws its own request when canceled, promoted or admitted.
+	var waiting *registration
+	var level uint8
+	withdraw := func() { // s.mu held
+		if waiting != nil {
+			waiting.contenders[level]--
+			waiting = nil
+			s.signal()
+		}
+	}
+	defer func() {
+		if waiting != nil {
+			s.mu.Lock()
+			withdraw()
+			s.mu.Unlock()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -170,23 +194,24 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 		}
 		// A foreground waiter can join before we have a stream or a
 		// request ID. Recheck under the same lock used by markDemand.
-		if promote == nil {
-			// Only metadata OPEN can wait at background priority without a
-			// per-call signal. Demand may have arrived before registration.
-			if s.demandRefs[source.ref] {
-				priority = 0
-			}
-		} else {
-			select {
-			case <-promote:
-				priority, promote = 0, nil
-			default:
-			}
+		if metadata && s.demandRefs[source.ref] {
+			priority, promote = 0, nil
+		}
+		select {
+		case <-promote:
+			priority, promote = 0, nil
+		default:
+		}
+		if waiting != nil && (waiting.closing || !s.streams[waiting] || priority != level || source.reg != nil) {
+			withdraw()
 		}
 		if r := source.reg; r != nil && !r.closing && priority == 0 {
 			r.promote()
 		}
-		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield {
+		// Give an actual waiter a chance to acquire a slot under sustained
+		// traffic, but never stall demand for a background OPEN.
+		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield &&
+			r.contenders[0] == 0 && (priority == 0 || r.contenders[1] == 0) {
 			r.busy++
 			s.mu.Unlock()
 			return r, nil
@@ -204,6 +229,7 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 			limit--
 		}
 		if source.reg == nil && len(s.streams) < limit {
+			withdraw()
 			r := newRegistration(s, source, priority)
 			r.opening = true
 			s.streams[r] = true
@@ -238,9 +264,9 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 			continue
 		}
 		var candidate *registration
-		if source.reg == nil || source.reg.yield {
+		if source.reg == nil {
 			for r := range s.streams {
-				if r.closing || r.opening {
+				if r.closing || r.opening || waiting != nil && r.busy != 0 {
 					continue
 				}
 				if candidate == nil || r.busy == 0 && candidate.busy != 0 || r.priority == 1 && candidate.priority == 0 && r.busy == candidate.busy {
@@ -248,10 +274,13 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 				}
 			}
 			if candidate != nil {
-				candidate.yield = true
 				if candidate.busy == 0 {
+					withdraw()
 					candidate.closing = true
 					go candidate.release(1)
+				} else {
+					waiting, level = candidate, priority
+					waiting.contenders[level]++
 				}
 			}
 		}
@@ -262,6 +291,8 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 			return nil, ctx.Err()
 		case <-s.ctx.Done():
 			return nil, ErrNewConnection
+		case <-promote:
+			priority, promote = 0, nil
 		case <-changed:
 		}
 	}
@@ -284,7 +315,7 @@ func (s *Session) openRegistration(r *registration) {
 func (s *Session) unborrow(r *registration) {
 	s.mu.Lock()
 	r.busy--
-	if r.busy == 0 && r.yield && !r.closing {
+	if r.busy == 0 && !r.closing && (r.yield || r.contenders != [2]int{}) {
 		r.closing = true
 		reason := byte(1)
 		if r.completed {

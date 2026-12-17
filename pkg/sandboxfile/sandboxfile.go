@@ -641,6 +641,8 @@ type prefetchedSource struct {
 	runs   []prefetchedSourceRun
 }
 
+func (s *prefetchedSource) AllReadInputs(check carrier.InputCheck) bool { return check(s.inner) }
+
 func (s *prefetchedSource) Size() uint64 { return s.inner.Size() }
 
 func (s *prefetchedSource) RunAt(offset, limit uint64) (sparse.Run, error) {
@@ -862,6 +864,8 @@ type appendedStream struct {
 	sparse.Source
 	owner *streamOwner
 }
+
+func (s *appendedStream) AllReadInputs(check carrier.InputCheck) bool { return check(s.Source) }
 
 func (s *appendedStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	return carrier.RunAtContext(ctx, s.Source, off, limit)

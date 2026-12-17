@@ -426,7 +426,7 @@ func TestRacePromoteLegacyLayoutInFlight(t *testing.T) {
 }
 
 func TestRacePromoteDuringReacquire(t *testing.T) {
-	for _, operation := range []string{"layout", "read", "open"} {
+	for _, operation := range []string{"layout", "read", "open", "forwarded-open"} {
 		t.Run(operation, func(t *testing.T) {
 			a, b := testRef(t, "image/a"), testRef(t, "image/b")
 			entered, release := make(chan struct{}), make(chan struct{})
@@ -465,8 +465,12 @@ func TestRacePromoteDuringReacquire(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
+			forwarded := make(chan struct{})
 			run := func(ctx context.Context) error {
-				if operation == "open" {
+				if operation == "open" || operation == "forwarded-open" {
+					if operation == "forwarded-open" {
+						ctx = livepriority.Background(ctx, forwarded)
+					}
 					opened, err := sess.Open(ctx, a, true)
 					if err == nil {
 						opened.Close()
@@ -486,7 +490,7 @@ func TestRacePromoteDuringReacquire(t *testing.T) {
 			// before joining the call as a foreground reader.
 			for {
 				sess.mu.Lock()
-				waiting := other.reg != nil && other.reg.yield && src.reg == nil
+				waiting := other.reg != nil && other.reg.contenders[1] > 0 && src.reg == nil
 				sess.mu.Unlock()
 				if waiting {
 					break
@@ -499,7 +503,9 @@ func TestRacePromoteDuringReacquire(t *testing.T) {
 			}
 			demand, cancel := context.WithTimeout(ctx, time.Second)
 			defer cancel()
-			if operation == "open" {
+			if operation == "forwarded-open" {
+				close(forwarded)
+			} else if operation == "open" {
 				if err := sess.Demand(a); err != nil {
 					t.Fatal(err)
 				}
@@ -513,6 +519,93 @@ func TestRacePromoteDuringReacquire(t *testing.T) {
 				}
 			case <-demand.Done():
 				t.Fatal(demand.Err())
+			}
+		})
+	}
+}
+
+// A competing background OPEN must not retire a live registration. Demand
+// on an independent page can still use it, even before the waiter cancels.
+func TestRaceCompetingOpenWithdrawal(t *testing.T) {
+	for _, step := range []string{"waiting", "canceled", "background-after-cancel", "one-slot-canceled"} {
+		t.Run(step, func(t *testing.T) {
+			a, b := testRef(t, "overlay/a"), testRef(t, "overlay/b")
+			entered, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
+			slow := &rangeProbe{&testSparse{size: 8192}, func(ctx context.Context, off, _ uint64) error {
+				if off != 0 {
+					return nil
+				}
+				close(entered)
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+			slots, priority := uint32(2), 1
+			if step == "one-slot-canceled" {
+				slots, priority = 1, 0
+			}
+			ctx, sess := testSession(t, map[string]OpenArtifact{
+				a: rangeObject(a, "overlay", slow),
+				b: rangeObject(b, "overlay", &testSparse{size: 4096}),
+			}, slots)
+			src, err := sess.Open(ctx, a, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			go src.RunAtContext(Background(ctx), 0, 4096)
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			compete, cancel := context.WithCancel(ctx)
+			ended := make(chan error, 1)
+			go func() {
+				other, err := sess.Open(compete, b, priority == 1)
+				if err == nil {
+					other.Close()
+				}
+				ended <- err
+			}()
+			defer cancel()
+			for {
+				sess.mu.Lock()
+				pending := src.reg != nil && src.reg.contenders[priority] > 0
+				sess.mu.Unlock()
+				if pending {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if step != "waiting" {
+				cancel()
+				if err := <-ended; err != context.Canceled {
+					t.Fatal("competing open", err)
+				}
+			}
+			demand, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			if step == "background-after-cancel" {
+				demand = Background(demand)
+			}
+			var page [1]byte
+			if n, err := src.ReadAt(demand, page[:], 4096); err != nil || n != 1 {
+				t.Fatalf("independent read: %d %v", n, err)
+			}
+			if step == "waiting" {
+				cancel()
+				if err := <-ended; err != context.Canceled {
+					t.Fatal("competing open", err)
+				}
 			}
 		})
 	}

@@ -319,7 +319,7 @@ type liveFrozenSource struct {
 // Holding a second gate across a network round trip would block unrelated
 // Guest demand behind a cold capture. Unknown producers still get one gate.
 func concurrentLiveReader(src sparse.Source) bool {
-	switch s := carrier.Underlying(src).(type) {
+	switch s := src.(type) {
 	case *live.Source, *live.RemoteSource, *live.SwitchingSource, *holder.Source, *liveFrozenSource:
 		return true
 	case *liveReader:
@@ -328,8 +328,8 @@ func concurrentLiveReader(src sparse.Source) bool {
 		return concurrentLiveReader(s.Stream)
 	case rewriteSourceStream:
 		return concurrentLiveReader(s.Source)
-	case *carrier.Layers:
-		return s.All(concurrentLiveReader)
+	case carrier.ReadComposition:
+		return s.AllReadInputs(concurrentLiveReader)
 	default:
 		return false
 	}

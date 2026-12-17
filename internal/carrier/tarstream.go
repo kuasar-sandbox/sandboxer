@@ -113,6 +113,9 @@ type zipView struct {
 	payload sparse.Source
 }
 
+// The ZIP tail is immutable and needs no borrow of the payload.
+func (a *zipView) AllReadInputs(check InputCheck) bool { return check(a.payload) }
+
 func (a *zipView) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -144,9 +147,9 @@ func (a *appended) PrepareTarStream(ctx context.Context, name string) (*tarstrea
 	return tarstream.Prepare(ctx, name, full, 0)
 }
 
-// Underlying strips only transparent provenance and lifetime wrappers.
+// sectionOwner strips only transparent provenance and lifetime wrappers.
 // In particular, a raw stream with provenance is not a native producer.
-func Underlying(src sparse.Source) sparse.Source {
+func sectionOwner(src sparse.Source) sparse.Source {
 	for {
 		switch s := src.(type) {
 		case *sourceInfo:
@@ -223,6 +226,8 @@ func sectionRunAt(ctx context.Context, view tailzip.Section, off, limit uint64) 
 	return view.RunAt(off, limit)
 }
 
+func (s Section) AllReadInputs(check InputCheck) bool { return check(s.Source) }
+
 func (s Section) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	return sectionRunAt(ctx, s.Section, off, limit)
 }
@@ -234,7 +239,7 @@ func BindSection(view tailzip.Section) Section {
 		if view.Size() == view.Source.Size() {
 			return Section{view, Frozen(view.Source)}
 		}
-		src := Underlying(view.Source)
+		src := sectionOwner(view.Source)
 		if a, ok := src.(*appended); ok && view.Size() == a.payload.Size() {
 			return Section{view, Frozen(a.payload)}
 		}

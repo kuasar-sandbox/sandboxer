@@ -147,11 +147,21 @@ func TestRangeCacheOverlapAndConflict(t *testing.T) {
 	if !c.complete(12) || len(c.runs) != 3 {
 		t.Fatalf("incorrect union: %+v", c)
 	}
+	local, err := c.localSnapshot(12)
+	if err != nil || !local.complete(12) || &local.runs[0] != &c.runs[0] {
+		t.Fatalf("complete layout copied or lost on switch: %v", err)
+	}
 	if err := c.add([]layoutRun{{sparse.Data, 2, 4}, {sparse.Zero, 4, 8}}); !errors.Is(err, ErrProtocol) || c.complete(12) {
 		t.Fatal("conflicting overlap accepted")
 	}
 	if _, _, err := c.lookup(0, 1); !errors.Is(err, ErrProtocol) {
 		t.Fatal("reused poisoned layout")
+	}
+	if _, err := c.localSnapshot(12); !errors.Is(err, ErrProtocol) {
+		t.Fatal("accepted conflict before switch")
+	}
+	if run, hit, err := local.lookup(5, 12); err != nil || !hit || run.kind != sparse.Zero || run.end != 7 {
+		t.Fatalf("retired transport changed local view: %v %v", run, err)
 	}
 }
 
@@ -450,6 +460,11 @@ func TestRangePrefixProgressAndPartialReopen(t *testing.T) {
 }
 
 func TestRaceRangeHandoffDoesNotPublishRetiredLayout(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testRangeHandoff(t, false) })
+	t.Run("session", func(t *testing.T) { testRangeHandoff(t, true) })
+}
+
+func testRangeHandoff(t *testing.T, negotiated bool) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -469,7 +484,18 @@ func TestRaceRangeHandoffDoesNotPublishRetiredLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mid, err := NewSwitchingSource(Metadata{Ref: testRef(t, "image/zero"), Role: "image", Entry: "image", Size: 3 * page}, initial)
+	ref := testRef(t, "image/zero")
+	meta := Metadata{Ref: ref, Role: "image", Entry: "image", Size: 3 * page, PayloadSize: 3 * page}
+	var stream fetch.Stream = initial
+	if negotiated {
+		_, session := testSession(t, map[string]OpenArtifact{ref: rangeObject(ref, "image", initial)}, 1)
+		peer, err := session.Open(ctx, ref, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, stream = peer.Metadata(), peer
+	}
+	mid, err := NewSwitchingSource(meta, stream)
 	if err != nil {
 		t.Fatal(err)
 	}
