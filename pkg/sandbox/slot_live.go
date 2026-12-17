@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 )
 
@@ -29,6 +31,61 @@ type liveBindAttempt struct {
 	owner               *artifact.LiveOwner
 	request             BindDiskRequest
 	bindings            map[string]string
+}
+
+// The reader can still be dropping its open guard when Close returns.
+// Retry only transient holder contention, outside the capture gate.
+func retirePrivateBind(storage *artifact.ProcessStorage, directory, sandboxID string) error {
+	c := artifact.Checkpoint{Directory: directory, SandboxID: sandboxID, Retain: []artifact.CheckpointSource{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		err := storage.CleanupHolderTasks(ctx, c)
+		if !errors.Is(err, artifact.ErrCheckpointMemoryReadersBusy) && !errors.Is(err, holder.ErrInUse) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func absentLiveBind(intent, run string) *liveBindAttempt {
+	fenced := &liveBindAttempt{intent: intent, run: run, slot: -1, done: make(chan struct{}), err: ctl.ErrDiskNotFound}
+	close(fenced.done)
+	return fenced
+}
+
+// A delayed close can outlive the bind RPC. The caller still owns an opsWG
+// slot and fences the attempt ID against reuse before releasing its slot.
+// Runtime shutdown joins this worker before releasing checkpoint storage.
+func (r *Runtime) retryPrivateBindCleanup(storage *artifact.ProcessStorage, directory string) {
+	r.opsWG.Go(func() {
+		for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+			select {
+			case <-r.lifeCtx.Done():
+				return
+			case <-time.After(delay):
+			}
+			r.mu.Lock()
+			running := r.state == runtimeRunning
+			r.mu.Unlock()
+			if !running {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.lifeCtx, 5*time.Second)
+			err := storage.CleanupHolderTasks(ctx, artifact.Checkpoint{Directory: directory, SandboxID: r.sandboxID, Retain: []artifact.CheckpointSource{}})
+			cancel()
+			if err == nil {
+				return
+			}
+			if _, statErr := os.Lstat(directory); os.IsNotExist(statErr) {
+				return
+			}
+		}
+	})
 }
 
 func liveBindIntent(req BindDiskRequest) (string, error) {
@@ -113,9 +170,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			if r.liveBindAttempts == nil {
 				r.liveBindAttempts = map[string]*liveBindAttempt{}
 			}
-			fenced := &liveBindAttempt{intent: intent, run: runID, slot: -1, done: make(chan struct{}), err: ctl.ErrDiskNotFound}
-			close(fenced.done)
-			r.liveBindAttempts[req.AttemptID] = fenced
+			r.liveBindAttempts[req.AttemptID] = absentLiveBind(intent, runID)
 			h.capture.finish(false)
 			return ctl.ErrDiskNotFound
 		}
@@ -173,6 +228,12 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 		h.capture.finish(false)
 		return fmt.Errorf("%w: slot is reserved", ctl.ErrDiskBusy)
 	}
+	// The signed size can rule out a fresh bind without starting a
+	// receiver. The actual opened disk is still checked at publication.
+	if entry.State == diskUnbound && entry.SizeBytes != nil && req.Disk.Size != nil && *entry.SizeBytes != *req.Disk.Size {
+		h.capture.finish(false)
+		return fmt.Errorf("%w: slot %s requires %d bytes, requested %d", ctl.ErrDiskCapacity, entry.Name, *entry.SizeBytes, *req.Disk.Size)
+	}
 	var prior *liveBindAttempt
 	if entry.State != diskUnbound {
 		for _, old := range r.liveBindAttempts {
@@ -205,7 +266,24 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	r.diskInventory[ordinal].liveAttempt = req.AttemptID
 	r.diskStateMu.Unlock()
 	h.capture.finish(false)
+	var privateDir string
 	defer func() {
+		var deferred bool
+		// Closing the owner leaves an independent holder running. Retire
+		// only a private, never imported receiver before advertising absence.
+		// Do not hold the capture gate during cancellation or cleanup.
+		if !attempt.committed {
+			if attempt.owner != nil {
+				retErr = errors.Join(retErr, attempt.owner.Close())
+			}
+			if privateDir != "" {
+				if err := retirePrivateBind(baseAccess, privateDir, r.sandboxID); err != nil {
+					retErr = errors.Join(retErr, err)
+					deferred = true
+					r.retryPrivateBindCleanup(baseAccess, privateDir)
+				}
+			}
+		}
 		// Joining this attempt cannot race retirement: opsWG includes this cleanup.
 		_ = h.capture.enterLive(context.Background(), true)
 		if !attempt.committed {
@@ -214,7 +292,13 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 				r.diskInventory[ordinal].liveAttempt = ""
 				r.diskStateMu.Unlock()
 			}
-			delete(r.liveBindAttempts, req.AttemptID)
+			if deferred {
+				// Reconciliation may confirm absence, but a replay must
+				// never reopen a directory owned by the cleanup worker.
+				r.liveBindAttempts[req.AttemptID] = absentLiveBind(intent, runID)
+			} else {
+				delete(r.liveBindAttempts, req.AttemptID)
+			}
 		}
 		attempt.err = retErr
 		if attempt.committed {
@@ -222,9 +306,6 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 		}
 		close(attempt.done)
 		h.capture.finish(false)
-		if !attempt.committed && attempt.owner != nil {
-			retErr = errors.Join(retErr, attempt.owner.Close())
-		}
 	}()
 	inputs := make([]live.Input, 0, len(req.LiveFrom))
 	borrowed := map[int]*os.File{}
@@ -293,6 +374,14 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 				}
 			}
 		}
+		if err := os.MkdirAll(filepath.Dir(directory), 0700); err != nil {
+			return err
+		}
+		if err := os.Mkdir(directory, 0700); err == nil {
+			privateDir = directory
+		} else if !os.IsExist(err) {
+			return err
+		}
 		owner, err := baseAccess.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: directory, Owner: r.sandboxID, Mode: r.spec.CheckpointMode, EnableCheckpoint: true, Inputs: inputs, Files: borrowed, Refs: refs, Executable: r.spec.HolderExecutable})
 		if err != nil {
 			return err
@@ -348,6 +437,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			leave()
 			return nil, nil, err
 		}
+		privateDir = "" // Published bindings now belong to checkpoint GC.
 		// Import only the exact saved identities for subsequent capture/restore.
 		view, closer, err := r.diskStorage.OpenCheckpointLiveAccess(context.Background(), r.checkpointDirectoryOwner().Directory)
 		if err != nil {
