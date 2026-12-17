@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 )
 
@@ -52,11 +53,11 @@ func compareSparseStreams(ctx context.Context, left, right sparse.Source) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		lrun, err := left.RunAt(offset, left.Size()-offset)
+		lrun, err := carrier.RunAtContext(ctx, left, offset, left.Size()-offset)
 		if err != nil {
 			return err
 		}
-		rrun, err := right.RunAt(offset, right.Size()-offset)
+		rrun, err := carrier.RunAtContext(ctx, right, offset, right.Size()-offset)
 		if err != nil {
 			return err
 		}

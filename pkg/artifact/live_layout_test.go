@@ -106,3 +106,35 @@ func TestRaceLiveFrozenLayoutCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestRacePublicationLayoutCancellation(t *testing.T) {
+	for _, op := range []string{"reuse", "rewrite-left", "rewrite-right"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				raw := publishSource(t, bytes.Repeat([]byte{7}, 4096))
+				src := &pendingLiveLayout{Source: raw, wait: true}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() {
+					switch op {
+					case "reuse":
+						done <- consumeLocationSource(ctx, src)
+					case "rewrite-left":
+						done <- compareSparseStreams(ctx, src, raw)
+					case "rewrite-right":
+						done <- compareSparseStreams(ctx, raw, src)
+					}
+				}()
+				synctest.Wait()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("layout cancellation: %v", err)
+				}
+				src.wait = false
+				if err := consumeLocationSource(t.Context(), src); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

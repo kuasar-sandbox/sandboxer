@@ -7,9 +7,11 @@ import (
 	"io"
 	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 )
 
@@ -141,5 +143,61 @@ func TestEROFSBuildPrefixTerminalAndCancellation(t *testing.T) {
 	source := &erofsRetrySource{Source: dataSource(t, fakeEROFS()), readErrors: []error{io.EOF}}
 	if _, _, err := prepareEROFSBuildPayload(context.Background(), source); err != nil {
 		t.Fatalf("full ordinary EOF: %v", err)
+	}
+}
+
+type pendingEROFSLayout struct {
+	sparse.Source
+	wait bool
+}
+
+func (s *pendingEROFSLayout) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if !s.wait {
+		return s.Source.RunAt(off, limit)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRaceEROFSBuildLayoutCancellation(t *testing.T) {
+	for _, stage := range []string{"probe", "remainder"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				src := &pendingEROFSLayout{Source: dataSource(t, fakeEROFS())}
+				cfg := erofsPortableBytes(t)
+				build := func(ctx context.Context) (sparse.Source, error) {
+					return BuildSourceContext(ctx, src, []byte("{}"), cfg)
+				}
+				var view sparse.Source
+				if stage == "remainder" {
+					var err error
+					view, err = build(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				src.wait = true
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					if stage == "probe" {
+						_, err = build(ctx)
+					} else {
+						_, err = carrier.RunAtContext(ctx, view, erofsBuildProbeBytes, 1)
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("layout cancellation: %v", err)
+				}
+				src.wait = false
+				if _, err := build(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
 	}
 }

@@ -644,6 +644,13 @@ type prefetchedSource struct {
 func (s *prefetchedSource) Size() uint64 { return s.inner.Size() }
 
 func (s *prefetchedSource) RunAt(offset, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), offset, limit)
+}
+
+func (s *prefetchedSource) RunAtContext(ctx context.Context, offset, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if offset >= s.Size() {
 		return nil, io.EOF
 	}
@@ -651,7 +658,7 @@ func (s *prefetchedSource) RunAt(offset, limit uint64) (sparse.Run, error) {
 		return nil, errors.New("sandbox prefetched source RunAt limit is zero")
 	}
 	if offset >= uint64(len(s.prefix)) {
-		return s.inner.RunAt(offset, limit)
+		return carrier.RunAtContext(ctx, s.inner, offset, limit)
 	}
 	bound := offset + limit
 	if bound < offset || bound > uint64(len(s.prefix)) {
@@ -734,7 +741,7 @@ func prepareEROFSBuildPayload(ctx context.Context, source sparse.Source) (sparse
 		var run sparse.Run
 		err := readretry.Do(ctx, func() error {
 			var err error
-			run, err = source.RunAt(offset, prefixSize-offset)
+			run, err = carrier.RunAtContext(ctx, source, offset, prefixSize-offset)
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return readerr.Mark(err, false)
 			}
