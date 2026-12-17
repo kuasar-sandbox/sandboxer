@@ -314,3 +314,41 @@ func TestLegacySplitDataBeforeHoleAcrossFrames(t *testing.T) {
 		}
 	}
 }
+
+type layoutCostSource struct {
+	*testSparse
+	prefix        uint64
+	calls, budget uint64
+}
+
+func (s *layoutCostSource) RunAt(off, n uint64) (sparse.Run, error) {
+	s.calls++
+	s.budget += n
+	if off < s.prefix {
+		kind := sparse.Data
+		if off/4096%2 != 0 {
+			kind = sparse.Zero
+		}
+		return testRun{s.testSparse, off, off + min(n, 4096), kind}, nil
+	}
+	return testRun{s.testSparse, off, off + n, sparse.Hole}, nil
+}
+
+func TestLayoutStrideBoundsColdLookupsAndFragmentedScans(t *testing.T) {
+	for _, prefix := range []uint64{4096, 4 * 4096, layoutWindow} {
+		src := &layoutCostSource{testSparse: &testSparse{size: layoutWindow}, prefix: prefix}
+		_, next, err := carrier.EncodeRuns(t.Context(), src, 0, src.Size(), MaxRuns, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prefix == layoutWindow {
+			// Two full probes are enough to see fragmentation. Later probes
+			// should request at most two pages on alternating 4 KiB runs.
+			if next != MaxRuns*4096 || src.budget > 2*layoutWindow+MaxRuns*8192 {
+				t.Fatalf("fragmented coverage %d, requested %d", next, src.budget)
+			}
+		} else if next != src.Size() || src.calls > prefix/4096+6 {
+			t.Fatalf("%d-byte prefix: coverage %d, %d lookups", prefix, next, src.calls)
+		}
+	}
+}

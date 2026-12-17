@@ -54,10 +54,19 @@ func EncodeRuns(ctx context.Context, src sparse.Source, start, end uint64, maxRu
 		b = append(b, byte(r.Kind()))
 		b = binary.BigEndian.AppendUint64(b, length)
 		count++
+		// A single short prefix can precede a very long Hole. Give the
+		// second run a full probe. After that, keep fragmented scans
+		// narrow, expanding faster only if we consumed the entire stride.
+		// Keep the local page protocol at its existing 2x stride from
+		// the first run, so its total index work stays within 3 windows.
+		growth := uint64(2)
+		if alignment == 0 && length == limit {
+			growth = 16
+		}
 		start = r.End()
 		limit = end - start
-		if length < limit/2 {
-			limit = LayoutWindowEnd(start, end, 2*length) - start
+		if (alignment != 0 || count >= 2) && length < limit/growth {
+			limit = LayoutWindowEnd(start, end, growth*length) - start
 		}
 	}
 	binary.BigEndian.PutUint16(b[8:10], uint16(count))
