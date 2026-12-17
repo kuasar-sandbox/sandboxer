@@ -191,19 +191,38 @@ def slow_proxy(endpoint, label, rate=2*1024*1024):
         finally:
             try: target.shutdown(socket.SHUT_WR)
             except OSError: pass
+    def disconnect(conn):
+        # close() alone can leave a peer waiting for EOF while the other
+        # relay thread is blocked in recv() on the same socket.
+        try: conn.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        conn.close()
+    relays=[]
     def accept():
+        host,port=endpoint[4:].rsplit(':',1)
         while not stop_event.is_set():
-            try:
-                incoming,_=listener.accept()
-                host,port=endpoint[4:].rsplit(':',1)
-                upstream=socket.create_connection((host,int(port)))
-                connections.extend([incoming,upstream])
-                for a,b,d in [(incoming,upstream,'up'),(upstream,incoming,'down')]: threading.Thread(target=relay,args=(a,b,d),daemon=True).start()
+            try: incoming,_=listener.accept()
             except OSError: return
-    threading.Thread(target=accept,daemon=True).start()
+            try: upstream=socket.create_connection((host,int(port)))
+            except OSError:
+                disconnect(incoming)
+                return
+            connections.extend([incoming,upstream])
+            for a,b,d in [(incoming,upstream,'up'),(upstream,incoming,'down')]:
+                worker=threading.Thread(target=relay,args=(a,b,d),daemon=True)
+                worker.start()
+                relays.append(worker)
+    acceptor=threading.Thread(target=accept,daemon=True)
+    acceptor.start()
     def close():
-        stop_event.set();listener.close()
-        for connection in connections: connection.close()
+        if stop_event.is_set(): return
+        stop_event.set()
+        disconnect(listener)
+        # Freeze the list before tearing down both directions of every pair.
+        acceptor.join(timeout=5)
+        for connection in connections: disconnect(connection)
+        for worker in relays: worker.join(timeout=5)
+        assert not acceptor.is_alive() and not any(t.is_alive() for t in relays), 'Live proxy did not stop'
         event(label+'.wire-bytes',**counts)
     return 'tcp:127.0.0.1:'+str(listener.getsockname()[1]),close
 def disk_latency(path,label):
