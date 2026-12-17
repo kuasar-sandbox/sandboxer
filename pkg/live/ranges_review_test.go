@@ -190,3 +190,127 @@ func TestRacePromoteQueuedRangeOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDemandUnalignedFirstWindow(t *testing.T) {
+	for _, probe := range []bool{false, true} {
+		ref := testRef(t, "overlay/unaligned")
+		src := &testSparse{size: 8 << 20, unit: 8 << 20}
+		ctx, sess := testSession(t, map[string]OpenArtifact{ref: rangeObject(ref, "overlay", src)}, 1)
+		remote, err := sess.Open(ctx, ref, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewSwitchingSource(remote.Metadata(), remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if probe {
+			r, err := s.RunAtContext(ctx, 0, 512)
+			if err != nil || r.End() != 512 {
+				t.Fatal(r, err)
+			}
+		}
+		src.layoutCalls.Store(0)
+		r, err := s.RunAtContext(ctx, 512, src.size-512)
+		if err != nil || r.Kind() != sparse.Hole || r.End() != 64<<10 || src.layoutCalls.Load() != 1 {
+			t.Errorf("probe=%v first run %v, %v, %d lookups", probe, r, err, src.layoutCalls.Load())
+		}
+	}
+}
+
+type zeroPage struct{ *testSparse }
+
+func (z zeroPage) RunAt(off, n uint64) (sparse.Run, error) {
+	if off < 4096 {
+		return testRun{z.testSparse, off, min(off+n, 4096), sparse.Zero}, nil
+	}
+	return testRun{z.testSparse, off, min(off+n, z.Size()), sparse.Hole}, nil
+}
+
+func TestLegacyLayoutHolesAfterSectorSwitch(t *testing.T) {
+	ref := testRef(t, "overlay/sector-switch")
+	const size = 1 << 20
+	initial := &switchingTestBackend{Source: zeroPage{&testSparse{size: size}}, closed: make(chan struct{})}
+	s, err := NewSwitchingSource(Metadata{Ref: ref, Role: "overlay", Entry: "data", Size: size, PayloadSize: size}, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if run, err := s.RunAt(0, 512); err != nil || run.Kind() != sparse.Zero || run.End() != 512 {
+		t.Fatal(run, err)
+	}
+	raw, err := sparse.NewSource(bytes.NewReader(make([]byte, size)), size, []sparse.Extent{{Offset: 4096, Size: size - 4096}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SwitchLocal(&switchingTestBackend{Source: raw, closed: make(chan struct{})}); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer([32]byte{}, map[string]OpenArtifact{ref: rangeObject(ref, "overlay", s)}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := newWorkQueue(t.Context(), 2)
+	defer q.close()
+	session := rangePeer(t, ref, func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del(layoutHeader)
+		server.serveArtifact(q, w, r)
+	})
+	old, err := session.Open(session.ctx, ref, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if len(old.layout) < 3 || old.layout[0] != (layoutRun{start: 0, end: 512, kind: sparse.Zero}) {
+		t.Fatal(old.layout)
+	}
+	for _, run := range old.layout[1:] {
+		if run.start < 4096 {
+			if run.kind != sparse.Data || run.end > 4096 {
+				t.Fatal(run)
+			}
+		} else if run.kind != sparse.Hole || run.start%4096 != 0 || run.end%4096 != 0 {
+			t.Fatal(run)
+		}
+	}
+	if _, err := carrier.Prepare(t.Context(), "overlay", old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first Data page is physically split at byte 512. The following
+// Hole must be safe to consume even at the end of a full RUNS frame.
+type splitFirstPage struct{ *testSparse }
+
+func (s splitFirstPage) RunAt(off, n uint64) (sparse.Run, error) {
+	if off < 512 {
+		return testRun{s.testSparse, off, min(off+n, 512), sparse.Data}, nil
+	}
+	if off < 4096 {
+		return testRun{s.testSparse, off, min(off+n, 4096), sparse.Data}, nil
+	}
+	return testRun{s.testSparse, off, min(off+n, s.Size()), sparse.Hole}, nil
+}
+
+func TestLegacySplitDataBeforeHoleAcrossFrames(t *testing.T) {
+	src := splitFirstPage{&testSparse{size: 1 << 20}}
+	for _, maxRuns := range []int{1, 2, 3, 4, MaxRuns} {
+		for pos := uint64(0); pos < src.Size(); {
+			body, next, err := carrier.EncodeRuns(t.Context(), src, pos, src.Size(), maxRuns, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs, end, err := parseRuns(Frame{Op: RunsOp, Payload: body}, pos, src.Size())
+			if err != nil || end != next || next <= pos {
+				t.Fatal(maxRuns, pos, next, end, err)
+			}
+			for _, r := range runs {
+				if r.kind == sparse.Hole && (r.start%4096 != 0 || r.end%4096 != 0) {
+					t.Fatal(maxRuns, r)
+				}
+			}
+			pos = next
+		}
+	}
+}

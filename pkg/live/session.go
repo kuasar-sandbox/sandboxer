@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"golang.org/x/net/http2"
 )
 
@@ -304,10 +305,6 @@ func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset u
 
 func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]byte, error) {
 	s.mu.Lock()
-	if priority == 0 {
-		s.demandReaders++
-		s.signal()
-	}
 	call := s.calls[key]
 	if call == nil {
 		life, cancel := context.WithCancel(s.ctx)
@@ -318,11 +315,20 @@ func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]b
 		call.priority.Store(uint32(priority))
 		s.calls[key] = call
 		go s.perform(call)
-	} else if priority == 0 {
+	}
+	markDemand := func() {
+		priority = 0
+		s.demandReaders++
 		if call.priority.Swap(0) != 0 && call.promote != nil {
 			close(call.promote)
 		}
 		s.signal()
+	}
+	var demand <-chan struct{}
+	if priority == 0 {
+		markDemand()
+	} else if key.mode == runsOnly {
+		demand = livepriority.Demand(ctx)
 	}
 	call.waiters++
 	s.mu.Unlock()
@@ -343,14 +349,21 @@ func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]b
 		}
 		s.mu.Unlock()
 	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-call.done:
-		if call.err != nil {
-			return nil, call.err
+	for {
+		select {
+		case <-demand:
+			demand = nil
+			s.mu.Lock()
+			markDemand()
+			s.mu.Unlock()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return call.data, nil
 		}
-		return call.data, nil
 	}
 }
 
@@ -475,13 +488,11 @@ func (s *Session) perform(call *readCall) {
 // Background marks reads made by a normal sequential capture sink. It does not
 // change the source's identity or lower the priority of concurrent Guest reads.
 func Background(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundKey{}, true)
+	return livepriority.Background(ctx, nil)
 }
 
-type backgroundKey struct{}
-
 func readPriority(ctx context.Context) uint8 {
-	if v, _ := ctx.Value(backgroundKey{}).(bool); v {
+	if livepriority.IsBackground(ctx) {
 		return 1
 	}
 	return 0
@@ -495,7 +506,3 @@ func (s *Session) chunkSize(priority uint8) int {
 	}
 	return MaxRead
 }
-
-// IsBackground reports whether a capture marked this context for background
-// I/O, so a local Holder can preserve priority across its process boundary.
-func IsBackground(ctx context.Context) bool { return readPriority(ctx) == 1 }

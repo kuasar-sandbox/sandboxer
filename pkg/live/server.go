@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"golang.org/x/net/http2"
 )
 
@@ -91,6 +92,7 @@ type serverResponse struct {
 }
 
 type serverRead struct {
+	demand   chan struct{}
 	cancel   context.CancelFunc
 	priority atomic.Uint32
 }
@@ -255,8 +257,10 @@ func (s *serverStream) receive(body io.Reader) error {
 				s.mu.Lock()
 				op := s.reads[f.ID]
 				s.mu.Unlock()
-				if op != nil {
-					op.priority.Store(0)
+				if op != nil && op.priority.Swap(0) != 0 {
+					if op.demand != nil {
+						close(op.demand)
+					}
 					s.queue.promote(&op.priority)
 				}
 				continue
@@ -292,6 +296,9 @@ func (s *serverStream) receive(body io.Reader) error {
 			}
 			ctx, cancel := context.WithCancel(s.ctx)
 			op := &serverRead{cancel: cancel}
+			if mode == runsOnly && r.priority != 0 {
+				op.demand = make(chan struct{})
+			}
 			op.priority.Store(uint32(r.priority))
 			s.reads[f.ID] = op
 			s.mu.Unlock()
@@ -342,7 +349,7 @@ func (s *serverStream) read(ctx context.Context, id uint64, r readRequest, mode 
 		// correct priority on a cascading upstream.
 		requestCtx := ctx
 		if op.priority.Load() != 0 {
-			requestCtx = Background(ctx)
+			requestCtx = livepriority.Background(ctx, op.demand)
 		}
 		if r.length == 0 || r.length > limit || r.offset >= s.artifact.Metadata.Size || uint64(r.length) > s.artifact.Metadata.Size-r.offset {
 			return errorFrame(id, "RANGE")

@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
@@ -250,7 +251,11 @@ func (s *Service) serve(conn *net.UnixConn) {
 	}()
 	defer func() { cancel(); workers.Wait() }()
 	var requestsMu sync.Mutex
-	requests := map[uint64]context.CancelFunc{}
+	type pending struct {
+		stop   context.CancelFunc
+		demand chan struct{}
+	}
+	requests := map[uint64]*pending{}
 	var lastID uint64
 	for {
 		var m message
@@ -259,13 +264,17 @@ func (s *Service) serve(conn *net.UnixConn) {
 		case <-ctx.Done():
 			return
 		}
-		if lazy && m.Type == "cancel" && *m.ID <= lastID {
+		if lazy && (m.Type == "cancel" || m.Type == "promote") && *m.ID <= lastID {
 			requestsMu.Lock()
-			stop := requests[*m.ID]
-			requestsMu.Unlock()
-			if stop != nil {
-				stop()
+			if p := requests[*m.ID]; p != nil {
+				if m.Type == "cancel" {
+					p.stop()
+				} else if p.demand != nil {
+					close(p.demand)
+					p.demand = nil
+				}
 			}
+			requestsMu.Unlock()
 			continue
 		}
 		query := disk && m.Type == "get-layout" || lazy && m.Type == "get-runs"
@@ -291,15 +300,19 @@ func (s *Service) serve(conn *net.UnixConn) {
 			continue
 		}
 		request, stop := context.WithCancel(ctx)
-		requests[id] = stop
+		p := &pending{stop: stop}
+		if m.Background {
+			if m.Type == "get-runs" {
+				p.demand = make(chan struct{})
+			}
+			request = livepriority.Background(request, p.demand)
+		}
+		requests[id] = p
 		requestsMu.Unlock()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			defer stop()
-			if m.Background {
-				request = live.Background(request)
-			}
 			var body []byte
 			var err error
 			reply := "data"

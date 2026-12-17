@@ -14,6 +14,19 @@ func DiskRole(role string) bool {
 
 var ErrLayout = errors.New("invalid sparse layout")
 
+// LayoutWindowEnd caps a prefix without inventing a mid-page boundary.
+// Keep exact short requests, and advance to at least the next page when
+// the adaptive stride shrinks after a sector-sized Zero or Data run.
+func LayoutWindowEnd(start, end, width uint64) uint64 {
+	if end-start <= width {
+		return end
+	}
+	if stop := (start + width) &^ 4095; stop > start {
+		return stop
+	}
+	return start + min(end-start, 4096-start%4096)
+}
+
 // EncodeRuns emits a contiguous prefix in the common Holder/Live RUNS format.
 // After a short run, grow the next lookup from the observed stride. Repeated
 // wide lookups of a fragmented DIFF would rescan the same index many times.
@@ -44,7 +57,7 @@ func EncodeRuns(ctx context.Context, src sparse.Source, start, end uint64, maxRu
 		start = r.End()
 		limit = end - start
 		if length < limit/2 {
-			limit = 2 * length
+			limit = LayoutWindowEnd(start, end, 2*length) - start
 		}
 	}
 	binary.BigEndian.PutUint16(b[8:10], uint16(count))

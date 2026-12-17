@@ -183,7 +183,7 @@ func readHeader(r io.Reader) (message, error) {
 		if m.ID == nil || m.Offset == nil || *m.Offset%diskPageSize != 0 || m.Length == 0 || m.Length%diskPageSize != 0 || m.Length > diskPageSize*diskWindowPages {
 			return m, ErrProtocol
 		}
-	case "cancel":
+	case "cancel", "promote":
 		required = []string{"id"}
 		if m.ID == nil || *m.ID == 0 {
 			return m, ErrProtocol

@@ -11,6 +11,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"golang.org/x/sys/unix"
@@ -34,21 +35,21 @@ type pendingRead struct {
 // rpcSource owns all response buffers. Cancellation abandons only a caller's
 // wait: the receiver still consumes the complete response and releases its slot.
 type rpcSource struct {
-	conn     net.Conn
-	metadata Metadata
-	layout   []layoutRun
-	presence []byte
-	lazy     bool
-	window   []layoutRun // last validated disk query, protected by mu
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	pending  map[uint64]*pendingRead
-	next     uint64
-	err      error
-	done     chan struct{}
-	received chan struct{}
-	slots    chan struct{}
-	changed  chan struct{}
+	conn      net.Conn
+	metadata  Metadata
+	layout    []layoutRun
+	presence  []byte
+	lazy      bool
+	window    []layoutRun // last validated disk query, protected by mu
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	pending   map[uint64]*pendingRead
+	next      uint64
+	err       error
+	done      chan struct{}
+	received  chan struct{}
+	available chan struct{} // closed when a terminal reply frees a pending slot
+	changed   chan struct{}
 }
 
 func peerIdentity(conn *net.UnixConn) (resource.ProcessIdentity, uint32, error) {
@@ -155,7 +156,7 @@ func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, e
 	if *m.Provider.Peer != *r.Provider.Peer || m.Provider.Ref != r.Provider.Ref {
 		return nil, nil, ErrStale
 	}
-	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), slots: make(chan struct{}, MaxPending), changed: make(chan struct{}, 1)}
+	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), changed: make(chan struct{}, 1)}
 	if op == "open-live" && carrier.DiskRole(s.metadata.Role) {
 		s.lazy = true
 	} else if op == "open-disk" {
@@ -211,7 +212,6 @@ func (s *rpcSource) receive() {
 		for id, p := range s.pending {
 			p.result <- readResult{err: s.err}
 			delete(s.pending, id)
-			<-s.slots
 		}
 		close(s.received)
 	}()
@@ -261,71 +261,104 @@ func (s *rpcSource) receive() {
 		if s.err == nil {
 			delete(s.pending, *m.ID)
 			p.result <- result
-			<-s.slots
+			if s.available != nil {
+				close(s.available)
+				s.available = nil
+			}
 		}
 		s.mu.Unlock()
 	}
 }
 func (s *rpcSource) request(ctx context.Context, op string, off uint64, length uint32) ([]byte, error) {
-	select {
-	case s.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.done:
-		return nil, s.failure()
-	}
-	s.writeMu.Lock()
-	if err := ctx.Err(); err != nil {
-		s.writeMu.Unlock()
-		<-s.slots
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.err != nil {
-		err := s.err
+	// Match Live registration admission. A background caller must not
+	// consume the last slot before a foreground request even reaches Live.
+	var background bool
+	var demand <-chan struct{}
+	for {
+		s.writeMu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.writeMu.Unlock()
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.err != nil {
+			err := s.err
+			s.mu.Unlock()
+			s.writeMu.Unlock()
+			return nil, err
+		}
+		limit := MaxPending
+		background = s.lazy && livepriority.IsBackground(ctx)
+		if background {
+			limit--
+			if op == "get-runs" {
+				demand = livepriority.Demand(ctx)
+			}
+		}
+		if len(s.pending) < limit {
+			break
+		}
+		if s.available == nil {
+			s.available = make(chan struct{})
+		}
+		available := s.available
 		s.mu.Unlock()
 		s.writeMu.Unlock()
-		<-s.slots
-		return nil, err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.done:
+			return nil, s.failure()
+		case <-available:
+		case <-demand:
+		}
+		demand = nil
 	}
 	s.next++
 	id := s.next
 	if id == 0 {
 		s.mu.Unlock()
 		s.writeMu.Unlock()
-		<-s.slots
 		s.fail(ErrProtocol)
 		return nil, ErrProtocol
 	}
 	p := &pendingRead{size: length, layout: op == "get-layout" || op == "get-runs", result: make(chan readResult, 1)}
 	s.pending[id] = p
 	s.mu.Unlock()
-	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size, Background: s.lazy && live.IsBackground(ctx)}, nil)
+	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size, Background: background}, nil)
 	s.writeMu.Unlock()
 	if err != nil {
 		s.fail(err)
 	}
-	select {
-	case <-ctx.Done():
-		// Only negotiated lazy sessions understand per-request cancellation.
-		// The pump retains the slot until this ID's terminal response.
-		if s.lazy {
-			s.writeMu.Lock()
-			err := writeFrame(s.conn, message{Type: "cancel", ID: &id}, nil)
-			s.writeMu.Unlock()
-			if err != nil {
-				s.fail(err)
+	// Neither control frame owns another slot. The pump retains this ID
+	// until its terminal response, even when the caller has left.
+	control := func(typ string) {
+		s.writeMu.Lock()
+		err := writeFrame(s.conn, message{Type: typ, ID: &id}, nil)
+		s.writeMu.Unlock()
+		if err != nil {
+			s.fail(err)
+		}
+	}
+	for {
+		select {
+		case <-demand:
+			demand = nil
+			control("promote")
+		case <-ctx.Done():
+			if s.lazy {
+				control("cancel")
 			}
+			return nil, ctx.Err()
+		case r := <-p.result:
+			if r.err != nil {
+				return nil, r.err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return r.data, nil
 		}
-		return nil, ctx.Err()
-	case r := <-p.result:
-		if r.err != nil {
-			return nil, r.err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return r.data, nil
 	}
 }
 func (s *rpcSource) failure() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
@@ -344,7 +377,7 @@ func (s *rpcSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse
 		return nil, ErrProtocol
 	}
 	if s.lazy {
-		end := off + min(limit, s.Size()-off, maxLiveLayout)
+		end := carrier.LayoutWindowEnd(off, off+min(limit, s.Size()-off), maxLiveLayout)
 		b, err := s.request(ctx, "get-runs", off, uint32(end-off))
 		if err != nil {
 			return nil, err

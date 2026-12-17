@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -152,7 +154,12 @@ func (s *Source) fetchLayout(ctx context.Context, off, end uint64) error {
 		return err
 	}
 	if priority == 0 {
-		return query(ctx, off, off+min(end-off, 64<<10))
+		return query(ctx, off, carrier.LayoutWindowEnd(off, end, 64<<10))
+	}
+	// A forwarded background request can acquire a foreground waiter at
+	// any time. Only its own lookup should inherit that promotion.
+	if livepriority.Demand(ctx) != nil {
+		return query(ctx, off, carrier.LayoutWindowEnd(off, end, layoutWindow))
 	}
 	// A sequential capture has to visit the whole object. Pipeline independent
 	// windows in one registration; any short prefix is resumed at the next miss.
@@ -168,11 +175,7 @@ func (s *Source) fetchLayout(ctx context.Context, off, end uint64) error {
 			break
 		}
 		start := off
-		off += min(s.Size()-off, width)
-		// A sector probe may have left the first gap mid-page.
-		if off < s.Size() {
-			off &^= 4095
-		}
+		off = carrier.LayoutWindowEnd(off, s.Size(), width)
 		stop := off
 		r, hit, err := s.ranges.find(start, stop, true)
 		if err != nil {
