@@ -98,19 +98,20 @@ type serverRead struct {
 }
 
 type serverStream struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	artifact    *Artifact
-	queue       *workQueue
-	out         chan serverResponse
-	failed      chan error
-	priority    atomic.Uint32
-	layoutOwner byte
-	ranged      bool
-	mu          sync.Mutex
-	reads       map[uint64]*serverRead
-	lastID      uint64
-	wg          sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	artifact     *Artifact
+	queue        *workQueue
+	out          chan serverResponse
+	failed       chan error
+	priority     atomic.Uint32
+	layoutOwner  byte
+	layoutDemand chan struct{}
+	ranged       bool
+	mu           sync.Mutex
+	reads        map[uint64]*serverRead
+	lastID       uint64
+	wg           sync.WaitGroup
 }
 
 func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.Request) {
@@ -153,6 +154,9 @@ func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.
 	ctx, cancel := context.WithCancel(r.Context())
 	stream := &serverStream{ctx: ctx, cancel: cancel, artifact: artifact, queue: queue, out: make(chan serverResponse, MaxPending+2), failed: make(chan error, 1), reads: map[uint64]*serverRead{}}
 	stream.priority.Store(uint32(registration.Priority))
+	if registration.Priority != 0 {
+		stream.layoutDemand = make(chan struct{})
+	}
 	defer func() {
 		cancel()
 		_ = r.Body.Close()
@@ -226,7 +230,7 @@ func (s *serverStream) sendLayout() {
 		work := &work{ctx: s.ctx, owner: &s.layoutOwner, promotion: &s.priority, bytes: 9*MaxRuns + 10, run: func() Frame {
 			ctx := s.ctx
 			if s.priority.Load() != 0 {
-				ctx = Background(ctx)
+				ctx = livepriority.Background(ctx, s.layoutDemand)
 			}
 			b, next, err := carrier.EncodeRuns(ctx, s.artifact.Source, start, s.artifact.Metadata.Size, MaxRuns, 0)
 			if err != nil {
@@ -265,8 +269,12 @@ func (s *serverStream) receive(body io.Reader) error {
 				}
 				continue
 			}
-			s.priority.Store(0)
-			s.queue.promote(&s.layoutOwner)
+			if s.priority.Swap(0) != 0 {
+				if s.layoutDemand != nil {
+					close(s.layoutDemand)
+				}
+				s.queue.promote(&s.layoutOwner)
+			}
 		case ReadOp, getRunsOp:
 			mode := dataOnly
 			if f.Op == getRunsOp {
@@ -296,7 +304,7 @@ func (s *serverStream) receive(body io.Reader) error {
 			}
 			ctx, cancel := context.WithCancel(s.ctx)
 			op := &serverRead{cancel: cancel}
-			if mode == runsOnly && r.priority != 0 {
+			if s.ranged && r.priority != 0 {
 				op.demand = make(chan struct{})
 			}
 			op.priority.Store(uint32(r.priority))

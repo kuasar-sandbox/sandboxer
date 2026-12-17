@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 )
 
@@ -149,7 +150,7 @@ func inspectMergeBase(ctx context.Context, stream fetch.Stream, size int64, coll
 		var run sparse.Run
 		err := readretry.Do(ctx, func() error {
 			var err error
-			run, err = stream.RunAt(offset, uint64(size)-offset)
+			run, err = carrier.RunAtContext(ctx, stream, offset, uint64(size)-offset)
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return readerr.Mark(err, false)
 			}

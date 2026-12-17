@@ -12,6 +12,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -216,7 +217,7 @@ func OpenLayeredBlockReaderWithOpener(ctx context.Context, refs []string, fetche
 	}
 	stream := streams[0]
 	if len(streams) > 1 {
-		stream = fetch.NewLayered(streams...)
+		stream = carrier.Layered(streams...)
 	}
 	return diffstore.NewStreamReader(ctx, stream, logicalSize), logicalSize, nil
 }

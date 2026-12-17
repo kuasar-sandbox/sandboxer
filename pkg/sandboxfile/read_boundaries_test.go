@@ -201,3 +201,38 @@ func TestRaceEROFSBuildLayoutCancellation(t *testing.T) {
 		})
 	}
 }
+
+func (*pendingEROFSLayout) Close() error { return nil }
+
+func TestRaceRebuiltEROFSLayoutCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logical, err := BuildSource(dataSource(t, fakeEROFS()), []byte("{}"), erofsPortableBytes(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := &pendingEROFSLayout{Source: logical}
+		root, err := Open(t.Context(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flat, err := OpenEROFSArtifact(t.Context(), root.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer flat.Close()
+		src.wait = true
+		for _, view := range []sparse.Source{flat.Payload, flat.FullStream} {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				_, err := carrier.RunAtContext(ctx, view, erofsBuildProbeBytes, 1)
+				done <- err
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("%T: layout cancellation: %v", view, err)
+			}
+		}
+	})
+}

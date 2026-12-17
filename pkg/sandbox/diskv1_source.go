@@ -10,6 +10,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -153,7 +154,7 @@ func openDiskV1Source(ctx context.Context, spec config.DiskV1, storage *artifact
 		return nil, 0, "", fmt.Errorf("%w: source capacity %d differs from requested size %d", ctl.ErrDiskCapacity, size, *spec.Size)
 	}
 	if len(streams) > 0 {
-		base = diffstore.NewStreamReader(ctx, fetch.NewLayered(streams...), int64(streams[0].Size()))
+		base = diffstore.NewStreamReader(ctx, carrier.Layered(streams...), int64(streams[0].Size()))
 	}
 	return
 }

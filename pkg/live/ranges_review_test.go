@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 )
 
 func TestDemandSectorThenCapture(t *testing.T) {
@@ -129,6 +130,11 @@ func TestRangeReopenLegacyPhysicalBoundaries(t *testing.T) {
 }
 
 func TestRacePromoteQueuedRangeOnly(t *testing.T) {
+	t.Run("layout", func(t *testing.T) { testQueuedDemand(t, false) })
+	t.Run("read", func(t *testing.T) { testQueuedDemand(t, true) })
+}
+
+func testQueuedDemand(t *testing.T, data bool) {
 	ref := testRef(t, "image/queued")
 	started, release := make(chan struct{}, 8), make(chan struct{})
 	defer close(release)
@@ -150,7 +156,20 @@ func TestRacePromoteQueuedRangeOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	request := func(off uint64) error { return s.fetchLayout(Background(ctx), off, off+4096) }
+	const target = 4 * 4096
+	if data {
+		if _, err := s.RunAtContext(ctx, target, 4096); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(ctx context.Context) error {
+		if data {
+			_, err := s.ReadAt(ctx, make([]byte, 4096), target)
+			return err
+		}
+		_, err := s.RunAtContext(ctx, target, 4096)
+		return err
+	}
 	// Send exact, disjoint background requests without adjacent prefetch.
 	for i := range 4 {
 		go sess.request(Background(ctx), readKey{source: s, offset: uint64(i * 4096), length: 4096, mode: runsOnly}, 1)
@@ -161,7 +180,7 @@ func TestRacePromoteQueuedRangeOnly(t *testing.T) {
 		}
 	}
 	done := make(chan error, 1)
-	go func() { done <- request(4 * 4096) }()
+	go func() { done <- request(Background(ctx)) }()
 	sess.mu.Lock()
 	reg := s.reg
 	sess.mu.Unlock()
@@ -183,7 +202,7 @@ func TestRacePromoteQueuedRangeOnly(t *testing.T) {
 	if err := sess.Demand(ref); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RunAtContext(demand, 4*4096, 4096); err != nil {
+	if err := request(demand); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -350,5 +369,151 @@ func TestLayoutStrideBoundsColdLookupsAndFragmentedScans(t *testing.T) {
 		} else if next != src.Size() || src.calls > prefix/4096+6 {
 			t.Fatalf("%d-byte prefix: coverage %d, %d lookups", prefix, next, src.calls)
 		}
+	}
+}
+
+func TestRacePromoteLegacyLayoutInFlight(t *testing.T) {
+	ref := testRef(t, "overlay/old-demand")
+	entered := make(chan struct{})
+	src := &rangeProbe{&testSparse{size: 4096}, func(ctx context.Context, _, _ uint64) error {
+		close(entered)
+		select {
+		case <-livepriority.Demand(ctx):
+			if readPriority(ctx) != 0 {
+				return ErrProtocol
+			}
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	server, err := NewServer([32]byte{}, map[string]OpenArtifact{ref: rangeObject(ref, "overlay", src)}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := newWorkQueue(t.Context(), 2)
+	defer q.close()
+	session := rangePeer(t, ref, func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del(layoutHeader)
+		server.serveArtifact(q, w, r)
+	})
+	ctx, cancel := context.WithTimeout(session.ctx, 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		source, err := session.Open(ctx, ref, true)
+		if err == nil {
+			source.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := session.Demand(ref); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("stalled legacy OPEN")
+	}
+}
+
+func TestRacePromoteDuringReacquire(t *testing.T) {
+	for _, operation := range []string{"layout", "read", "open"} {
+		t.Run(operation, func(t *testing.T) {
+			a, b := testRef(t, "image/a"), testRef(t, "image/b")
+			entered, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
+			slow := &rangeProbe{&testSparse{size: 4096}, func(ctx context.Context, _, _ uint64) error {
+				close(entered)
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+			ctx, sess := testSession(t, map[string]OpenArtifact{
+				a: rangeObject(a, "image", &testSparse{size: 4096}),
+				b: rangeObject(b, "image", slow),
+			}, 2)
+			src, err := sess.Open(ctx, a, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			if operation == "read" {
+				if _, err := src.RunAtContext(ctx, 0, 4096); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other, err := sess.Open(ctx, b, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			go other.RunAtContext(Background(ctx), 0, 4096)
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			run := func(ctx context.Context) error {
+				if operation == "open" {
+					opened, err := sess.Open(ctx, a, true)
+					if err == nil {
+						opened.Close()
+					}
+					return err
+				}
+				if operation == "read" {
+					_, err := src.ReadAt(ctx, make([]byte, 4096), 0)
+					return err
+				}
+				_, err := src.RunAtContext(ctx, 0, 4096)
+				return err
+			}
+			done := make(chan error, 1)
+			go func() { done <- run(Background(ctx)) }()
+			// The background slot belongs to B. Wait for A to request it
+			// before joining the call as a foreground reader.
+			for {
+				sess.mu.Lock()
+				waiting := other.reg != nil && other.reg.yield && src.reg == nil
+				sess.mu.Unlock()
+				if waiting {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			demand, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			if operation == "open" {
+				if err := sess.Demand(a); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := run(demand); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-demand.Done():
+				t.Fatal(demand.Err())
+			}
+		})
 	}
 }

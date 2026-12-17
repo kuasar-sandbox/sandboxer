@@ -81,8 +81,8 @@ func (s *Source) ReadAt(ctx context.Context, buf []byte, offset uint64) (int, er
 		return 0, io.EOF
 	}
 	length := int(min(uint64(len(buf)), s.Size()-offset))
-	priority := readPriority(ctx)
 	for n := 0; n < length; {
+		priority := readPriority(ctx)
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}

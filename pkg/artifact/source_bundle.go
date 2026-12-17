@@ -245,7 +245,7 @@ func (p *bundleSourcePlan) encode(ctx context.Context, dst io.Writer) error {
 		if err != nil {
 			return err
 		}
-		result, err := ingester.Ingest(ctx, layer.raw, ingest.IngestOption{})
+		result, err := ingester.Ingest(ctx, carrier.WithLayoutContext(ctx, layer.raw), ingest.IngestOption{})
 		if err != nil {
 			return err
 		}

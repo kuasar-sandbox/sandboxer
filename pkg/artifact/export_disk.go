@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -384,7 +385,7 @@ func (p *Publisher) openDiskLayers(ctx context.Context, disk config.PortableDisk
 			streams[i] = layer.Stream
 		}
 		// The joined stream owns its children and retains hole/zero semantics.
-		layers = []savedDiskLayer{{Stream: publicationLayers(streams, p.live != nil), size: layers[0].size, live: identity}}
+		layers = []savedDiskLayer{{Stream: carrier.Layered(streams...), size: layers[0].size, live: identity}}
 	}
 	return layers, nil
 }

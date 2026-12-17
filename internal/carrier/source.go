@@ -54,15 +54,17 @@ func bindSource(source sparse.Source, info Info) sourceInfo {
 	return sourceInfo{Source: source, info: info, provider: Frozen(source)}
 }
 
+type contextLayout interface {
+	RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
+}
+
 // RunAtContext forwards one layout request through a carrier without tying
 // an immutable source or any of its other users to the request lifetime.
 func RunAtContext(ctx context.Context, src sparse.Source, off, limit uint64) (sparse.Run, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s, ok := src.(interface {
-		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
-	}); ok {
+	if s, ok := src.(contextLayout); ok {
 		return s.RunAtContext(ctx, off, limit)
 	}
 	return src.RunAt(off, limit)

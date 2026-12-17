@@ -302,9 +302,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		request, stop := context.WithCancel(ctx)
 		p := &pending{stop: stop}
 		if m.Background {
-			if m.Type == "get-runs" {
-				p.demand = make(chan struct{})
-			}
+			p.demand = make(chan struct{})
 			request = livepriority.Background(request, p.demand)
 		}
 		requests[id] = p

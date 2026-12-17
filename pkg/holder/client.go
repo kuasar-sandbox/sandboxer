@@ -291,9 +291,7 @@ func (s *rpcSource) request(ctx context.Context, op string, off uint64, length u
 		background = s.lazy && livepriority.IsBackground(ctx)
 		if background {
 			limit--
-			if op == "get-runs" {
-				demand = livepriority.Demand(ctx)
-			}
+			demand = livepriority.Demand(ctx)
 		}
 		if len(s.pending) < limit {
 			break

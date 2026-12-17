@@ -14,6 +14,7 @@ import (
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -234,7 +235,7 @@ func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, 
 			return nil, errors.New("checkpoint immutable layer exceeds writable capacity")
 		}
 	}
-	return publicationLayers(streams, p.live != nil), nil
+	return carrier.Layered(streams...), nil
 }
 
 func (p *Publisher) keepPortable(ctx context.Context, raw string, scope publishScope) (string, bool, error) {

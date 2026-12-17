@@ -55,7 +55,11 @@ func (v *frozen) prepare(ctx context.Context, name string, src sparse.Source) (*
 		}
 		src = ready // Reuse the payload, even when the requested name changes.
 	}
-	p, err := tarstream.Prepare(ctx, name, src, 0)
+	// Measurement is synchronous. Never store an operation context in
+	// ready: a pin can be prepared once and written by many publishers.
+	request := &layoutRequest{Source: src, ctx: ctx}
+	p, err := tarstream.Prepare(ctx, name, request.view(), 0)
+	request.ctx = nil
 	if err == nil {
 		v.ready.Store(p)
 	}
@@ -140,9 +144,9 @@ func (a *appended) PrepareTarStream(ctx context.Context, name string) (*tarstrea
 	return tarstream.Prepare(ctx, name, full, 0)
 }
 
-// sectionOwner strips only transparent provenance and lifetime wrappers.
+// Underlying strips only transparent provenance and lifetime wrappers.
 // In particular, a raw stream with provenance is not a native producer.
-func sectionOwner(src sparse.Source) sparse.Source {
+func Underlying(src sparse.Source) sparse.Source {
 	for {
 		switch s := src.(type) {
 		case *sourceInfo:
@@ -161,14 +165,54 @@ type Section struct {
 	TarStreamProvider
 }
 
-// Adapt only the local copy used by tailzip for clipping, run validation
-// and offset translation. The returned run still belongs to the producer.
+// WithLayoutContext adapts context-free RunAt calls inside a synchronous
+// encoder. Select provenance and native providers before binding this view.
+func WithLayoutContext(ctx context.Context, src sparse.Source) sparse.Source {
+	return (&layoutRequest{Source: src, ctx: ctx}).view()
+}
+
+// PrepareForWrite binds the layout for this write only. Reuse the verified
+// identity, including its payload boundary, without remeasuring the data.
+func PrepareForWrite(ctx context.Context, name string, src sparse.Source) (*tarstream.Prepared, error) {
+	p, err := Prepare(ctx, name, src)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := src.(contextLayout); !ok {
+		return p, nil
+	}
+	return tarstream.Prepare(ctx, name, declaredLayout{WithLayoutContext(ctx, src), p}, 0)
+}
+
+type declaredLayout struct {
+	sparse.Source
+	tarstream.IdentityProvider
+}
+
 type layoutRequest struct {
 	sparse.Source
 	ctx context.Context
 }
 
+func (r *layoutRequest) view() sparse.Source {
+	switch r.Source.(type) {
+	case contextLayout, tailzip.Section:
+		if id, ok := r.Source.(tarstream.IdentityProvider); ok {
+			return declaredLayout{r, id}
+		}
+		return r
+	default:
+		return r.Source
+	}
+}
+
 func (r layoutRequest) RunAt(off, limit uint64) (sparse.Run, error) {
+	if r.ctx == nil {
+		return r.Source.RunAt(off, limit)
+	}
+	if section, ok := r.Source.(tailzip.Section); ok {
+		return sectionRunAt(r.ctx, section, off, limit)
+	}
 	return RunAtContext(r.ctx, r.Source, off, limit)
 }
 
@@ -190,7 +234,7 @@ func BindSection(view tailzip.Section) Section {
 		if view.Size() == view.Source.Size() {
 			return Section{view, Frozen(view.Source)}
 		}
-		src := sectionOwner(view.Source)
+		src := Underlying(view.Source)
 		if a, ok := src.(*appended); ok && view.Size() == a.payload.Size() {
 			return Section{view, Frozen(a.payload)}
 		}

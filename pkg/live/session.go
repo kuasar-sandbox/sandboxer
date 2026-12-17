@@ -140,7 +140,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 	if background {
 		priority = 1
 	}
-	reg, err := s.acquire(ctx, source, priority)
+	reg, err := s.acquire(ctx, source, priority, nil)
 	if err != nil {
 		_ = source.Close()
 		return nil, err
@@ -152,7 +152,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 // acquire borrows a registration for an operation. New registrations may yield
 // an idle S stream even while its logical Source stays open, permitting E to
 // open on peers whose maximum concurrent stream setting is one.
-func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (*registration, error) {
+func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, promote <-chan struct{}) (*registration, error) {
 	refusedRetry := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -167,6 +167,21 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			err := source.fatal
 			s.mu.Unlock()
 			return nil, err
+		}
+		// A foreground waiter can join before we have a stream or a
+		// request ID. Recheck under the same lock used by markDemand.
+		if promote == nil {
+			// Only metadata OPEN can wait at background priority without a
+			// per-call signal. Demand may have arrived before registration.
+			if s.demandRefs[source.ref] {
+				priority = 0
+			}
+		} else {
+			select {
+			case <-promote:
+				priority, promote = 0, nil
+			default:
+			}
 		}
 		if r := source.reg; r != nil && !r.closing && priority == 0 {
 			r.promote()
@@ -200,6 +215,9 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-promote:
+				priority, promote = 0, nil
+				continue
 			case <-r.opened:
 			}
 			s.mu.Lock()
@@ -292,7 +310,7 @@ type readCall struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	waiters  int           // session.mu
-	promote  chan struct{} // closed once when foreground joins a background layout lookup
+	promote  chan struct{} // closed once when foreground joins a background operation
 	data     []byte
 	err      error
 }
@@ -309,7 +327,7 @@ func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]b
 	if call == nil {
 		life, cancel := context.WithCancel(s.ctx)
 		call = &readCall{key: key, ctx: life, cancel: cancel, done: make(chan struct{})}
-		if priority == 1 && key.mode == runsOnly {
+		if priority == 1 {
 			call.promote = make(chan struct{})
 		}
 		call.priority.Store(uint32(priority))
@@ -327,7 +345,7 @@ func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]b
 	var demand <-chan struct{}
 	if priority == 0 {
 		markDemand()
-	} else if key.mode == runsOnly {
+	} else {
 		demand = livepriority.Demand(ctx)
 	}
 	call.waiters++
@@ -432,7 +450,7 @@ func (s *Session) perform(call *readCall) {
 			return
 		}
 		defer release()
-		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()))
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()), call.promote)
 		if err != nil {
 			call.err = err
 			return
@@ -453,7 +471,7 @@ func (s *Session) perform(call *readCall) {
 		if call.data == nil {
 			call.data = make([]byte, call.key.length)
 		}
-		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()))
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()), call.promote)
 		if err != nil {
 			release()
 			call.err = err
@@ -473,7 +491,7 @@ func (s *Session) perform(call *readCall) {
 			}
 			count = int(min(uint64(count), r.legacy[i].end-start))
 		}
-		data, err := r.read(call.ctx, readRequest{offset: start, length: uint32(count), priority: priority})
+		data, err := r.request(call.ctx, readRequest{offset: start, length: uint32(count), priority: priority}, dataOnly, call.promote)
 		s.unborrow(r)
 		release()
 		if err != nil {

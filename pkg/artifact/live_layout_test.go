@@ -4,12 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
 type pendingLiveLayout struct {
@@ -59,7 +66,7 @@ func TestRaceLiveFrozenLayoutCancellation(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "layered", "layered-read":
-					src = layeredRewriteValues([]*rewriteValue{{payload: src}, {payload: raw}}, true)
+					src = layeredRewriteValues([]*rewriteValue{{payload: src}, {payload: raw}})
 				}
 				shared := &liveFrozenSource{Source: src}
 				ctx, cancel := context.WithCancel(t.Context())
@@ -137,4 +144,145 @@ func TestRacePublicationLayoutCancellation(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Hold just the prefix on the first publisher. A cancellation or a different
+// extent must not need that prefix to make progress.
+type blockedPrefix struct {
+	sparse.Source
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *blockedPrefix) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	if off == 0 {
+		p.once.Do(func() { close(p.entered) })
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.release:
+		}
+	}
+	return p.Source.RunAt(off, limit)
+}
+
+func layoutSession(t *testing.T, server *live.Server, key [32]byte, ref string) *live.SwitchingSource {
+	t.Helper()
+	a, b := net.Pipe()
+	go server.ServeConn(t.Context(), b)
+	session, err := live.NewSession(t.Context(), a, key, nil)
+	requireDiskIO(t, err)
+	t.Cleanup(func() { session.Close() })
+	source, err := session.Open(t.Context(), ref, false)
+	requireDiskIO(t, err)
+	stable, err := live.NewSwitchingSource(source.Metadata(), source)
+	requireDiskIO(t, err)
+	t.Cleanup(func() { stable.Close() })
+	return stable
+}
+
+func coldOverlay(t *testing.T) (*live.SwitchingSource, *blockedPrefix) {
+	t.Helper()
+	p := &blockedPrefix{Source: publishSource(t, bytes.Repeat([]byte{7}, 8192)), entered: make(chan struct{}), release: make(chan struct{})}
+	key := [32]byte{1}
+	// Use a direct publisher here. A non-concurrent frozen input must
+	// continue to serialize its own I/O.
+	owner := newLivePublishTarget()
+	ref, err := owner.put(t.Context(), RoleOverlay, p, liveIdentity{Anchor: "prefix"})
+	requireDiskIO(t, err)
+	meta := owner.objects[ref].metadata
+	server, err := live.NewServer(key, map[string]live.OpenArtifact{ref: func(context.Context) (*live.Artifact, error) {
+		return &live.Artifact{Metadata: meta, Source: p, Close: func() error { return nil }}, nil
+	}}, 1)
+	requireDiskIO(t, err)
+	return layoutSession(t, server, key, ref), p
+}
+
+func (p *blockedPrefix) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("no prefix lookup")
+	}
+}
+
+func TestRaceColdOverlayPublication(t *testing.T) {
+	for _, mode := range []string{"local", "bundle", "capture"} {
+		for _, wrapper := range []string{"direct", "owned", "section"} {
+			t.Run(mode+"/"+wrapper, func(t *testing.T) {
+				up, p := coldOverlay(t)
+				release := sync.OnceFunc(func() { close(p.release) })
+				defer release()
+				var src sparse.Source = up
+				switch wrapper {
+				case "owned":
+					src = carrier.WithOwner(up, up)
+				case "section":
+					src = carrier.BindSection(tailzip.Section{Source: up, Length: 4096})
+				}
+				var publish func(context.Context) error
+				if mode == "capture" {
+					sink := snapshot.NewFileSink(t.TempDir(), "capture", nil, false, nil)
+					publish = func(ctx context.Context) error {
+						_, _, err := sink.AbsorbOverlaySource(ctx, src)
+						return err
+					}
+				} else {
+					pub := modePublisher(t, modeStorage(t), t.TempDir(), "", mode)
+					publish = func(ctx context.Context) error {
+						_, err := pub.PublishLayer(ctx, RoleOverlay, src)
+						return err
+					}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- publish(ctx) }()
+				p.wait(t)
+				cancel()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("publish cancellation: %v", err)
+					}
+				case <-time.After(time.Second):
+					release()
+					t.Fatalf("publish waited for upstream release: %v", <-done)
+				}
+				release()
+				requireDiskIO(t, publish(t.Context()))
+			})
+		}
+	}
+}
+
+func TestRaceIndependentLivePlanDemand(t *testing.T) {
+	up, p := coldOverlay(t)
+	owner := newLivePublishTarget()
+	plan := &LivePlan{owner: owner}
+	t.Cleanup(func() { plan.Close() })
+	ref, err := owner.put(t.Context(), RoleOverlay, up, liveIdentity{Anchor: "second"})
+	requireDiskIO(t, err)
+	key := [32]byte{2}
+	server, err := plan.Server(key, 1)
+	requireDiskIO(t, err)
+	down := layoutSession(t, server, key, ref)
+	release := sync.OnceFunc(func() { close(p.release) })
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		_, err := down.RunAtContext(live.Background(t.Context()), 0, 4096)
+		done <- err
+	}()
+	p.wait(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var b [1]byte
+	if n, err := down.ReadAt(ctx, b[:], 4096); n != 1 || b[0] != 7 || err != nil {
+		t.Fatalf("independent read: %d %x %v", n, b, err)
+	}
+	release()
+	requireDiskIO(t, <-done)
 }

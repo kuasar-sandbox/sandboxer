@@ -863,6 +863,10 @@ type appendedStream struct {
 	owner *streamOwner
 }
 
+func (s *appendedStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
+}
+
 func (s *appendedStream) Close() error { return s.owner.Close() }
 func (s *appendedStream) PayloadCommitment() (uint64, [32]byte, bool) {
 	if provider, ok := s.Source.(tarstream.IdentityProvider); ok {

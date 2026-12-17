@@ -26,6 +26,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/chmemory"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/runidentity"
@@ -1113,7 +1114,7 @@ func openLayeredDiskBase(ctx context.Context, refs []string, opener restoreDiskS
 			return nil, fmt.Errorf("layer[%d] size %d exceeds top size %d", i, stream.Size(), logicalSize)
 		}
 	}
-	return diffstore.NewStreamReader(sandbox.VMLifecycleContext(ctx), fetch.NewLayered(streams...), int64(logicalSize)), nil
+	return diffstore.NewStreamReader(sandbox.VMLifecycleContext(ctx), carrier.Layered(streams...), int64(logicalSize)), nil
 }
 
 // openEROFSBlockReader exposes only the EROFS prefix of a flattened image or
@@ -1572,7 +1573,7 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 			}
 			streams = append(streams, stream)
 		}
-		layered := fetch.NewLayered(streams...)
+		layered := carrier.Layered(streams...)
 		return diffstore.NewStreamReader(sandbox.VMLifecycleContext(ctx), layered, int64(logicalSize)), nil
 	}
 	validateWritable := func(field string, root *config.RootConfig, diskKey string, pure bool) (retErr error) {

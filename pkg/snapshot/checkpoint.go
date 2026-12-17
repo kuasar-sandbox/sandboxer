@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -150,7 +150,7 @@ func prepareDiskSource(ctx context.Context, d DiskDiff, codec tarstream.Codec, r
 		}
 		// Bound the parent to disk bytes so its ZIP tail cannot enter this
 		// payload. Layering preserves Zero as an opaque run above older data.
-		merged := fetch.NewLayered(v, &payloadMergeBase{Stream: base, size: v.Size(), ctx: ctx})
+		merged := carrier.Layered(v, &payloadMergeBase{Stream: base, size: v.Size(), ctx: ctx})
 		return merged, merged.Close, nil
 	}
 	r, holes, close, err := prepareDiskCapture(ctx, d, codec, required, opener)

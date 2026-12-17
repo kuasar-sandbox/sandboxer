@@ -3,13 +3,16 @@ package restore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 )
 
@@ -126,5 +129,86 @@ func TestPreflightRestoreDiskGraphLowerCapacity(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type pendingDiskLayer struct {
+	*restoreCloseTrackingStream
+	release chan struct{}
+}
+
+func (p *pendingDiskLayer) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	r, err := p.RunAtContext(ctx, off, uint64(len(b)))
+	if err != nil {
+		return 0, err
+	}
+	return r.ReadAt(ctx, b, 0)
+}
+
+func (p *pendingDiskLayer) RunAt(off, limit uint64) (sparse.Run, error) {
+	return p.RunAtContext(context.Background(), off, limit)
+}
+func (p *pendingDiskLayer) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.release:
+		return p.Source.RunAt(off, limit)
+	}
+}
+
+func TestRaceLayeredDiskReadCancellation(t *testing.T) {
+	for _, refs := range [][]string{{"cold"}, {"hole", "cold"}, {"cold", "hole"}} {
+		t.Run(strings.Join(refs, "-"), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				want := bytes.Repeat([]byte{42}, 4096)
+				raw, err := sparse.NewSource(bytes.NewReader(want), 4096, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hole, err := sparse.NewSource(bytes.NewReader(nil), 4096, []sparse.Extent{{Size: 4096}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cold := &pendingDiskLayer{&restoreCloseTrackingStream{Source: raw}, make(chan struct{})}
+				empty := &restoreCloseTrackingStream{Source: hole}
+				base, err := openLayeredDiskBase(t.Context(), refs, func(_ context.Context, ref string) (fetch.Stream, error) {
+					if ref == "cold" {
+						return cold, nil
+					}
+					return empty, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader := base.(*diffstore.StreamReader)
+				dst := make([]byte, len(want))
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { _, err := reader.ReadAtContext(ctx, dst, 0); done <- err }()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("read cancellation: %v", err)
+					}
+				default:
+					t.Error("read still waiting for cold layout")
+					close(cold.release)
+					<-done
+					reader.Close()
+					return
+				}
+				close(cold.release)
+				if n, err := reader.ReadAtContext(t.Context(), dst, 0); n != len(dst) || err != nil || !bytes.Equal(want, dst) {
+					t.Errorf("fresh read: %d, %v", n, err)
+				}
+				if err := reader.Close(); err != nil || cold.closes != 1 || empty.closes != len(refs)-1 {
+					t.Fatalf("close: %d/%d %v", cold.closes, empty.closes, err)
+				}
+			})
+		})
 	}
 }

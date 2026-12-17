@@ -200,7 +200,7 @@ func (w *manifestPublishStoreWriter) Put(ctx context.Context, admission store.Wr
 func (w *manifestPublishStoreWriter) PoolSize() int { return w.client.PoolSize() }
 
 func (t *manifestPublishTarget) Put(ctx context.Context, role LogicalRole, source sparse.Source) (string, error) {
-	result, err := t.ing.Ingest(ctx, source, ingest.IngestOption{})
+	result, err := t.ing.Ingest(ctx, carrier.WithLayoutContext(ctx, source), ingest.IngestOption{})
 	if err != nil {
 		return "", fmt.Errorf("publish %s to manifest store: %w", role, err)
 	}

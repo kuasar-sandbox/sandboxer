@@ -242,9 +242,6 @@ func (r *registration) send(f Frame) error {
 	return WriteFrame(r.body, f)
 }
 
-func (r *registration) read(ctx context.Context, request readRequest) ([]byte, error) {
-	return r.request(ctx, request, dataOnly, nil)
-}
 func (r *registration) request(ctx context.Context, request readRequest, mode requestMode, promote <-chan struct{}) ([]byte, error) {
 	limit := MaxPending
 	if request.priority == 1 {
@@ -308,13 +305,13 @@ func (r *registration) request(ctx context.Context, request readRequest, mode re
 		// Cancellation does not free the wire slot or byte budget until its
 		// one terminal response has actually been consumed by the pump.
 		var result readResult
-		if request.priority == 0 {
+		if request.priority == 0 || !r.ranged {
 			promote = nil
 		}
 		select {
 		case result = <-pending.result:
 		case <-promote:
-			// A nonzero ID promotes only the negotiated GET_RUNS that was
+			// A nonzero ID promotes only the negotiated READ or GET_RUNS
 			// joined. Never boost unrelated capture traffic on this stream.
 			if err := r.send(Frame{Op: PromoteOp, ID: id}); err != nil {
 				r.fail(err)
