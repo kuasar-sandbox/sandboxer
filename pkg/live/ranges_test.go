@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -515,6 +516,13 @@ func testRangeHandoff(t *testing.T, negotiated bool) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	// Hold one lookup after acquireBackend but before its cache read.
+	held, err := mid.acquireBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop := sync.OnceFunc(func() { mid.releaseBackend(held) })
+	defer drop()
 	if err := mid.SwitchLocal(&switchingTestBackend{Source: local, closed: make(chan struct{})}); err != nil {
 		t.Fatal(err)
 	}
@@ -527,6 +535,11 @@ func testRangeHandoff(t *testing.T, negotiated bool) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	got, retry, heldErr := mid.backendRun(ctx, held, page, page)
+	drop()
+	if heldErr != nil || !retry || got != nil {
+		t.Fatalf("late hit on retired backend: got %v, retry=%v, err=%v, local %v", got, retry, heldErr, prefix)
 	}
 	mid.WaitRemoteDrained()
 	for _, r := range []sparse.Run{old, prefix} {

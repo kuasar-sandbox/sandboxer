@@ -200,6 +200,15 @@ func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend
 		// every published boundary and consult local storage only for gaps.
 		capture := !backend.local && readPriority(ctx) == 1
 		run, hit, err := backend.ranges.find(off, off+limit, capture)
+		// A borrowed backend can see a late transport reply even on a
+		// cache hit. Serialize the result with the local snapshot, without
+		// holding the switch lock while waiting for the cache.
+		s.mu.Lock()
+		current := backend == s.active
+		s.mu.Unlock()
+		if !current {
+			return nil, true, nil
+		}
 		if err != nil {
 			return nil, false, err
 		}
