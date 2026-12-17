@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -262,6 +263,79 @@ func TestRaceColdOverlayPublication(t *testing.T) {
 				requireDiskIO(t, publish(t.Context()))
 			})
 		}
+	}
+}
+
+// The DIFF supplies page one. A capture blocked in the Live parent of
+// page zero must not prevent independent demand for this local page.
+func TestRaceIndependentCheckpointUpperDemand(t *testing.T) {
+	for _, kind := range []string{"compact", "rewrite-root"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			up, blocked := coldOverlay(t)
+			release := sync.OnceFunc(func() { close(blocked.release) })
+			defer release()
+			storage, err := NewProcessStorage(plaintextRefConfig())
+			requireDiskIO(t, err)
+			t.Cleanup(func() { storage.Close() })
+			p := &Publisher{live: newLivePublishTarget(), storage: storage}
+			parent, err := p.registerFrozenSource(ctx, RoleOverlay, &liveFrozenSource{Source: up})
+			requireDiskIO(t, err)
+			f := newDiffCheckpointFixture(t)
+			f.cp.Generation = sandboxfile.NewFrozenGeneration()
+			base := &f.cfg.Boot.Root
+			if kind == "compact" {
+				f.cfg.Version = 2
+				disk := &f.cfg.Boot.Disks[0]
+				disk.PureBlock, disk.Base = true, parent
+				for range config.MaxPortableLayerRefs {
+					local := &liveFrozenSource{Source: publishSource(t, make([]byte, 4096))}
+					lower, err := p.registerFrozenSource(ctx, RoleOverlay, local)
+					requireDiskIO(t, err)
+					disk.BaseFromRefs = append(disk.BaseFromRefs, lower)
+				}
+				f.cp.Disks[0].DiffID = "upper"
+				base = &disk.PortableRootConfig
+			} else {
+				f.cfg.Boot.Root.Base = parent
+				f.cp.Root.DiffID = "upper"
+			}
+			requireDiskIO(t, f.cfg.Validate())
+			w, err := diffstore.Create(filepath.Join(f.dir, "diffs", "upper.diff"), diffstore.Options{
+				DiffID: "upper", BaseID: DiffCheckpointBaseID(*base), LogicalSize: 8192,
+			})
+			requireDiskIO(t, err)
+			t.Cleanup(func() { w.Close() })
+			_, err = w.WriteAt(bytes.Repeat([]byte{9}, 4096), 4096)
+			requireDiskIO(t, err)
+			requireDiskIO(t, w.Checkpoint(ctx, f.cp.CheckpointID))
+			scope := publishScope{relativeDir: f.dir}
+			root, closePins, err := p.materializeCheckpointRoot(ctx, scope, &sandboxfile.Root{Portable: f.cfg, Checkpoint: f.cp})
+			requireDiskIO(t, err)
+			t.Cleanup(func() {
+				root.Close()
+				closePins()
+			})
+			var src sparse.Source
+			if kind == "compact" {
+				disk := root.Portable.Boot.Disks[0]
+				if len(disk.BaseFromRefs) != 0 {
+					t.Fatal("expected one compacted layer")
+				}
+				full, _, err := p.open(ctx, disk.Base, scope)
+				requireDiskIO(t, err)
+				t.Cleanup(func() { full.Close() })
+				src = full
+			} else {
+				src = layeredRewriteValues([]*rewriteValue{{payload: root.Payload}, {payload: up}})
+			}
+			checkIndependentDemand(t, RoleOverlay, src, blocked, 4096, 9, release)
+			var b [1]byte
+			if n, err := src.ReadAt(ctx, b[:], 0); n != 1 || b[0] != 7 || err != nil {
+				t.Fatalf("inherited data: %d %x %v", n, b, err)
+			}
+		})
 	}
 }
 
