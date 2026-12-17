@@ -98,7 +98,7 @@ func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
 	}
 	h := &SnapshotHandler{Cfg: cfg, PortableConfig: portable, Disks: make([]SnapDiskRef, count+1), Storage: storage}
 	r := &Runtime{state: runtimeRunning, lifeCtx: ctx, sandboxID: "receiver", baseDir: filepath.Dir(dir), diskStorage: storage, diskCache: cache, diskBackends: set, diskSnapshot: h, checkpointOwner: owner,
-		spec: RuntimeSpec{HolderExecutable: testHolderBinary, EnableCheckpoint: true, CheckpointMode: "local", RunID: ctl.NewBindAttemptID(), RuntimeRoot: runRoot, checkpointPlan: &CheckpointDiskPlan{Directory: dir, Disks: make([]CheckpointDiskBinding, count+1)}}}
+		spec: RuntimeSpec{HolderExecutable: testHolderBinary, EnableCheckpoint: true, RunID: ctl.NewBindAttemptID(), RuntimeRoot: runRoot, checkpointPlan: &CheckpointDiskPlan{Directory: dir, Disks: make([]CheckpointDiskBinding, count+1)}}}
 	for i := range count {
 		h.Servers = append(h.Servers, vhost.NewServer("", set.DeviceBackends()[i], func(string, ...any) {}))
 		h.Disks[i+1] = SnapDiskRef{Slot: true}

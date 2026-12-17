@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"io"
 	"log"
@@ -98,14 +100,15 @@ type PostSpawnCtx struct {
 // callers (sandbox.Run / restore.Run) keep their own thin front-half
 // (config resolution, cgroup, controller admit) and converge here.
 type VMParams struct {
-	RunID              string // new Host execution identity, never restored from Guest memory
-	DiskStorage        *artifact.ProcessStorage
-	DiskCache          *diffstore.Cache
-	DiskIO             *vhost.IOController // runtime-wide rate policy; nil means unrestricted
-	DiskCurrentRun     *artifact.CurrentRun
-	DiskPlan           *CheckpointDiskPlan
-	EnableCheckpoint   bool
-	CheckpointMode     string                    // local|bundle for newly saved checkpoint data
+	RunID            string // new Host execution identity, never restored from Guest memory
+	DiskStorage      *artifact.ProcessStorage
+	DiskCache        *diffstore.Cache
+	DiskIO           *vhost.IOController // runtime-wide rate policy; nil means unrestricted
+	DiskCurrentRun   *artifact.CurrentRun
+	DiskPlan         *CheckpointDiskPlan
+	EnableCheckpoint bool
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode     string
 	CheckpointOwner    *diffstore.DirectoryOwner // borrowed target owner, separate from source export pins
 	owner              *Runtime
 	Ctx                context.Context
@@ -262,7 +265,12 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			p.CheckpointMode = p.owner.spec.CheckpointMode
 		}
 	}
-	mode, modeErr := NormalizeCheckpointMode(enabled, p.CheckpointMode)
+	// Cold start and restore already diagnosed the option at their entry points.
+	resolve := checkpointmode.Normalize
+	if p.owner == nil && (p.Ctx == nil || !HasRuntimeOwner(p.Ctx)) {
+		resolve = checkpointmode.ForInstance
+	}
+	mode, modeErr := resolve(enabled, p.CheckpointMode)
 	if modeErr != nil {
 		return -1, modeErr
 	}

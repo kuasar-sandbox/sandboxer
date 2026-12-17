@@ -57,7 +57,7 @@ sandbox-ctl run --config sandbox.yaml --sandbox-id demo --path-id worker \
 再把便携制品恢复到新文件。显式指定派生目录之外的可写路径，或文件系统不支持所需锁
 操作，会在启动前失败。
 
-普通 snapshot/export 始终要求 `--output`，读取冻结状态并生成普通制品，不新增后端版本。`checkpoint create` 要求 owner 内唯一的非空 `--checkpoint ID`；默认 `snapshot=false`，可 `resume=true`。`snapshot=true` 必须使用 holder 并停止原运行，不允许 resume。`--disk NAME` 仅固定所选数据盘，返回受管理的 `.disk-checkpoint` 描述，不接受载体 mode。所有 checkpoint create 都拒绝操作级 mode；新内存载体使用实例启动时的 `run --enable-checkpoint --checkpoint-mode=local|bundle`，默认 local，restore 同样适用；创建位置由 owner 派生，不接受 output 或远端目标。不支持的后端返回 CLI 状态 78。
+普通 snapshot/export 始终要求 `--output`，读取冻结状态并生成普通制品，不新增后端版本。`checkpoint create` 要求 owner 内唯一的非空 `--checkpoint ID`；默认 `snapshot=false`，可 `resume=true`。`snapshot=true` 必须使用 holder 并停止原运行，不允许 resume。`--disk NAME` 仅固定所选数据盘，返回受管理的 `.disk-checkpoint` 描述，不接受载体 mode。所有 checkpoint create 都拒绝操作级 mode；冷启动和恢复均使用 `run --enable-checkpoint`。新 E/S 描述使用 local，加密遵循 `crypto.local`。创建位置由 owner 派生，不接受 output 或远端目标。不支持的后端返回 CLI 状态 78。
 
 返回的 `sandboxRef` 用于 `run --from`，`snapshotRef` 用于 `run --restore`。
 报告中只有文件名的引用必须相对真实输出目录解析。恢复先 pin 全部来源版本，再取得

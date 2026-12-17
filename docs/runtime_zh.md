@@ -692,8 +692,11 @@ sandbox-ctl publish --source-dir /artifacts/capture --manifest-config manifest.y
 
 ### 命名 Checkpoint 的内存保存
 
-冷启动和恢复实例均使用 `--enable-checkpoint --checkpoint-mode=local|bundle`
-（默认 `local`）。`checkpoint create --checkpoint ID --snapshot=true` 在 owner 派生目录
+冷启动和恢复实例均使用 `--enable-checkpoint`。自动 Live 接收与 BindDisk 默认使用 local。
+已弃用的 `--checkpoint-mode` 和 SDK `CheckpointMode` 只影响这两条接收路径。
+需要 Bundle 时用 `--mode bundle` 预启动 [Live Holder](artifacts_zh.md)。
+新检查点描述统一使用 local，加密遵循 `crypto.local`。
+`checkpoint create --checkpoint ID --snapshot=true` 在 owner 派生目录
 提交不可变内存对象及其 S/E 对。该 ID 与磁盘 Checkpoint 共用。内存 Checkpoint 创建
 不能恢复原 VM，也拒绝操作级 `--mode`；普通 snapshot/export/publish 保留各自的 mode
 选项。不支持捕获能力时在 quiesce 前失败，命名内存 Checkpoint 不回退到同步捕获。
@@ -1013,7 +1016,7 @@ raw kernel 完整哈希一次；runtime identity 取自目标 Bundle footer。�
 ## CLI mutual exclusion
 
 - 普通 snapshot/export 必须提供 `--output`，不接受上传或创建 checkpoint 选项。
-- checkpoint create 默认不含内存，只在 `snapshot=true` 时接受内存策略；所有 checkpoint create 都不接受 mode，实例格式由 `run --enable-checkpoint --checkpoint-mode=local|bundle` 选择。
+- checkpoint create 默认不含内存，只在 `snapshot=true` 时接受内存策略；所有 checkpoint create 都不接受 mode，交付格式由 `publish --mode local|bundle` 选择。
 - publish 仅接受冻结来源，`--output` 与 `--to-ref-location` 互斥；组装使用 `--from` 与 `--config`。
 - 不适用的选项即使显式传入 false、空值或默认值，也会在 I/O 前拒绝。
 

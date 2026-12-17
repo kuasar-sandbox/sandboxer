@@ -237,7 +237,7 @@ sandbox-ctl publish \
 
 匿名目录使用 `publish --output DIR`，其公开引用与报告保持 basename。它与 named location 共用直接写入、Close 后重开验证协议：在最终内容路径上 O_EXCL 创建；并发遇到既有文件时有界等待并验证。失败时，只清理独立确认未完成且仍由本调用拥有的文件；完整文件和无法确认完整性的文件均保留。没有目标 link/rename/语义 alias，也没有完整 payload 或内存载体暂存；已提交依赖可在后续失败后保留，不承诺 fsync 级图原子性。新生成来源可预读以确定身份，Store 发布不会额外做 tarstream 身份扫描。
 
-`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。命名整机终态捕获将整组磁盘及可选内存交给 [Checkpoint Holder](checkpoint-holder_zh.md)；单盘及纯磁盘 resume 捕获仍同步固定版本。捕获不接受 `mode`；启动时的 checkpoint-mode 选择小型 E/S 载体，新建本地内存历史使用共享的版本化 DIFF。发布为新物化的 payload 选择载体，已有文件载体仍保留原格式。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
+`publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。命名整机终态捕获将整组磁盘及可选内存交给 [Checkpoint Holder](checkpoint-holder_zh.md)；单盘及纯磁盘 resume 捕获仍同步固定版本。捕获不接受 `mode`。新建 E/S 描述使用 local，内存历史使用共享的版本化 DIFF。发布为新物化的 payload 选择载体，已有文件载体仍保留原格式。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
 内存检查点的小型描述和页映射不决定输出格式。版本化 DIFF、Holder 仍在提供的冻结内存、过滤后的历史和新组合的数据流使用本次发布模式。直接复用已有完整内存文件时继承该文件的载体，即使描述文件的格式不同。工作集和历史分别选择格式。本地内存下层仍占一个引用位置，并保留脏页并集。自动合并生成新的数据流。显式合并目标仅在直接提供可复用的完整数据时继承其载体。
 
@@ -438,9 +438,9 @@ sandbox-ctl publish --live=dry-run --json SOURCE
 sandbox-ctl publish --live=uds:/run/sandbox/live.sock --json SOURCE
 sandbox-ctl publish --live=tcp:127.0.0.1:19090 --json SOURCE
 sandbox-ctl publish --disk data --live=fd:3 --json SOURCE
-sandbox-ctl run --from "$E" --enable-checkpoint --checkpoint-mode=local \
+sandbox-ctl run --from "$E" --enable-checkpoint \
   --live-from uds:/run/sandbox/live.sock
-sandbox-ctl run --restore "$S" --enable-checkpoint --checkpoint-mode=bundle \
+sandbox-ctl run --restore "$S" --enable-checkpoint \
   --live-from uds:/run/sandbox/live.sock --live-from U=tcp:node-c:19090
 ```
 
@@ -462,9 +462,22 @@ resolver 不试探其他来源。精确匹配的完整本地绑定或有效本�
 `ProcessStorage.RequiredLiveSources` 查询已知引用所需的来源，不连接外部端点、不创建接收任务；
 仅能在线读取的根在实际打开后可能揭示更多来源。
 
-实例的 `--checkpoint-mode=local|bundle` 默认为 `local`，控制小型 checkpoint 描述、Live 接收和后续 BindDisk。新命名内存 checkpoint 使用累计 DIFF 版本，不受这一载体选择影响。
-显式设置 mode 必须启用 checkpoint；`checkpoint create --mode` 被拒绝。已有载体保持原格式，holder 按需创建，
-没有第二个启用开关。run 进程退出后，独立 Holder 进程继续完成保留的 Live 任务。各层独立切换到本地，新读不等旧读排空。
+冷启动和恢复均使用 `run --enable-checkpoint`。新检查点的 E/S 描述使用 local tarstream，
+加密遵循 `crypto.local`，磁盘与内存数据使用版本化 DIFF。`checkpoint create` 拒绝 `--mode`。
+交付时用 `publish --mode` 选择新生成文件的格式。
+
+自动 Live 接收及后续 BindDisk 默认使用 local。需要直接接收为 Bundle 时，在同一检查点目录、
+来源绑定和密钥域下预启动 `holder --mode bundle`。默认启动的实例会复用正在接收的 provider
+或已完成的文件，无需重复下载或转码。
+
+已弃用的 `run --checkpoint-mode=local|bundle` 与 SDK `CheckpointMode` 仍要求启用 checkpoint，
+每个实例提示一次。即使旧参数为 `bundle`，新 E/S 描述也改用 local，并遵循本地加密策略。
+旧参数只影响自动 Live 接收和 BindDisk。新检查点启动 Holder 时无需指定格式。
+旧进程仍可传 `holder --checkpoint-mode`，用于 Live 接收及旧非版本化内存的编码，包括整机检查点
+中的旧内存成员。版本化成员沿用 DIFF。仅 Live 来源接受 `holder --mode`。
+Live 同时使用新旧参数时必须同值，冲突会在接管 FD、创建对象及访问网络前报错。
+
+run 进程退出后，独立 Holder 进程继续完成保留的 Live 任务。各层独立切换到本地，新读不等旧读排空。
 全部所选 Live 闭包接收完成后才能断开原发布者；Store、location 和 runtime 仍遵循原有外部依赖可用性合同。
 
 <a id="unified-holder"></a>
@@ -482,7 +495,7 @@ args=()
 for ref in "${refs[@]}"; do args+=(--live-ref "$ref"); done
 sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
   --live-from uds:/run/sandbox/live.sock "${args[@]}" \
-  --manifest-config manifest.yaml --checkpoint-mode local --json
+  --manifest-config manifest.yaml --mode bundle --json
 
 # 启动器已显式把一份只读冻结来源继承为 FD 3。
 sandbox-ctl holder --checkpoint-dir /var/lib/sandbox/demo/checkpoint \
@@ -501,7 +514,8 @@ payload 已完成或旧 VMM 已清理。全部对象已在本地时，返回 `co
 | `--live-from [NAME=]ENDPOINT` | Live 模式恰好一个 UDS、TCP 或已连接 `fd:N` 上游 |
 | `--live-ref REF` | 固定同源清单；完全相同引用去重，约束冲突报错 |
 | `--mem-from N`、`--mem-ref MEM_ID` | 恰好一份继承 FD，N ≥ 3，以及一个精确的已提交冻结描述 |
-| `--checkpoint-mode local\|bundle` | 默认 local；只影响新载体，沿用有效的已有输出 |
+| `--mode local\|bundle` | 仅用于 Live 接收。默认 local，优先复用有效 provider 和已完成内容。 |
+| `--checkpoint-mode local\|bundle` | 已弃用，保留用于旧进程的交接。 |
 | `--manifest-config FILE` | 既有存储、customer key 和 Secret Plugin 配置 |
 | `--resource-ctl`、`--resource-id H`、`--resource-from R` | 受管 memfd 参数组，必须全部给出或全部省略；Live 禁止使用 |
 | `--json` | stdout 一行 ready，stderr 输出诊断 |

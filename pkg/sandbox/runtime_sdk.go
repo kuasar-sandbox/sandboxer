@@ -24,6 +24,8 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/ingest"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
 	"github.com/kuasar-sandbox/sandboxer/internal/runidentity"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -52,10 +54,11 @@ type RuntimeDiskSpec struct {
 
 // RuntimeSpec fixes the base VM shape. It contains no workload or credentials.
 type RuntimeSpec struct {
-	HolderExecutable                string // executable used by detached holder launchers
-	RunID                           string // exact execution generation; empty generates a fresh identity
-	EnableCheckpoint                bool
-	CheckpointMode                  string // local|bundle for newly saved checkpoint data
+	HolderExecutable string // executable used by detached holder launchers
+	RunID            string // exact execution generation; empty generates a fresh identity
+	EnableCheckpoint bool
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode                  string
 	LiveFrom                        []live.Input
 	LiveFiles                       map[int]*os.File
 	LiveRefs                        []string // Complete inventory from the same Live publication.
@@ -348,7 +351,7 @@ type preparedHostIdentity struct {
 }
 
 func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostIdentity) (_ *Runtime, retErr error) {
-	mode, err := NormalizeCheckpointMode(spec.EnableCheckpoint, spec.CheckpointMode)
+	mode, err := checkpointmode.ForInstance(spec.EnableCheckpoint, spec.CheckpointMode)
 	if err != nil {
 		return nil, err
 	}
@@ -1716,9 +1719,11 @@ type ExportRequest struct {
 	Resume                    bool
 }
 type CheckpointCreateRequest struct {
-	ID                          string
-	Snapshot                    bool
-	DiskName, Mode              string
+	ID       string
+	Snapshot bool
+	DiskName string
+	// Deprecated: checkpoint capture rejects a non-empty mode. Select the format at publication.
+	Mode                        string
 	Resume                      bool
 	DropCaches, MergeRef        *bool
 	NoWaitForPreviousMemorySave bool

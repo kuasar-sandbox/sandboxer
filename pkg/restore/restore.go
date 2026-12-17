@@ -27,6 +27,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
 	"github.com/kuasar-sandbox/sandboxer/internal/chmemory"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/runidentity"
@@ -59,15 +60,16 @@ import (
 // Disk refs in the referenced Sandbox E likewise support manifest:// when
 // Fetcher is set. Parent .sandbox refs are always narrowed to their Payload.
 type Options struct {
-	LiveFrom            []live.Input
-	LiveFiles           map[int]*os.File
-	LiveRefs            []string // Complete inventory from the same Live publication.
-	HolderExecutable    string
-	RunID               string // identity of this new execution, independent of retained disks
-	storage             *artifact.ProcessStorage
-	Storage             *artifact.ProcessStorage // borrowed shared artifact and Live receiving access
-	EnableCheckpoint    bool                     // persistent multi-version writable disks
-	CheckpointMode      string                   // local|bundle for newly saved checkpoint data
+	LiveFrom         []live.Input
+	LiveFiles        map[int]*os.File
+	LiveRefs         []string // Complete inventory from the same Live publication.
+	HolderExecutable string
+	RunID            string // identity of this new execution, independent of retained disks
+	storage          *artifact.ProcessStorage
+	Storage          *artifact.ProcessStorage // borrowed shared artifact and Live receiving access
+	EnableCheckpoint bool                     // persistent multi-version writable disks
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode      string
 	CurrentRun          *artifact.CurrentRun
 	checkpointPlan      *sandbox.CheckpointDiskPlan
 	checkpointFollower  *sandbox.CheckpointFollower
@@ -150,7 +152,7 @@ func (opts Options) openSnapshot(ctx context.Context, stream fetch.Stream, direc
 
 // Run executes restore. Returns the CH exit code.
 func Run(ctx context.Context, opts Options) (code int, retErr error) {
-	mode, err := sandbox.NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	mode, err := checkpointmode.ForInstance(opts.EnableCheckpoint, opts.CheckpointMode)
 	if err != nil {
 		return -1, err
 	}

@@ -276,7 +276,7 @@ func (r *Runtime) releaseCheckpointProducer() error {
 	return save.group.releaseProducer()
 }
 
-func (s *checkpointMemorySave) finishExitedGroup(storage *artifact.ProcessStorage, mode string) error {
+func (s *checkpointMemorySave) finishExitedGroup(storage *artifact.ProcessStorage) error {
 	owner, err := resource.NewClientID()
 	if err != nil {
 		return err
@@ -292,7 +292,7 @@ func (s *checkpointMemorySave) finishExitedGroup(storage *artifact.ProcessStorag
 		}
 		defer inputs.Memory.Close()
 	}
-	tasks, cleanup, err := storage.HolderCheckpointTasks(context.Background(), s.directory, s.group.manifest.ID, owner, mode, inputs)
+	tasks, cleanup, err := storage.HolderCheckpointTasks(context.Background(), s.directory, s.group.manifest.ID, owner, ctl.SnapshotModeLocal, inputs)
 	if err != nil {
 		return err
 	}

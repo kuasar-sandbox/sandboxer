@@ -62,7 +62,7 @@ func captureCommand(operation string, args []string) int {
 		return bad(errors.New("disk name cannot be empty"))
 	}
 	if checkpoint && explicit["mode"] {
-		return bad(errors.New("checkpoint create does not accept mode; set --checkpoint-mode when starting the instance"))
+		return bad(errors.New("checkpoint create does not accept mode"))
 	}
 	if fs.NArg() != 0 || *timeout < 0 {
 		return bad(errors.New("unexpected arguments or negative timeout"))

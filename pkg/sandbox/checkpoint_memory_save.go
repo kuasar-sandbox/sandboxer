@@ -51,7 +51,6 @@ type checkpointMemorySave struct {
 	ownershipDone                                chan struct{}
 	cleanupErr                                   error
 	logf                                         func(string, ...any)
-	newSink                                      func() (snapshot.ArtifactSink, error)
 	directory                                    string
 	captureIdentity                              memorycheckpoint.CaptureIdentity
 	preparation                                  io.Closer
@@ -121,11 +120,6 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err = storage.ValidateHolderStorage(); err != nil {
 		return nil, err
 	}
-	// Validate the original writer and key policy before freezing or launching.
-	newSink, err := checkpointMemorySink(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
 	mid, err := resource.NewClientID()
 	if err != nil {
 		return nil, err
@@ -150,7 +144,7 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 		fd.Close()
 		return nil, err
 	}
-	save := &checkpointMemorySave{preparation: preparation, file: fd, hooks: hooks, parents: parents, external: external, memoryID: mid, holderID: hid, checkpointID: req.CheckpointID, executable: executable, revision: revision, cleanupDone: make(chan struct{}), ownershipDone: make(chan struct{}), logf: opts.memoryLogf, newSink: newSink}
+	save := &checkpointMemorySave{preparation: preparation, file: fd, hooks: hooks, parents: parents, external: external, memoryID: mid, holderID: hid, checkpointID: req.CheckpointID, executable: executable, revision: revision, cleanupDone: make(chan struct{}), ownershipDone: make(chan struct{}), logf: opts.memoryLogf}
 	save.directory = opts.checkpointDir
 	save.captureIdentity.Run = memorycheckpoint.RunIdentity{SandboxID: opts.SandboxID}
 	if opts.CurrentRun != nil {
@@ -166,45 +160,6 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 		opts.runtime.mu.Unlock()
 	}
 	return save, nil
-}
-
-// checkpointMemorySink fixes the encoding inputs before capture. The detached
-// writer retains only immutable configuration and the resolved customer key,
-// never the Runtime, ProcessStorage or a borrowed key-resolver closure.
-func checkpointMemorySink(ctx context.Context, opts RunOptions) (func() (snapshot.ArtifactSink, error), error) {
-	directory, sid, codec, required, logf := opts.checkpointDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, opts.memoryLogf
-	mode, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
-	if err != nil {
-		return nil, err
-	}
-	if mode != ctl.SnapshotModeBundle {
-		return func() (snapshot.ArtifactSink, error) {
-			return snapshot.NewFileSink(directory, sid, codec, required, logf), nil
-		}, nil
-	}
-	if opts.ManifestCfg == nil || opts.CustomerKeyFn == nil {
-		return nil, errors.New("checkpoint Bundle requires manifest configuration and customer key resolver")
-	}
-	cfg := *opts.ManifestCfg
-	key, err := opts.CustomerKeyFn()
-	if err != nil {
-		return nil, fmt.Errorf("checkpoint Bundle customer key: %w", err)
-	}
-	admission, err := cfg.WriteAdmission(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("checkpoint Bundle admission: %w", err)
-	}
-	newSink := func() (snapshot.ArtifactSink, error) {
-		return snapshot.NewCheckpointBundleSink(directory, sid, &cfg, func() ([32]byte, error) { return key, nil }, admission, logf)
-	}
-	probe, err := newSink()
-	if err != nil {
-		return nil, err
-	}
-	if err := probe.Close(); err != nil {
-		return nil, err
-	}
-	return newSink, nil
 }
 
 func (s *checkpointMemorySave) abort() error {
@@ -335,8 +290,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 	if owned {
 		defer storage.Close()
 	}
-	mode, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
-	if err != nil {
+	if _, err := NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode); err != nil {
 		return err
 	}
 	// CID identifies a process, not the memory object. A dead child's CID may
@@ -360,7 +314,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 			if err == nil {
 				// The old H still covers the source until R physically finishes.
 				// Finish under that existing responsibility, without another Split.
-				return s.finishExitedHolder(storage, mode)
+				return s.finishExitedHolder(storage)
 			}
 			var rejected *resource.ControllerError
 			if !errors.As(err, &rejected) || rejected.Reason != "split_not_committed" && rejected.Reason != "holder_pending" {
@@ -375,7 +329,7 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 		default:
 		}
 	}
-	args := []string{"--checkpoint-dir", opts.checkpointDir, "--checkpoint-mode", mode, "--json"}
+	args := []string{"--checkpoint-dir", opts.checkpointDir, "--json"}
 	if s.group == nil {
 		args = append(args, "--mem-from", "3", "--mem-ref", s.memoryID)
 	}
@@ -459,9 +413,9 @@ func (s *checkpointMemorySave) start(opts RunOptions) (retErr error) {
 // original frozen FD. Localizing a duplicate in this process preserves the
 // existing R/H cleanup dependency; launching a new resource owner would require
 // a second debit from an already retiring R.
-func (s *checkpointMemorySave) finishExitedHolder(storage *artifact.ProcessStorage, mode string) error {
+func (s *checkpointMemorySave) finishExitedHolder(storage *artifact.ProcessStorage) error {
 	if s.group != nil {
-		return s.finishExitedGroup(storage, mode)
+		return s.finishExitedGroup(storage)
 	}
 	file, err := memorycheckpoint.ReadOnlyMemfd(int(s.file.Fd()))
 	if err != nil {
@@ -472,7 +426,7 @@ func (s *checkpointMemorySave) finishExitedHolder(storage *artifact.ProcessStora
 	if err != nil {
 		return err
 	}
-	task, err := storage.HolderMemoryTask(s.directory, owner, s.memoryID, mode, file)
+	task, err := storage.HolderMemoryTask(s.directory, owner, s.memoryID, ctl.SnapshotModeLocal, file)
 	if errors.Is(err, holder.ErrDeleting) || errors.Is(err, holder.ErrDeleted) {
 		return closeFrozenSource(s.file)
 	}

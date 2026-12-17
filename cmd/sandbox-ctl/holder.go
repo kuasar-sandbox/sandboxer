@@ -32,7 +32,8 @@ func holderCmd(args []string) int {
 	fs := flag.NewFlagSet("holder", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	dir := fs.String("checkpoint-dir", "", "required checkpoint directory")
-	mode := fs.String("checkpoint-mode", "local", "new output format: local or bundle")
+	mode := fs.String("mode", "local", "Live receive format: local or bundle")
+	legacy := fs.String("checkpoint-mode", "", "deprecated: old Holder handoff format. For Live use --mode")
 	manifestPath := fs.String("manifest-config", "", "storage and customer-key configuration")
 	captureID := fs.String("checkpoint-ref", "", "exact committed whole-capture ID")
 	directoryFD := fs.String("directory-from", "", "inherited directory ownership FD")
@@ -55,6 +56,33 @@ func holderCmd(args []string) int {
 		return 2
 	}
 	fail := func(code int, err error) int { fmt.Fprintln(os.Stderr, "holder:", err); return code }
+	// Reject conflicting or inapplicable options before reading a checkpoint,
+	// creating its member records, adopting inherited FDs or connecting upstream.
+	managed := *ctl != "" || *cid != "" || *from != ""
+	var explicit, old bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "mode":
+			explicit = true
+		case "checkpoint-mode":
+			old = true
+		}
+	})
+	if explicit && (len(upstream) != 1 || len(refs) == 0 || *captureID != "" || *directoryFD != "" || len(diskFD) > 0 || len(memFD) > 0 || len(memRef) > 0 || managed) {
+		return fail(2, errors.New("--mode requires a Live source"))
+	}
+	if old {
+		if explicit && *mode != *legacy {
+			return fail(2, errors.New("conflicting --mode and --checkpoint-mode"))
+		}
+		*mode = *legacy
+	}
+	if *mode != "local" && *mode != "bundle" {
+		return fail(2, errors.New("expected local or bundle"))
+	}
+	if old {
+		fmt.Fprintln(os.Stderr, "holder: --checkpoint-mode is deprecated. Use --mode for Live and omit the option for new checkpoints.")
+	}
 	var group *checkpoint.Manifest
 	if *captureID != "" {
 		directory, err := filepath.Abs(*dir)
@@ -78,9 +106,8 @@ func holderCmd(args []string) int {
 	} else if *directoryFD != "" || len(diskFD) != 0 {
 		return fail(2, holder.ErrProtocol)
 	}
-	managed := *ctl != "" || *cid != "" || *from != ""
 	memory := len(memFD) != 0 || len(memRef) != 0
-	if fs.NArg() != 0 || *dir == "" || (*mode != "local" && *mode != "bundle") ||
+	if fs.NArg() != 0 || *dir == "" ||
 		memory && ((group == nil && len(memFD) != 1 || len(memFD) > 1) || len(memRef) != 1 || len(upstream) != 0 || len(refs) != 0) ||
 		group != nil && (len(upstream) != 0 || len(refs) != 0) ||
 		!memory && group == nil && (len(upstream) != 1 || len(refs) == 0) ||

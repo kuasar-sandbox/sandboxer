@@ -30,7 +30,7 @@ func ValidateCaptureRequest(r Request) error {
 			return errors.New("memory checkpoint does not support resume")
 		}
 		if r.Mode != "" {
-			return errors.New("checkpoint create does not accept mode; set checkpoint-mode when starting the instance")
+			return errors.New("checkpoint create does not accept mode")
 		}
 	} else {
 		if r.CheckpointID != "" {
@@ -131,7 +131,7 @@ func (r *Request) UnmarshalJSON(raw []byte) error {
 		}
 	}
 	if checkpoint && (decoded.Mode != "" || !memory && present("mode")) {
-		return errors.New("checkpoint create does not accept mode; set checkpoint-mode when starting the instance")
+		return errors.New("checkpoint create does not accept mode")
 	}
 	if checkpoint && (memory || decoded.MergeRef != nil && !*decoded.MergeRef) {
 		decoded.MergeRef = nil

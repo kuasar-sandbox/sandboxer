@@ -803,8 +803,12 @@ Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the 
 
 ### Named checkpoint memory saving
 
-Start cold or restored instances with `--enable-checkpoint --checkpoint-mode=local|bundle`
-(default `local`). `checkpoint create --checkpoint ID --snapshot=true` commits
+Start cold or restored instances with `--enable-checkpoint`. Automatic Live
+reception and BindDisk default to local. The deprecated `--checkpoint-mode`
+and SDK `CheckpointMode` affect only those receivers. To use Bundle, prestart
+a [Live Holder](artifacts.md) with `--mode bundle`. New checkpoint descriptors
+always use local with the configured `crypto.local` policy.
+`checkpoint create --checkpoint ID --snapshot=true` commits
 an immutable memory object and its S/E pair in the owner-derived directory. The ID
 is shared with the disk checkpoint. Memory checkpoint creation cannot resume the
 old VM and rejects per-operation `--mode`; ordinary snapshot/export/publish keep
@@ -1172,7 +1176,7 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 ## CLI mutual exclusion
 
 - Ordinary snapshot/export requires `--output` and accepts no upload or checkpoint-creation options.
-- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every checkpoint create rejects mode. Select the instance format with `run --enable-checkpoint --checkpoint-mode=local|bundle`.
+- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every checkpoint create rejects mode. Select the delivery format with `publish --mode local|bundle`.
 - Publish accepts frozen sources only; `--output` and `--to-ref-location` are exclusive. Assembly uses `--from` and `--config`.
 - Irrelevant options are rejected before I/O even when explicitly false, empty or equal to their default.
 
