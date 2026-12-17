@@ -36,7 +36,7 @@ func PortableMemoryLayer(ctx context.Context, root *snapshotfile.Root) (fetch.St
 	if err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
-	return carrier.WithOwner(source, root), nil
+	return carrier.WithOwner(carrier.Inherit(source, root.Memory), root), nil
 }
 
 // A bitmap can describe only full pages. Legacy partial-byte dirty runs are

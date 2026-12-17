@@ -239,6 +239,8 @@ sandbox-ctl publish \
 
 `publish --mode local|bundle`（默认 `local`）仅选择本次新生成 payload 的文件载体：`local` 使用 tarstream，`bundle` 使用 Manifest Bundle。复制、搬运和仅修改元数据或引用时，沿用每个来源的实际载体；从 E 提取既有磁盘 payload 同样继承其载体，去除 E 封装或改变制品角色不等于生成新 payload；E 与 S 独立判断，因此支持四种格式组合。命名整机终态捕获将整组磁盘及可选内存交给 [Checkpoint Holder](checkpoint-holder_zh.md)；单盘及纯磁盘 resume 捕获仍同步固定版本。捕获不接受 `mode`；启动时的 checkpoint-mode 选择小型 E/S 载体，新建本地内存历史使用共享的版本化 DIFF。发布为新物化的 payload 选择载体，已有文件载体仍保留原格式。写入 Manifest Store 始终直接生成 Manifest/Chunks，不增加 tarstream 或 Bundle 暂存。SDK 对应 `Publisher.WithMode` 和 `PublishDiskRequest.Mode`。
 
+内存检查点的小型描述和页映射不决定输出格式。版本化 DIFF、Holder 仍在提供的冻结内存、过滤后的历史和新组合的数据流使用本次发布模式。直接复用已有完整内存文件时继承该文件的载体，即使描述文件的格式不同。工作集和历史分别选择格式。本地内存下层仍占一个引用位置，并保留脏页并集。自动合并生成新的数据流。显式合并目标仅在直接提供可复用的完整数据时继承其载体。
+
 <a id="reference-rewriting"></a>
 
 ### 引用改写与整链归并
@@ -274,6 +276,12 @@ lower 列表；`A` 自动生成该结果；`any` 自动归并当前内存及每�
 根盘的 self top 使用源 E ref 选择，生成的 payload 保留在新 E 内，配置继续使用
 `self`。源 S ref 选择其内嵌 memory，原顶层执行状态随新 memory 保留。EROFS 与
 可写 upper 保持独立设备，各数据盘分别处理。
+
+显式内存归并目标可以是快照或裸内存流。目标总长度与所需内存容量相同时，优先使用载体的
+角色和内容边界，包括 Live Holder 的元数据。若 memory、image 或 overlay 的全部字节都
+属于内存，内容中可以包含任意 ZIP。
+缺少类型信息时，读取器检查 ZIP 尾部和有大小上限的目录，按快照条目及顺序识别。
+即使使用 `--skip-verify-ref`，快照也必须能打开且实际内存容量匹配。裸流沿用原文件格式。
 
 执行计划先解析来源上下文、检查配置/角色/容量、确认所有显式匹配，并验证请求的
 替换，随后写入依赖。默认验证优先采用可信且范围一致的 payload commitment，必要时

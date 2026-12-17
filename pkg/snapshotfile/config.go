@@ -9,8 +9,31 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
+	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
+
+// ClaimsSnapshot distinguishes a Snapshot envelope from bare memory. Inspect
+// only the ZIP footer and bounded directory. A claim still requires a full
+// Snapshot open, including when the caller skips content comparison.
+func ClaimsSnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
+	if stream == nil {
+		return false, errors.New("snapshot probe: nil stream")
+	}
+	// A Snapshot has three or four entries. Other ZIPs, incomplete ZIP
+	// fragments and isolated reserved names are ordinary memory bytes.
+	// tailReaderAt marks every failed read as terminal. Do not confuse
+	// such a failure or cancellation with a format mismatch.
+	const maxDirectory = 4 * (centralHeaderSize + len(MemoryCheckpointName))
+	names, _, err := tailzip.Names(ctx, tailReaderAt{ctx: ctx, stream: stream}, stream.Size(), 4, uint64(maxDirectory))
+	if err != nil {
+		if readretry.IsTerminal(err) || ctx.Err() != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return len(names) >= 3 && names[0] == ConfigJSONName && names[1] == StateJSONName && names[2] == SnapshotCfgName, nil
+}
 
 // ReadConfig reads only snapshot.cfg and the bounded ZIP headers required to
 // locate it. It validates the canonical three/four-entry layout, limits and the

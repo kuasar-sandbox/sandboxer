@@ -27,11 +27,14 @@ import (
 )
 
 type versionFixture struct {
-	storage         *ProcessStorage
-	directory       string
-	records         *holder.Store
-	skipCompletion  bool
-	captureIdentity memorycheckpoint.CaptureIdentity
+	publicationSandboxRef string
+	descriptorSize        uint64
+	pauseSave             func(*testing.T, holder.Task)
+	storage               *ProcessStorage
+	directory             string
+	records               *holder.Store
+	skipCompletion        bool
+	captureIdentity       memorycheckpoint.CaptureIdentity
 }
 
 func newVersionFixture(t *testing.T) *versionFixture {
@@ -76,7 +79,11 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fd.Close()
+	if f.pauseSave != nil {
+		t.Cleanup(func() { fd.Close() })
+	} else {
+		defer fd.Close()
+	}
 	encoded, err := memorycheckpoint.EncodeMap(bits)
 	if err != nil {
 		t.Fatal(err)
@@ -92,13 +99,27 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 		d.Parents = []string{parent}
 	}
 	e := "manifest://" + strings.Repeat("a", 64)
+	if f.publicationSandboxRef != "" {
+		e = f.publicationSandboxRef
+	}
 	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: e})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID})
+	descriptor := memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID}
+	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, descriptor)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if f.descriptorSize != 0 {
+		if source.Size() > f.descriptorSize {
+			t.Fatal("descriptor exceeds requested size")
+		}
+		state := append([]byte("{}"), bytes.Repeat([]byte(" "), int(f.descriptorSize-source.Size()))...)
+		source, err = snapshotfile.BuildLocalSource([]byte("{}"), state, cfg, descriptor)
+		if err != nil || source.Size() != f.descriptorSize {
+			t.Fatalf("padding local snapshot: %v", err)
+		}
 	}
 	ref, _, err := sink.AbsorbSnapshot(ctx, source)
 	if err != nil {
@@ -110,6 +131,12 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	task, err := f.storage.HolderMemoryTask(f.directory, owner, d.MemoryID, "local", fd)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if f.pauseSave != nil {
+		f.pauseSave(t, task)
+		r, err := f.records.Read(d.MemoryID)
+		requireDiskIO(t, err)
+		return ref, r
 	}
 	top, _, err := task.Prepare(ctx)
 	if err != nil {

@@ -585,11 +585,12 @@ func (p *Publisher) publishSnapshotRoot(ctx context.Context, identity string, sc
 		}
 	}()
 	if root.LocalCheckpoint != nil {
-		materialized, cleanup, err := p.materializeMemoryCheckpointRoot(ctx, root, scope.format)
+		materialized, cleanup, err := p.materializeMemoryCheckpointRoot(ctx, root)
 		if err != nil {
 			return "", "", err
 		}
 		defer func() { retErr = errors.Join(retErr, p.release(cleanup)) }()
+		scope.format = carrier.Of(materialized.FullStream).Format
 		return p.publishSnapshotRoot(ctx, identity, scope, materialized)
 	}
 	if err := p.enter("snapshot:" + identity); err != nil {
@@ -804,7 +805,7 @@ func (p *Publisher) publishMemoryLayer(ctx context.Context, raw string, scope pu
 		if p.live != nil {
 			id = liveMemoryIdentity(root)
 		}
-		ref, err := p.put(ctx, RoleSnapshot, portable, child.format, id)
+		ref, err := p.put(ctx, RoleSnapshot, portable, carrier.Of(portable).Format, id)
 		return ref, err
 	}
 	ref, err = p.put(ctx, RoleSnapshot, root.FullStream, child.format, child.live)

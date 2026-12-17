@@ -331,17 +331,18 @@ a,b=run.lstat(),pid.lstat()
 json.dump({'run':[a.st_dev,a.st_ino], 'pid_file':[b.st_dev,b.st_ino], 'pid':pid.read_text()},open(sys.argv[3],'w'))
 PY
 # A portable publisher must consume the frozen view while the disk is blocked.
-# Opposite publication mode keeps S's captured carrier and generates E's disk
-# payload independently. The portable restore below consumes this mixed pair.
+# Both frozen memory and disk DIFF produce new payloads. Verify both follow
+# the publication mode even when the descriptor used the opposite format.
 PUBLISH_FORMAT=local
 [ "$FIRST_FORMAT" != local ] || PUBLISH_FORMAT=bundle
 "$BIN/sandbox-ctl" publish --json --manifest-config "$WORK/publish.yaml" --mode "$PUBLISH_FORMAT" \
     --ref-location "fixture=file://$FIXTURE_DIRECTORY" \
     --to-ref-location "portable=file://$WORK/published" "$S_FIRST" >"$OUT/published.json" 2>"$OUT/published.stderr"
-python3 - "$OUT/published.json" "$WORK/published" "$FIRST_FORMAT" "$PUBLISH_FORMAT" <<'PY_FORMAT'
+python3 - "$OUT/published.json" "$WORK/published" "$PUBLISH_FORMAT" <<'PY_FORMAT'
 import json, pathlib, sys, zipfile
 report=json.load(open(sys.argv[1]))
-for field, mode in [('snapshotRef', sys.argv[3]), ('sandboxRef', sys.argv[4])]:
+mode=sys.argv[3]
+for field in ('snapshotRef','sandboxRef'):
     ref=report[field]
     name=ref.removeprefix('file://').split('@', 1)[0]
     assert name==pathlib.Path(name).name, ref

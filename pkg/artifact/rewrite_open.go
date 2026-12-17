@@ -4,11 +4,62 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/transfer"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
+
+// A bare memory file can contain any bytes, even an entire Snapshot. Use
+// the selected carrier's role and payload boundary before probing an
+// untyped stream. A file name alone is not evidence of either role.
+func claimsMemorySnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Include native memory files saved by legacy Holders as well as the
+	// image and overlay carriers that can supply a raw logical stream.
+	bareEntries := []string{"memory", string(RoleImage), string(RoleOverlay)}
+	// A Live Holder has no tarstream digest, even after localization.
+	// A Live publication may also be borrowing it through a frozen view.
+	var origin sparse.Source = stream
+	if frozen, ok := stream.(*liveFrozenSource); ok {
+		origin = frozen.Source
+	}
+	if provider, ok := origin.(interface{ Metadata() live.Metadata }); ok {
+		m := provider.Metadata()
+		if err := validateLiveEntry(m); err != nil {
+			return false, err
+		}
+		if m.Size != stream.Size() {
+			return false, errors.New("Live memory target size differs from metadata")
+		}
+		if m.Entry == string(RoleSnapshot) {
+			return true, nil
+		}
+		if m.PayloadSize == m.Size && slices.Contains(bareEntries, m.Entry) {
+			return false, nil
+		}
+	}
+	if id, ok := stream.(tarstream.IdentityProvider); ok {
+		if _, snapshot := id.TarStreamDigest(string(RoleSnapshot)); snapshot {
+			return true, nil
+		}
+		if n, _, known := id.PayloadCommitment(); known && n == stream.Size() {
+			for _, entry := range bareEntries {
+				if _, bare := id.TarStreamDigest(entry); bare {
+					return false, nil
+				}
+			}
+		}
+	}
+	return snapshotfile.ClaimsSnapshot(ctx, stream)
+}
 
 // open preserves Bundle source selection and gives local tarstreams the same
 // pinned-file, full-identity validation used by manifest-ctl transfers.
