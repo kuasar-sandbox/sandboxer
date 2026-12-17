@@ -15,6 +15,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"golang.org/x/sys/unix"
 )
@@ -636,7 +637,7 @@ func consumeLocationSource(ctx context.Context, source sparse.Source) error {
 		var run sparse.Run
 		err := readretry.Do(ctx, func() error {
 			var err error
-			run, err = source.RunAt(offset, source.Size()-offset)
+			run, err = carrier.RunAtContext(ctx, source, offset, source.Size()-offset)
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return readerr.Mark(err, false)
 			}

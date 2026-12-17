@@ -53,9 +53,10 @@ func (g *Group) Open(ctx context.Context, ref string, background bool) (*RemoteS
 	return nil, ErrNewConnection
 }
 
-func (s *RemoteSource) Metadata() Metadata          { return s.known.metadata }
-func (s *RemoteSource) verifiedLayout() []layoutRun { return s.known.layout }
-func (s *RemoteSource) Size() uint64                { return s.known.Size() }
+func (s *RemoteSource) verifiedRanges() *layoutCache { return s.known.ranges }
+func (s *RemoteSource) Metadata() Metadata           { return s.known.metadata }
+func (s *RemoteSource) verifiedLayout() []layoutRun  { return s.known.layout }
+func (s *RemoteSource) Size() uint64                 { return s.known.Size() }
 func (s *RemoteSource) PayloadCommitment() (uint64, [32]byte, bool) {
 	return s.known.PayloadCommitment()
 }
@@ -106,35 +107,50 @@ func (s *RemoteSource) reopen(ctx context.Context, previous *Source) (*Source, e
 	return source, nil
 }
 
-func (s *RemoteSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+func (s *RemoteSource) withSource(ctx context.Context, fn func(*Source) error) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return 0, io.ErrClosedPipe
+		return io.ErrClosedPipe
 	}
 	source := s.current
 	s.mu.Unlock()
-	n, err := source.ReadAt(ctx, b, off)
-	if err == nil || errors.Is(err, io.EOF) || ctx.Err() != nil {
-		return n, err
-	}
+	err := fn(source)
 	var artifactError *ArtifactError
-	if errors.As(err, &artifactError) || errors.Is(err, ErrProtocol) {
-		return n, err
+	if err == nil || errors.Is(err, io.EOF) || ctx.Err() != nil || errors.As(err, &artifactError) || errors.Is(err, ErrProtocol) {
+		return err
 	}
 	state := source.session.conn.State()
 	if !errors.Is(err, ErrNewConnection) && !state.Closed && !state.Closing && source.session.ctx.Err() == nil {
-		return n, err
+		return err
 	}
-	source, reopenErr := s.reopen(ctx, source)
-	if reopenErr != nil {
-		return 0, reopenErr
+	source, err = s.reopen(ctx, source)
+	if err != nil {
+		return err
 	}
-	return source.ReadAt(ctx, b, off)
+	return fn(source)
+}
+
+func (s *RemoteSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
+	var n int
+	err := s.withSource(ctx, func(src *Source) error {
+		var err error
+		n, err = src.ReadAt(ctx, b, off)
+		return err
+	})
+	return n, err
 }
 
 func (s *RemoteSource) RunAt(off, limit uint64) (sparse.Run, error) {
-	run, err := s.known.RunAt(off, limit)
+	return s.RunAtContext(context.Background(), off, limit)
+}
+func (s *RemoteSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	var run sparse.Run
+	err := s.withSource(ctx, func(src *Source) error {
+		var err error
+		run, err = src.RunAtContext(ctx, off, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}

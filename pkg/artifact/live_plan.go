@@ -20,6 +20,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
@@ -298,9 +299,6 @@ func (t *livePublishTarget) put(ctx context.Context, role LogicalRole, source sp
 	}
 	raw := ref.String()
 	if _, ok := t.objects[raw]; !ok {
-		// Prepared views are random access but not all source implementations
-		// promise concurrent access. Serialize individual bounded source reads,
-		// never a whole artifact transfer or a connection's network operations.
 		view := &liveFrozenSource{Source: source, identity: identity}
 		t.objects[raw] = liveObject{metadata: live.Metadata{Ref: raw, Role: serviceRole, Entry: entry, Size: source.Size(), PayloadSize: payloadSize}, source: view}
 	}
@@ -317,10 +315,35 @@ type liveFrozenSource struct {
 	gate     chan struct{}
 }
 
-// Registrations share a frozen source. A cancelled request must be able to
-// leave even while another registration is blocked in a Holder lookup.
+// A multiplexed Live reader already protects its backend and active borrows.
+// Holding a second gate across a network round trip would block unrelated
+// Guest demand behind a cold capture. Unknown producers still get one gate.
+func concurrentLiveReader(src sparse.Source) bool {
+	switch s := src.(type) {
+	case *live.Source, *live.RemoteSource, *live.SwitchingSource, *holder.Source, *liveFrozenSource:
+		return true
+	case *liveReader:
+		return concurrentLiveReader(s.Stream)
+	case *liveHolderSource:
+		return concurrentLiveReader(s.Stream)
+	case rewriteSourceStream:
+		return concurrentLiveReader(s.Source)
+	case carrier.ReadComposition:
+		return s.AllReadInputs(concurrentLiveReader)
+	default:
+		return false
+	}
+}
+
 func (s *liveFrozenSource) enter(ctx context.Context) error {
-	s.initGate.Do(func() { s.gate = make(chan struct{}, 1) })
+	s.initGate.Do(func() {
+		if s.lease != nil || !concurrentLiveReader(s.Source) {
+			s.gate = make(chan struct{}, 1)
+		}
+	})
+	if s.gate == nil {
+		return ctx.Err()
+	}
 	select {
 	case s.gate <- struct{}{}:
 		if err := ctx.Err(); err != nil {
@@ -332,7 +355,11 @@ func (s *liveFrozenSource) enter(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-func (s *liveFrozenSource) leave() { <-s.gate }
+func (s *liveFrozenSource) leave() {
+	if s.gate != nil {
+		<-s.gate
+	}
+}
 
 func (*liveFrozenSource) Close() error                 { return nil }
 func (s *liveFrozenSource) LiveIdentity() liveIdentity { return s.identity }

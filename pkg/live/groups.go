@@ -217,12 +217,30 @@ func (g *Group) ReplaceConnection(ctx context.Context, endpoint Endpoint, conn n
 		err = errors.Join(err, ErrNewConnection, ctx.Err())
 	} else if err == nil {
 		g.endpoint = endpoint
+		g.inheritLayouts(session)
 		g.current, g.err = session, nil
 		g.sessions = append(g.sessions, session)
 	}
 	close(g.connecting)
 	g.connecting = nil
 	return err
+}
+
+// The replacement has already authenticated the same scope. Seed its
+// logical sources before any alias can register a competing layout. The
+// first registration on this connection must still verify each META.
+func (g *Group) inheritLayouts(next *Session) {
+	if len(g.sessions) == 0 {
+		return
+	}
+	old := g.sessions[len(g.sessions)-1]
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	for ref, src := range old.sources {
+		if src.verified && src.ranges != nil {
+			next.sources[ref] = &Source{session: next, ref: ref, metadata: src.metadata, ranges: src.ranges, verified: true, fatal: src.fatal}
+		}
+	}
 }
 
 // Session coalesces concurrent first use and reconnects across all aliases.
@@ -318,6 +336,7 @@ func (g *Group) connect() {
 	} else if err == nil {
 		scope := session.Scope()
 		g.scope = &scope
+		g.inheritLayouts(session)
 		g.current = session
 		kept := g.sessions[:0]
 		for _, old := range g.sessions {

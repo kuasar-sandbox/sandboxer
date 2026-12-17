@@ -143,6 +143,7 @@ def live_records(directory):
 def completed(label, expected, mode, timeout=90):
     directory=baseroot/label/'checkpoint'
     deadline=time.monotonic()+timeout
+    entries=[]
     while time.monotonic()<deadline:
         entries=live_records(directory)
         errors=[e for e in entries if e.get('error')]
@@ -155,7 +156,12 @@ def completed(label, expected, mode, timeout=90):
                 assert entry['provider']=={'ref':ref},entry
             event(label+'.all-local',layers=len(entries));return
         time.sleep(.05)
-    raise TimeoutError(label+' incomplete Live closure')
+    # Keep diagnostics independent of the stalled provider and omit Live refs.
+    found={e['origin']['ref'] for e in entries}
+    pending=[(e['id'][:12],(e.get('metadata') or {}).get('role'),(e.get('metadata') or {}).get('size'))
+             for e in entries if not e['complete']]
+    raise TimeoutError(f'{label} incomplete Live closure after {timeout}s: expected={len(set(expected))} '
+                       f'missing={len(set(expected)-found)} extra={len(found-set(expected))} pending(id,role,size)={pending}')
 def stop(proc):
     if proc.poll() is None: proc.send_signal(signal.SIGTERM)
     try: proc.wait(timeout=30)

@@ -10,6 +10,8 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"golang.org/x/sys/unix"
@@ -33,20 +35,21 @@ type pendingRead struct {
 // rpcSource owns all response buffers. Cancellation abandons only a caller's
 // wait: the receiver still consumes the complete response and releases its slot.
 type rpcSource struct {
-	conn     net.Conn
-	metadata Metadata
-	layout   []layoutRun
-	presence []byte
-	window   []layoutRun // last validated disk query, protected by mu
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	pending  map[uint64]*pendingRead
-	next     uint64
-	err      error
-	done     chan struct{}
-	received chan struct{}
-	slots    chan struct{}
-	changed  chan struct{}
+	conn      net.Conn
+	metadata  Metadata
+	layout    []layoutRun
+	presence  []byte
+	lazy      bool
+	window    []layoutRun // last validated disk query, protected by mu
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	pending   map[uint64]*pendingRead
+	next      uint64
+	err       error
+	done      chan struct{}
+	received  chan struct{}
+	available chan struct{} // closed when a terminal reply frees a pending slot
+	changed   chan struct{}
 }
 
 func peerIdentity(conn *net.UnixConn) (resource.ProcessIdentity, uint32, error) {
@@ -87,13 +90,21 @@ func dialProvider(ctx context.Context, p Provider) (*net.UnixConn, error) {
 	return u, nil
 }
 
-var errLegacyOpen = errors.New("holder: peer closed before disk OPEN reply")
+var errLegacyOpen = errors.New("holder: peer closed before extended OPEN reply")
 
-func connectSource(ctx context.Context, r Record) (*rpcSource, *Provider, error) {
-	if r.Origin.Kind == "disk" {
-		source, redirect, err := openRPC(ctx, r, "open-disk")
+func connectSource(ctx context.Context, store *Store, r Record) (*rpcSource, *Provider, error) {
+	if r.Origin.Kind == "disk" || r.Origin.Kind == "live" {
+		source, redirect, err := openRPC(ctx, r, "open-"+r.Origin.Kind)
 		if err != errLegacyOpen {
 			return source, redirect, err
+		}
+		// A completed activation may also close without a reply. Never
+		// dial a retired provider while waiting for an obsolete OPEN.
+		if r.Origin.Kind == "live" {
+			latest, readErr := store.Read(r.ID)
+			if readErr != nil || latest.Complete || latest.Deleting || !activatedOrigin(r.Origin, latest.Origin) {
+				return nil, nil, errors.Join(err, readErr)
+			}
 		}
 		// Older holders close on an unknown opcode without sending any
 		// response. Retry OPEN once against the same verified process.
@@ -125,7 +136,7 @@ func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, e
 	header := &io.LimitedReader{R: conn, N: 4 + MaxJSON}
 	m, err := readHeader(header)
 	if err != nil {
-		if op == "open-disk" && header.N == 4+MaxJSON && err == io.EOF && ctx.Err() == nil {
+		if op != "open" && header.N == 4+MaxJSON && err == io.EOF && ctx.Err() == nil {
 			return nil, nil, errLegacyOpen
 		}
 		return nil, nil, err
@@ -145,8 +156,10 @@ func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, e
 	if *m.Provider.Peer != *r.Provider.Peer || m.Provider.Ref != r.Provider.Ref {
 		return nil, nil, ErrStale
 	}
-	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), slots: make(chan struct{}, MaxPending), changed: make(chan struct{}, 1)}
-	if op == "open-disk" {
+	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), changed: make(chan struct{}, 1)}
+	if op == "open-live" && carrier.DiskRole(s.metadata.Role) {
+		s.lazy = true
+	} else if op == "open-disk" {
 		s.presence, err = readDiskPresence(conn, s.Size())
 		if err != nil {
 			return nil, nil, err
@@ -199,7 +212,6 @@ func (s *rpcSource) receive() {
 		for id, p := range s.pending {
 			p.result <- readResult{err: s.err}
 			delete(s.pending, id)
-			<-s.slots
 		}
 		close(s.received)
 	}()
@@ -249,61 +261,102 @@ func (s *rpcSource) receive() {
 		if s.err == nil {
 			delete(s.pending, *m.ID)
 			p.result <- result
-			<-s.slots
+			if s.available != nil {
+				close(s.available)
+				s.available = nil
+			}
 		}
 		s.mu.Unlock()
 	}
 }
 func (s *rpcSource) request(ctx context.Context, op string, off uint64, length uint32) ([]byte, error) {
-	select {
-	case s.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.done:
-		return nil, s.failure()
-	}
-	s.writeMu.Lock()
-	if err := ctx.Err(); err != nil {
-		s.writeMu.Unlock()
-		<-s.slots
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.err != nil {
-		err := s.err
+	// Match Live registration admission. A background caller must not
+	// consume the last slot before a foreground request even reaches Live.
+	var background bool
+	var demand <-chan struct{}
+	for {
+		s.writeMu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.writeMu.Unlock()
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.err != nil {
+			err := s.err
+			s.mu.Unlock()
+			s.writeMu.Unlock()
+			return nil, err
+		}
+		limit := MaxPending
+		background = s.lazy && livepriority.IsBackground(ctx)
+		if background {
+			limit--
+			demand = livepriority.Demand(ctx)
+		}
+		if len(s.pending) < limit {
+			break
+		}
+		if s.available == nil {
+			s.available = make(chan struct{})
+		}
+		available := s.available
 		s.mu.Unlock()
 		s.writeMu.Unlock()
-		<-s.slots
-		return nil, err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.done:
+			return nil, s.failure()
+		case <-available:
+		case <-demand:
+		}
+		demand = nil
 	}
 	s.next++
 	id := s.next
 	if id == 0 {
 		s.mu.Unlock()
 		s.writeMu.Unlock()
-		<-s.slots
 		s.fail(ErrProtocol)
 		return nil, ErrProtocol
 	}
-	p := &pendingRead{size: length, layout: op == "get-layout", result: make(chan readResult, 1)}
+	p := &pendingRead{size: length, layout: op == "get-layout" || op == "get-runs", result: make(chan readResult, 1)}
 	s.pending[id] = p
 	s.mu.Unlock()
-	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size}, nil)
+	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size, Background: background}, nil)
 	s.writeMu.Unlock()
 	if err != nil {
 		s.fail(err)
 	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-p.result:
-		if r.err != nil {
-			return nil, r.err
+	// Neither control frame owns another slot. The pump retains this ID
+	// until its terminal response, even when the caller has left.
+	control := func(typ string) {
+		s.writeMu.Lock()
+		err := writeFrame(s.conn, message{Type: typ, ID: &id}, nil)
+		s.writeMu.Unlock()
+		if err != nil {
+			s.fail(err)
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	}
+	for {
+		select {
+		case <-demand:
+			demand = nil
+			control("promote")
+		case <-ctx.Done():
+			if s.lazy {
+				control("cancel")
+			}
+			return nil, ctx.Err()
+		case r := <-p.result:
+			if r.err != nil {
+				return nil, r.err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return r.data, nil
 		}
-		return r.data, nil
 	}
 }
 func (s *rpcSource) failure() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
@@ -320,6 +373,19 @@ func (s *rpcSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse
 	}
 	if limit == 0 {
 		return nil, ErrProtocol
+	}
+	if s.lazy {
+		end := carrier.LayoutWindowEnd(off, off+min(limit, s.Size()-off), maxLiveLayout)
+		b, err := s.request(ctx, "get-runs", off, uint32(end-off))
+		if err != nil {
+			return nil, err
+		}
+		runs, _, err := decodeLayout(b, off, end)
+		if err != nil || len(runs) != 1 {
+			s.fail(ErrProtocol)
+			return nil, ErrProtocol
+		}
+		return rpcRun{s, off, runs[0].end, runs[0].kind}, nil
 	}
 	if s.presence != nil {
 		return s.diskRun(ctx, off, min(limit, s.Size()-off))
@@ -344,7 +410,7 @@ func (s *rpcSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 	n := 0
 	for n < length {
 		count := min(length-n, MaxRead)
-		if s.presence == nil {
+		if s.presence == nil && !s.lazy {
 			r, err := s.RunAt(off+uint64(n), uint64(count))
 			if err != nil {
 				return n, err
@@ -433,7 +499,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 		stream, err = local(ctx, r)
 	} else {
 		var redirect *Provider
-		remote, redirect, err = connectSource(ctx, r)
+		remote, redirect, err = connectSource(ctx, store, r)
 		if err != nil || redirect != nil {
 			// A completed record is the authority even if its notification or
 			// the connection disappeared. Do not probe/reconnect an old owner.
@@ -464,7 +530,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 		stream.Close()
 		return nil, ErrProtocol
 	}
-	switcher, err := newHolderStream(ctx, r.Origin, r.Metadata.Size, r.Metadata.PayloadSize, stream)
+	switcher, err := newHolderStream(ctx, r.Origin, *r.Metadata, stream)
 	if err != nil {
 		stream.Close()
 		return nil, err
@@ -501,7 +567,9 @@ func (s *Source) watch(ctx context.Context, store *Store, original Record, open 
 	if err == nil {
 		stream, err = open(ctx, r)
 	}
-	if err == nil {
+	// For a ranged follower the owner verified complete coverage before
+	// Commit. The peer may already be gone; never fetch missing runs here.
+	if err == nil && !s.remote.lazy {
 		err = equalHolderLayout(ctx, original.Origin, s.SwitchingSource, stream)
 	}
 	s.mu.Lock()
@@ -525,20 +593,20 @@ func (s *Source) watch(ctx context.Context, store *Store, original Record, open 
 	}
 	close(s.changed)
 }
-func equalLayout(a, b sparse.Source) error {
+func equalLayout(ctx context.Context, a, b sparse.Source) error {
 	if a.Size() != b.Size() {
 		return ErrConflict
 	}
 	for off := uint64(0); off < a.Size(); {
-		x, err := a.RunAt(off, a.Size()-off)
+		x, err := carrier.RunAtContext(ctx, a, off, a.Size()-off)
 		if err != nil {
 			return err
 		}
-		y, err := b.RunAt(off, b.Size()-off)
+		y, err := carrier.RunAtContext(ctx, b, off, b.Size()-off)
 		if err != nil {
 			return err
 		}
-		if y == nil || x == nil || y.Offset() != off || x.Offset() != off || y.End() <= off || x.End() <= off || (x.Kind() == sparse.Hole) != (y.Kind() == sparse.Hole) {
+		if y == nil || x == nil || y.Offset() != off || x.Offset() != off || y.End() <= off || x.End() <= off || y.End() > b.Size() || x.End() > a.Size() || y.Kind() > sparse.Data || x.Kind() > sparse.Data || (x.Kind() == sparse.Hole) != (y.Kind() == sparse.Hole) {
 			return ErrConflict
 		}
 		off = min(x.End(), y.End())

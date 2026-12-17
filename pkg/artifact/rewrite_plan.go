@@ -578,7 +578,7 @@ func (p *publicationRewrite) chain(ctx context.Context, selector string, base *s
 		}
 		chain.values = append(chain.values, value)
 	}
-	chain.source = layeredRewriteValues(chain.values, p.p.live != nil)
+	chain.source = layeredRewriteValues(chain.values)
 	if chain.reduced && target != "" {
 		if use == rewriteMemory && embedded != nil {
 			chain.target, err = p.memoryTarget(ctx, target, scope, top.payload.Size())
@@ -639,7 +639,7 @@ func (rewriteSourceStream) Close() error { return nil }
 func (s rewriteSourceStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	return carrier.RunAtContext(ctx, s.Source, off, limit)
 }
-func layeredRewriteValues(values []*rewriteValue, live bool) sparse.Source {
+func layeredRewriteValues(values []*rewriteValue) sparse.Source {
 	if len(values) == 1 {
 		return values[0].payload
 	}
@@ -647,7 +647,7 @@ func layeredRewriteValues(values []*rewriteValue, live bool) sparse.Source {
 	for i, v := range values {
 		streams[i] = rewriteSourceStream{v.payload}
 	}
-	return publicationLayers(streams, live)
+	return carrier.Layered(streams...)
 }
 func (p *publicationRewrite) emitValue(ctx context.Context, value *rewriteValue) (ref string, retErr error) {
 	if value.published != "" {

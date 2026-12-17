@@ -8,6 +8,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 )
 
@@ -22,6 +23,10 @@ type payloadMergeBase struct {
 
 func (s *payloadMergeBase) Size() uint64 { return s.size }
 func (s *payloadMergeBase) RunAt(off, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(s.ctx, off, limit)
+}
+
+func (s *payloadMergeBase) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	if off >= s.size {
 		return nil, io.EOF
 	}
@@ -30,9 +35,9 @@ func (s *payloadMergeBase) RunAt(off, limit uint64) (sparse.Run, error) {
 	}
 	limit = min(limit, s.size-off)
 	var run sparse.Run
-	err := readretry.Do(s.ctx, func() error {
+	err := readretry.Do(ctx, func() error {
 		var err error
-		run, err = s.Stream.RunAt(off, limit)
+		run, err = carrier.RunAtContext(ctx, s.Stream, off, limit)
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return readerr.Mark(err, false)
 		}

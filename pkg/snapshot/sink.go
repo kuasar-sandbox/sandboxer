@@ -23,6 +23,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/writebudget"
 	"golang.org/x/sys/unix"
@@ -213,7 +214,7 @@ func (s *FileSink) writeArtifact(ctx context.Context, kind string, src sparse.So
 	if s.codec != nil {
 		options = append(options, tarstream.WithCodec(s.codec, s.required))
 	}
-	scheme, digest, err := tarstream.WriteTo(ctx, writebudget.Writer(ctx, f), kind, src, options...)
+	scheme, digest, err := tarstream.WriteTo(ctx, writebudget.Writer(ctx, f), kind, carrier.WithLayoutContext(ctx, src), options...)
 	if err != nil {
 		_ = f.Close()
 		return "", "", "", fmt.Errorf("pack %s: %w", kind, err)
@@ -579,7 +580,7 @@ func (s *BundleSink) ingestSource(ctx context.Context, source sparse.Source, hol
 	started := time.Now()
 	last := started
 	var previous uint64
-	result, err := s.ing.Ingest(ctx, source, ingest.IngestOption{OnProgress: func(processed, _ uint64) {
+	result, err := s.ing.Ingest(ctx, carrier.WithLayoutContext(ctx, source), ingest.IngestOption{OnProgress: func(processed, _ uint64) {
 		now := time.Now()
 		if now.Sub(last) < 2*time.Second {
 			return
@@ -911,7 +912,7 @@ func (s *IngestSink) run(ctx context.Context, src sparse.Source, holes []sparse.
 		s.logf("upload: %s %d/%d MiB (%d%%) %.0f MiB/s", label, processed/mib, effective/mib, pct, rate)
 		lastT, lastProcessed = now, processed
 	}
-	res, err := s.ing.Ingest(ctx, src, ingest.IngestOption{OnProgress: onProgress})
+	res, err := s.ing.Ingest(ctx, carrier.WithLayoutContext(ctx, src), ingest.IngestOption{OnProgress: onProgress})
 	if err != nil {
 		return nil, fmt.Errorf("ingest %s: %w", label, err)
 	}

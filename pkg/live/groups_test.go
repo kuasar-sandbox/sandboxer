@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 )
 
 func TestSourceGroupsCoalesceAliasesAndKeepEnumerationOwner(t *testing.T) {
@@ -241,10 +243,22 @@ func TestRemoteSourceSurvivesReplacementFDWithoutChangingLayout(t *testing.T) {
 		t.Fatalf("replacement original was closed: %v", err)
 	}
 	next.Close()
+	// Another consumer may get to the replacement session first.
+	peer, err := group.Open(ctx, ref, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if peer.known.ranges != source.known.ranges {
+		t.Fatal("replacement lost the partial coverage")
+	}
 	if _, err = run.ReadAt(ctx, b[:], 0); err != nil || b[0] != 128 {
 		t.Fatalf("borrowed run did not recover: %x %v", b, err)
 	}
-	if source.Metadata().Ref != ref || len(source.verifiedLayout()) != 256 {
+	if source.Metadata().Ref != ref || source.current.ranges != source.known.ranges || source.known.ranges == nil || source.known.ranges.complete(data.Size()) {
 		t.Fatal("replacement changed immutable source")
+	}
+	if r, err := source.RunAt(64, 32); err != nil || r.Kind() != sparse.Zero {
+		t.Fatalf("uncached range after replacement: %v %v", r, err)
 	}
 }

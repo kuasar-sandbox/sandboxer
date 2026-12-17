@@ -434,7 +434,7 @@ func TestConcurrentReadsCancellationAndExactRangeSharing(t *testing.T) {
 	}()
 	for {
 		session.mu.Lock()
-		call := session.calls[readKey{s, 0, 32}]
+		call := session.calls[readKey{source: s, length: 32}]
 		joined := call != nil && call.waiters == 2
 		changed := session.changed
 		session.mu.Unlock()
@@ -508,7 +508,7 @@ func TestCanceledReadDoesNotAbsorbNewWaitersWhileDraining(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	key := readKey{s, 0, 32}
+	key := readKey{source: s, length: 32}
 	session.mu.Lock()
 	old := session.calls[key]
 	session.mu.Unlock()
@@ -597,12 +597,12 @@ func TestSparseReadsKeepHoleAndZeroDistinctAndRejectWireRange(t *testing.T) {
 	if source.reads.Load() != 1 {
 		t.Fatalf("read hole/zero payload %d", source.reads.Load())
 	}
-	r, err := session.acquire(ctx, s, 0)
+	r, err := session.acquire(ctx, s, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, request := range []readRequest{{offset: 0, length: 1}, {offset: 8191, length: 2}, {offset: ^uint64(0), length: 2}, {offset: 8192, length: MaxRead + 1}} {
-		_, err := r.read(ctx, request)
+		_, err := r.request(ctx, request, dataOnly, nil)
 		var e *ArtifactError
 		if !errors.As(err, &e) || e.Code != "RANGE" {
 			t.Fatalf("range %+v: %v", request, err)

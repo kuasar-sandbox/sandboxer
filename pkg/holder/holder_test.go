@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
@@ -53,6 +54,15 @@ func (b *testBackend) Delete(_ context.Context, id string) error {
 	return b.store.FinishDelete(id, b.owner, func(Record) error { return nil })
 }
 
+func liveRef(t *testing.T, id string) string {
+	t.Helper()
+	ref, err := manifest.NewLiveRef(manifest.LiveLocator{SandboxID: "test", CheckpointID: "cp", ArtifactID: "overlay/" + id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref.String()
+}
+
 func fixture(t *testing.T) (*Store, *Service, *testBackend, Record, []byte) {
 	t.Helper()
 	return fixtureConfigured(t, nil)
@@ -77,7 +87,7 @@ func fixtureConfigured(t *testing.T, configure func(*testBackend)) (*Store, *Ser
 		t.Fatal(err)
 	}
 	b := &testBackend{stream: &testStream{Source: raw}, metadata: Metadata{Role: "overlay", Entry: "overlay", Size: uint64(len(data)), PayloadSize: uint64(len(data))}, changed: make(chan struct{}), store: store, owner: owner}
-	r := Record{Version: Version, ID: "immutable-test-object", Owner: owner, Origin: Origin{Kind: "live", Ref: "live:fixture", Binding: "authenticated-scope"}, Metadata: &b.metadata}
+	r := Record{Version: Version, ID: "immutable-test-object", Owner: owner, Origin: Origin{Kind: "live", Ref: liveRef(t, "fixture"), Binding: "authenticated-scope"}, Metadata: &b.metadata}
 	claim, err := store.Claim([]Record{r}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -476,4 +486,60 @@ func TestRaceConcurrentCloseJoinsLocalRead(t *testing.T) {
 		}
 	}
 	<-readDone
+}
+
+type liveLayoutProbe struct {
+	fetch.Stream
+	calls atomic.Int64
+}
+
+func (p *liveLayoutProbe) RunAt(off, limit uint64) (sparse.Run, error) {
+	p.calls.Add(1)
+	if off != p.Size()-22 || limit != 22 {
+		return nil, errors.New("cold region accessed")
+	}
+	return p.Stream.RunAt(off, limit)
+}
+
+func TestLiveFollowerOnlyQueriesRequestedBytesAndReopensLocal(t *testing.T) {
+	var p *liveLayoutProbe
+	store, service, backend, r, data := fixtureConfigured(t, func(b *testBackend) {
+		p = &liveLayoutProbe{Stream: b.stream}
+		b.stream = p
+	})
+	ctx := boundedContext(t)
+	s, err := Open(ctx, store, r.ID, localStream(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if p.calls.Load() != 0 {
+		t.Fatal("follower traversed layout on open")
+	}
+	off := uint64(len(data) - 22)
+	for range 2 {
+		run, err := s.RunAtContext(ctx, off, 22)
+		if err != nil || run.End() != s.Size() || run.Kind() != sparse.Data {
+			t.Fatalf("%v %v", run, err)
+		}
+	}
+	if p.calls.Load() != 1 {
+		t.Fatal("missed cached tail")
+	}
+	if err := store.PublishLocal(r.ID, r.Owner, "file:///fixture"); err != nil {
+		t.Fatal(err)
+	}
+	close(backend.changed)
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.RunAtContext(ctx, 0, 33)
+	if err != nil || run.End() != 33 || p.calls.Load() != 1 {
+		t.Fatalf("local lookup: %v %v", run, err)
+	}
 }

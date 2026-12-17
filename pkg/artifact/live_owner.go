@@ -10,6 +10,8 @@ import (
 	"errors"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
@@ -638,6 +640,10 @@ type liveReader struct {
 	fetch.Stream
 	once    sync.Once
 	release func()
+}
+
+func (r *liveReader) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, r.Stream, off, limit)
 }
 
 func (r *liveReader) Close() error {

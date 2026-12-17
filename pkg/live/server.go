@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"golang.org/x/net/http2"
 )
 
@@ -90,19 +91,27 @@ type serverResponse struct {
 	written func()
 }
 
+type serverRead struct {
+	demand   chan struct{}
+	cancel   context.CancelFunc
+	priority atomic.Uint32
+}
+
 type serverStream struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	artifact    *Artifact
-	queue       *workQueue
-	out         chan serverResponse
-	failed      chan error
-	priority    atomic.Uint32
-	layoutOwner byte
-	mu          sync.Mutex
-	reads       map[uint64]context.CancelFunc
-	lastID      uint64
-	wg          sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	artifact     *Artifact
+	queue        *workQueue
+	out          chan serverResponse
+	failed       chan error
+	priority     atomic.Uint32
+	layoutOwner  byte
+	layoutDemand chan struct{}
+	ranged       bool
+	mu           sync.Mutex
+	reads        map[uint64]*serverRead
+	lastID       uint64
+	wg           sync.WaitGroup
 }
 
 func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.Request) {
@@ -143,8 +152,11 @@ func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	stream := &serverStream{ctx: ctx, cancel: cancel, artifact: artifact, queue: queue, out: make(chan serverResponse, MaxPending+2), failed: make(chan error, 1), reads: map[uint64]context.CancelFunc{}}
+	stream := &serverStream{ctx: ctx, cancel: cancel, artifact: artifact, queue: queue, out: make(chan serverResponse, MaxPending+2), failed: make(chan error, 1), reads: map[uint64]*serverRead{}}
 	stream.priority.Store(uint32(registration.Priority))
+	if registration.Priority != 0 {
+		stream.layoutDemand = make(chan struct{})
+	}
 	defer func() {
 		cancel()
 		_ = r.Body.Close()
@@ -153,6 +165,10 @@ func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.
 		go func() { stream.wg.Wait(); _ = artifact.Close() }()
 	}()
 	w.Header().Set("Content-Type", "application/octet-stream")
+	if h := r.Header.Values(layoutHeader); len(h) == 1 && h[0] == rangeLayout && carrier.DiskRole(artifact.Metadata.Role) {
+		stream.ranged = true
+		w.Header().Set(layoutHeader, rangeLayout)
+	}
 	w.WriteHeader(http.StatusOK)
 	meta, err := jsonFrame(MetaOp, 0, artifact.Metadata)
 	if err != nil || WriteFrame(w, meta) != nil {
@@ -161,7 +177,7 @@ func (s *Server) serveArtifact(queue *workQueue, w http.ResponseWriter, r *http.
 	if err = http.NewResponseController(w).Flush(); err != nil {
 		return
 	}
-	if !registration.HaveLayout && artifact.Metadata.Size != 0 {
+	if !stream.ranged && !registration.HaveLayout && artifact.Metadata.Size != 0 {
 		stream.wg.Add(1)
 		go func() { defer stream.wg.Done(); stream.sendLayout() }()
 	}
@@ -212,25 +228,15 @@ func (s *serverStream) sendLayout() {
 	for offset < s.artifact.Metadata.Size {
 		start := offset
 		work := &work{ctx: s.ctx, owner: &s.layoutOwner, promotion: &s.priority, bytes: 9*MaxRuns + 10, run: func() Frame {
-			b := make([]byte, 10, 10+MaxRuns*9)
-			binary.BigEndian.PutUint64(b[:8], start)
-			var count uint16
-			for count < MaxRuns && offset < s.artifact.Metadata.Size {
-				run, err := carrier.RunAtContext(s.ctx, s.artifact.Source, offset, s.artifact.Metadata.Size-offset)
-				if s.ctx.Err() != nil {
-					return errorFrame(0, "CANCELLED")
-				}
-				if err != nil || run == nil || run.Offset() != offset || run.End() <= offset || run.End() > s.artifact.Metadata.Size || run.Kind() > sparse.Data {
-					return errorFrame(0, "INTEGRITY")
-				}
-				var encoded [9]byte
-				encoded[0] = byte(run.Kind())
-				binary.BigEndian.PutUint64(encoded[1:], run.End()-offset)
-				b = append(b, encoded[:]...)
-				offset = run.End()
-				count++
+			ctx := s.ctx
+			if s.priority.Load() != 0 {
+				ctx = livepriority.Background(ctx, s.layoutDemand)
 			}
-			binary.BigEndian.PutUint16(b[8:10], count)
+			b, next, err := carrier.EncodeRuns(ctx, s.artifact.Source, start, s.artifact.Metadata.Size, MaxRuns, 0)
+			if err != nil {
+				return errorFrame(0, "INTEGRITY")
+			}
+			offset = next
 			return Frame{Op: RunsOp, Payload: b}
 		}}
 		frame := <-s.queue.submit(work)
@@ -248,14 +254,42 @@ func (s *serverStream) receive(body io.Reader) error {
 		}
 		switch f.Op {
 		case PromoteOp:
-			if f.ID != 0 || len(f.Payload) != 0 {
+			if len(f.Payload) != 0 || f.ID > s.lastID || f.ID != 0 && !s.ranged {
 				return ErrProtocol
 			}
-			s.priority.Store(0)
-			s.queue.promote(&s.layoutOwner)
-		case ReadOp:
+			if f.ID != 0 {
+				s.mu.Lock()
+				op := s.reads[f.ID]
+				s.mu.Unlock()
+				if op != nil && op.priority.Swap(0) != 0 {
+					if op.demand != nil {
+						close(op.demand)
+					}
+					s.queue.promote(&op.priority)
+				}
+				continue
+			}
+			if s.priority.Swap(0) != 0 {
+				if s.layoutDemand != nil {
+					close(s.layoutDemand)
+				}
+				s.queue.promote(&s.layoutOwner)
+			}
+		case ReadOp, getRunsOp:
+			mode := dataOnly
+			if f.Op == getRunsOp {
+				if !s.ranged {
+					return ErrProtocol
+				}
+				mode = runsOnly
+				if len(f.Payload) == 14 && f.Payload[13] == 1 {
+					mode = runsOrData
+					f.Payload = f.Payload[:13]
+				}
+				f.Op = ReadOp
+			}
 			r, err := parseRead(f)
-			if err != nil || f.ID <= s.lastID {
+			if err != nil || f.ID <= s.lastID || mode == runsOrData && r.priority != 0 {
 				return ErrProtocol
 			}
 			s.lastID = f.ID
@@ -269,19 +303,24 @@ func (s *serverStream) receive(body io.Reader) error {
 				continue
 			}
 			ctx, cancel := context.WithCancel(s.ctx)
-			s.reads[f.ID] = cancel
+			op := &serverRead{cancel: cancel}
+			if s.ranged && r.priority != 0 {
+				op.demand = make(chan struct{})
+			}
+			op.priority.Store(uint32(r.priority))
+			s.reads[f.ID] = op
 			s.mu.Unlock()
 			s.wg.Add(1)
-			go func() { defer s.wg.Done(); s.read(ctx, f.ID, r) }()
+			go func() { defer s.wg.Done(); s.read(ctx, f.ID, r, mode, op) }()
 		case CancelOp:
 			if f.ID == 0 || len(f.Payload) != 0 {
 				return ErrProtocol
 			}
 			s.mu.Lock()
-			cancel := s.reads[f.ID]
+			op := s.reads[f.ID]
 			s.mu.Unlock()
-			if cancel != nil {
-				cancel()
+			if op != nil {
+				op.cancel()
 			}
 		case ReleaseOp:
 			if f.ID != 0 || len(f.Payload) != 1 || f.Payload[0] > 1 {
@@ -306,41 +345,87 @@ func (s *serverStream) receive(body io.Reader) error {
 	}
 }
 
-func (s *serverStream) read(ctx context.Context, id uint64, r readRequest) {
-	w := &work{ctx: ctx, owner: s, priority: r.priority, bytes: uint64(r.length), run: func() Frame {
-		if r.length == 0 || r.length > MaxRead || r.offset >= s.artifact.Metadata.Size || uint64(r.length) > s.artifact.Metadata.Size-r.offset {
+func (s *serverStream) read(ctx context.Context, id uint64, r readRequest, mode requestMode, op *serverRead) {
+	budget, limit := uint64(r.length), uint32(MaxRead)
+	if mode == runsOnly {
+		budget, limit = layoutBudget, layoutWindow
+	} else if mode == runsOrData {
+		budget = max(budget, layoutBudget)
+	}
+	w := &work{ctx: ctx, owner: s, promotion: &op.priority, bytes: budget, run: func() Frame {
+		// Recheck after dequeue so a promoted lookup also runs at the
+		// correct priority on a cascading upstream.
+		requestCtx := ctx
+		if op.priority.Load() != 0 {
+			requestCtx = livepriority.Background(ctx, op.demand)
+		}
+		if r.length == 0 || r.length > limit || r.offset >= s.artifact.Metadata.Size || uint64(r.length) > s.artifact.Metadata.Size-r.offset {
 			return errorFrame(id, "RANGE")
 		}
-		run, err := carrier.RunAtContext(ctx, s.artifact.Source, r.offset, uint64(r.length))
-		if ctx.Err() != nil {
-			return errorFrame(id, "CANCELLED")
+		end := r.offset + uint64(r.length)
+		if mode == runsOnly {
+			b, _, err := carrier.EncodeRuns(requestCtx, s.artifact.Source, r.offset, end, MaxRuns, 0)
+			if ctx.Err() != nil {
+				return errorFrame(id, "CANCELLED")
+			}
+			if errors.Is(err, carrier.ErrLayout) || errors.Is(err, ErrProtocol) {
+				return errorFrame(0, "INTEGRITY")
+			}
+			if err != nil {
+				return errorFrame(id, "IO")
+			}
+			return Frame{Op: RunsOp, ID: id, Payload: b}
 		}
-		if err != nil || run == nil {
-			return errorFrame(id, "IO")
-		}
-		if run.Offset() != r.offset || run.End() != r.offset+uint64(r.length) || run.Kind() != sparse.Data {
-			return errorFrame(id, "RANGE")
-		}
+		// An already advertised Data interval may span multiple physical runs
+		// after localization. Never read through a Hole or an explicit Zero.
 		data := make([]byte, 8+int(r.length))
 		binary.BigEndian.PutUint64(data[:8], r.offset)
-		n, err := run.ReadAt(ctx, data[8:], 0)
-		if ctx.Err() != nil {
-			return errorFrame(id, "CANCELLED")
-		}
-		if err != nil || n != int(r.length) {
-			return errorFrame(id, "IO")
+		for off := r.offset; off < end; {
+			run, err := carrier.RunAtContext(requestCtx, s.artifact.Source, off, end-off)
+			if ctx.Err() != nil {
+				return errorFrame(id, "CANCELLED")
+			}
+			if err != nil || run == nil {
+				return errorFrame(id, "IO")
+			}
+			if run.Offset() != off || run.End() <= off || run.End() > end || run.Kind() > sparse.Data {
+				return errorFrame(0, "INTEGRITY")
+			}
+			if mode == runsOrData && (run.Kind() != sparse.Data || run.End() != end) {
+				// A short or non-Data run is a normal layout reply. Never
+				// interpret an IO or validation error as a sparse result.
+				b := binary.BigEndian.AppendUint64(nil, off)
+				b = binary.BigEndian.AppendUint16(b, 1)
+				b = append(b, byte(run.Kind()))
+				b = binary.BigEndian.AppendUint64(b, run.End()-off)
+				return Frame{Op: RunsOp, ID: id, Payload: b}
+			}
+			if run.Kind() != sparse.Data {
+				return errorFrame(id, "RANGE")
+			}
+			b := data[8+off-r.offset : 8+run.End()-r.offset]
+			n, err := run.ReadAt(requestCtx, b, 0)
+			if ctx.Err() != nil {
+				return errorFrame(id, "CANCELLED")
+			}
+			if err != nil || n != len(b) {
+				return errorFrame(id, "IO")
+			}
+			off = run.End()
 		}
 		return Frame{Op: DataOp, ID: id, Payload: data}
 	}}
 	f := <-s.queue.submit(w)
-	f.ID = id
+	if f.ID == 0 && ctx.Err() != nil {
+		f = errorFrame(id, "CANCELLED")
+	}
 	s.send(f, func() {
 		s.mu.Lock()
-		cancel := s.reads[id]
+		op := s.reads[id]
 		delete(s.reads, id)
 		s.mu.Unlock()
-		if cancel != nil {
-			cancel()
+		if op != nil {
+			op.cancel()
 		}
 	})
 }

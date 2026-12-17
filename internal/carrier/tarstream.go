@@ -55,7 +55,11 @@ func (v *frozen) prepare(ctx context.Context, name string, src sparse.Source) (*
 		}
 		src = ready // Reuse the payload, even when the requested name changes.
 	}
-	p, err := tarstream.Prepare(ctx, name, src, 0)
+	// Measurement is synchronous. Never store an operation context in
+	// ready: a pin can be prepared once and written by many publishers.
+	request := &layoutRequest{Source: src, ctx: ctx}
+	p, err := tarstream.Prepare(ctx, name, request.view(), 0)
+	request.ctx = nil
 	if err == nil {
 		v.ready.Store(p)
 	}
@@ -109,6 +113,9 @@ type zipView struct {
 	payload sparse.Source
 }
 
+// The ZIP tail is immutable and needs no borrow of the payload.
+func (a *zipView) AllReadInputs(check InputCheck) bool { return check(a.payload) }
+
 func (a *zipView) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -161,14 +168,54 @@ type Section struct {
 	TarStreamProvider
 }
 
-// Adapt only the local copy used by tailzip for clipping, run validation
-// and offset translation. The returned run still belongs to the producer.
+// WithLayoutContext adapts context-free RunAt calls inside a synchronous
+// encoder. Select provenance and native providers before binding this view.
+func WithLayoutContext(ctx context.Context, src sparse.Source) sparse.Source {
+	return (&layoutRequest{Source: src, ctx: ctx}).view()
+}
+
+// PrepareForWrite binds the layout for this write only. Reuse the verified
+// identity, including its payload boundary, without remeasuring the data.
+func PrepareForWrite(ctx context.Context, name string, src sparse.Source) (*tarstream.Prepared, error) {
+	p, err := Prepare(ctx, name, src)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := src.(contextLayout); !ok {
+		return p, nil
+	}
+	return tarstream.Prepare(ctx, name, declaredLayout{WithLayoutContext(ctx, src), p}, 0)
+}
+
+type declaredLayout struct {
+	sparse.Source
+	tarstream.IdentityProvider
+}
+
 type layoutRequest struct {
 	sparse.Source
 	ctx context.Context
 }
 
+func (r *layoutRequest) view() sparse.Source {
+	switch r.Source.(type) {
+	case contextLayout, tailzip.Section:
+		if id, ok := r.Source.(tarstream.IdentityProvider); ok {
+			return declaredLayout{r, id}
+		}
+		return r
+	default:
+		return r.Source
+	}
+}
+
 func (r layoutRequest) RunAt(off, limit uint64) (sparse.Run, error) {
+	if r.ctx == nil {
+		return r.Source.RunAt(off, limit)
+	}
+	if section, ok := r.Source.(tailzip.Section); ok {
+		return sectionRunAt(r.ctx, section, off, limit)
+	}
 	return RunAtContext(r.ctx, r.Source, off, limit)
 }
 
@@ -178,6 +225,8 @@ func sectionRunAt(ctx context.Context, view tailzip.Section, off, limit uint64) 
 	}
 	return view.RunAt(off, limit)
 }
+
+func (s Section) AllReadInputs(check InputCheck) bool { return check(s.Source) }
 
 func (s Section) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
 	return sectionRunAt(ctx, s.Section, off, limit)

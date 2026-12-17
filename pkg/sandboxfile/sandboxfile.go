@@ -641,9 +641,18 @@ type prefetchedSource struct {
 	runs   []prefetchedSourceRun
 }
 
+func (s *prefetchedSource) AllReadInputs(check carrier.InputCheck) bool { return check(s.inner) }
+
 func (s *prefetchedSource) Size() uint64 { return s.inner.Size() }
 
 func (s *prefetchedSource) RunAt(offset, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), offset, limit)
+}
+
+func (s *prefetchedSource) RunAtContext(ctx context.Context, offset, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if offset >= s.Size() {
 		return nil, io.EOF
 	}
@@ -651,7 +660,7 @@ func (s *prefetchedSource) RunAt(offset, limit uint64) (sparse.Run, error) {
 		return nil, errors.New("sandbox prefetched source RunAt limit is zero")
 	}
 	if offset >= uint64(len(s.prefix)) {
-		return s.inner.RunAt(offset, limit)
+		return carrier.RunAtContext(ctx, s.inner, offset, limit)
 	}
 	bound := offset + limit
 	if bound < offset || bound > uint64(len(s.prefix)) {
@@ -734,7 +743,7 @@ func prepareEROFSBuildPayload(ctx context.Context, source sparse.Source) (sparse
 		var run sparse.Run
 		err := readretry.Do(ctx, func() error {
 			var err error
-			run, err = source.RunAt(offset, prefixSize-offset)
+			run, err = carrier.RunAtContext(ctx, source, offset, prefixSize-offset)
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return readerr.Mark(err, false)
 			}
@@ -854,6 +863,12 @@ func (s *sectionStream) Close() error { return s.owner.Close() }
 type appendedStream struct {
 	sparse.Source
 	owner *streamOwner
+}
+
+func (s *appendedStream) AllReadInputs(check carrier.InputCheck) bool { return check(s.Source) }
+
+func (s *appendedStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
 }
 
 func (s *appendedStream) Close() error { return s.owner.Close() }

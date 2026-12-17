@@ -14,6 +14,7 @@ import (
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -147,7 +148,10 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 	tarDisk := location && p.live == nil && p.outputFormat("") == "local"
 	diskContent := func(view *diffstore.View) sparse.Source {
 		if p.live != nil {
-			return view
+			// A rewrite can layer this payload over a Live parent. Scope
+			// any serialization to the pinned upper before building E.
+			identity := liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, view)
+			return &liveFrozenSource{Source: view, identity: identity}
 		}
 		if !tarDisk {
 			return checkpointExportView{view, ctx}
@@ -162,7 +166,6 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			continue
 		}
 		var raw string
-		identity := liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, pins.Disks[disk.Name])
 		if disk.PureBlock && len(disk.BaseFromRefs) == config.MaxPortableLayerRefs {
 			var top fetch.Stream = pins.Disks[disk.Name]
 			if p.live == nil {
@@ -175,15 +178,13 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 			closes = append(closes, view.Close)
 			var source sparse.Source = view
 			if p.live != nil {
+				identity := liveDiffIdentity(root.Checkpoint.Generation, root.Checkpoint.CheckpointID, pins.Disks[disk.Name])
 				source = &liveFrozenSource{Source: view, identity: identity}
 			}
 			raw, err = p.registerFrozenSource(ctx, RoleOverlay, source)
 			graph.Boot.Disks[i].PortableRootConfig = config.PortableRootConfig{}
 		} else {
 			source := diskContent(pins.Disks[disk.Name])
-			if p.live != nil {
-				source = &liveFrozenSource{Source: source, identity: identity}
-			}
 			raw, err = p.registerFrozenSource(ctx, RoleOverlay, source)
 		}
 		if err != nil {
@@ -216,7 +217,15 @@ func (p *Publisher) materializeCheckpointRoot(ctx context.Context, scope publish
 // A checkpoint on a maximum-depth pure block graph must materialize the
 // complete view. The checkpoint owner retains the pinned top stream.
 func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, disk config.PortableDiskConfig, top fetch.Stream) (_ fetch.Stream, retErr error) {
-	streams := []fetch.Stream{borrowSource(top)}
+	// The pin owns the upper. In a Live plan, protect this input alone
+	// so a lookup on an inherited range cannot gate unrelated local I/O.
+	var upper fetch.Stream
+	if p.live != nil {
+		upper = &liveFrozenSource{Source: top}
+	} else {
+		upper = borrowSource(top)
+	}
+	streams := []fetch.Stream{upper}
 	defer func() {
 		if retErr != nil {
 			for _, stream := range streams[1:] {
@@ -234,7 +243,7 @@ func (p *Publisher) checkpointFullDisk(ctx context.Context, scope publishScope, 
 			return nil, errors.New("checkpoint immutable layer exceeds writable capacity")
 		}
 	}
-	return publicationLayers(streams, p.live != nil), nil
+	return carrier.Layered(streams...), nil
 }
 
 func (p *Publisher) keepPortable(ctx context.Context, raw string, scope publishScope) (string, bool, error) {

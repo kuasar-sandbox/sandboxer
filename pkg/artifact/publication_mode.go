@@ -105,7 +105,7 @@ func (p *Publisher) put(ctx context.Context, role LogicalRole, source sparse.Sou
 		if err != nil {
 			return "", err
 		}
-		prepared, err := carrier.Prepare(ctx, name, source)
+		prepared, err := carrier.PrepareForWrite(ctx, name, source)
 		if err != nil {
 			return "", err
 		}

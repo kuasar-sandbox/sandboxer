@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
@@ -23,6 +24,7 @@ const Version = 1
 const MaxJSON = 64 << 10
 const MaxRead = live.MaxRead
 const MaxPending = live.MaxPending
+const maxLiveLayout = 4 << 20
 const maxLayout = 10 + 9*live.MaxRuns
 
 // Disk OPEN uses one presence bit per logical page. Only mapped ranges
@@ -62,6 +64,7 @@ func (m Metadata) Validate() error {
 }
 
 type message struct {
+	Background bool      `json:"background,omitempty"`
 	Version    int       `json:"version,omitempty"`
 	Type       string    `json:"type"`
 	ArtifactID string    `json:"artifact_id,omitempty"`
@@ -170,7 +173,7 @@ func readHeader(r io.Reader) (message, error) {
 	allowed := map[string]bool{"type": true}
 	var required []string
 	switch m.Type {
-	case "open", "open-disk", "delete", "save-status":
+	case "open", "open-live", "open-disk", "delete", "save-status":
 		required = []string{"version", "artifact_id"}
 		if m.Version != Version || m.ArtifactID == "" {
 			return m, ErrProtocol
@@ -180,9 +183,19 @@ func readHeader(r io.Reader) (message, error) {
 		if m.ID == nil || m.Offset == nil || *m.Offset%diskPageSize != 0 || m.Length == 0 || m.Length%diskPageSize != 0 || m.Length > diskPageSize*diskWindowPages {
 			return m, ErrProtocol
 		}
-	case "read":
+	case "cancel", "promote":
+		required = []string{"id"}
+		if m.ID == nil || *m.ID == 0 {
+			return m, ErrProtocol
+		}
+	case "read", "get-runs":
+		allowed["background"] = true
+		maxLength := uint32(MaxRead)
+		if m.Type == "get-runs" {
+			maxLength = maxLiveLayout
+		}
 		required = []string{"id", "offset", "length"}
-		if m.ID == nil || m.Offset == nil || m.Length == 0 || m.Length > MaxRead {
+		if m.ID == nil || m.Offset == nil || m.Length == 0 || m.Length > maxLength {
 			return m, ErrProtocol
 		}
 	case "source":
@@ -285,39 +298,15 @@ func encodeLayouts(ctx context.Context, source sparse.Source, emit func([]byte) 
 // run, limit lookahead to twice its length. This bounds total index work
 // instead of repeatedly traversing the entire remaining fragmented range.
 func encodeLayoutRange(ctx context.Context, source sparse.Source, start, end uint64, disk bool) ([]byte, uint64, error) {
-	b := make([]byte, 10, maxLayout)
-	binary.BigEndian.PutUint64(b[:8], start)
-	runAt := source.RunAt
-	if stream, ok := source.(interface {
-		RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
-	}); ok {
-		runAt = func(off, limit uint64) (sparse.Run, error) { return stream.RunAtContext(ctx, off, limit) }
+	var alignment uint64
+	if disk {
+		alignment = diskPageSize
 	}
-	count := 0
-	limit := end - start
-	for count < live.MaxRuns && start < end {
-		if err := ctx.Err(); err != nil {
-			return nil, start, err
-		}
-		r, err := runAt(start, limit)
-		if err != nil {
-			return nil, start, err
-		}
-		if r == nil || r.Offset() != start || r.End() <= start || r.End()-start > limit || r.Kind() > sparse.Data || disk && r.End()%diskPageSize != 0 {
-			return nil, start, ErrProtocol
-		}
-		length := r.End() - start
-		b = append(b, byte(r.Kind()))
-		b = binary.BigEndian.AppendUint64(b, length)
-		count++
-		start = r.End()
-		limit = end - start
-		if disk {
-			limit = min(limit, 2*length)
-		}
+	b, next, err := carrier.EncodeRuns(ctx, source, start, end, live.MaxRuns, alignment)
+	if errors.Is(err, carrier.ErrLayout) {
+		err = ErrProtocol
 	}
-	binary.BigEndian.PutUint16(b[8:10], uint16(count))
-	return b, start, nil
+	return b, next, err
 }
 
 func errorCode(err error) string {

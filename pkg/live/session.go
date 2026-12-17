@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
 	"golang.org/x/net/http2"
 )
 
@@ -120,6 +123,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 		source = &Source{session: s, ref: ref}
 		if known != nil && known.verified && known.ref == ref {
 			source.metadata, source.layout, source.verified = known.metadata, known.layout, true
+			source.ranges = known.ranges
 		}
 		s.sources[ref] = source
 	}
@@ -136,7 +140,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 	if background {
 		priority = 1
 	}
-	reg, err := s.acquire(ctx, source, priority)
+	reg, err := s.acquire(ctx, source, priority, nil)
 	if err != nil {
 		_ = source.Close()
 		return nil, err
@@ -148,8 +152,32 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 // acquire borrows a registration for an operation. New registrations may yield
 // an idle S stream even while its logical Source stays open, permitting E to
 // open on peers whose maximum concurrent stream setting is one.
-func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (*registration, error) {
+func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, promote <-chan struct{}) (*registration, error) {
 	refusedRetry := false
+	// Reconnecting a follower may have to repeat OPEN before its READ or
+	// GET_RUNS exists. The downstream request can still be promoted then.
+	metadata := priority != 0 && promote == nil
+	if metadata {
+		promote = livepriority.Demand(ctx)
+	}
+	// A busy registration remains usable until it drains. A competitor
+	// withdraws its own request when canceled, promoted or admitted.
+	var waiting *registration
+	var level uint8
+	withdraw := func() { // s.mu held
+		if waiting != nil {
+			waiting.contenders[level]--
+			waiting = nil
+			s.signal()
+		}
+	}
+	defer func() {
+		if waiting != nil {
+			s.mu.Lock()
+			withdraw()
+			s.mu.Unlock()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -164,10 +192,26 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			s.mu.Unlock()
 			return nil, err
 		}
+		// A foreground waiter can join before we have a stream or a
+		// request ID. Recheck under the same lock used by markDemand.
+		if metadata && s.demandRefs[source.ref] {
+			priority, promote = 0, nil
+		}
+		select {
+		case <-promote:
+			priority, promote = 0, nil
+		default:
+		}
+		if waiting != nil && (waiting.closing || !s.streams[waiting] || priority != level || source.reg != nil) {
+			withdraw()
+		}
 		if r := source.reg; r != nil && !r.closing && priority == 0 {
 			r.promote()
 		}
-		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield {
+		// Give an actual waiter a chance to acquire a slot under sustained
+		// traffic, but never stall demand for a background OPEN.
+		if r := source.reg; r != nil && !r.closing && !r.opening && !r.yield &&
+			r.contenders[0] == 0 && (priority == 0 || r.contenders[1] == 0) {
 			r.busy++
 			s.mu.Unlock()
 			return r, nil
@@ -185,6 +229,7 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			limit--
 		}
 		if source.reg == nil && len(s.streams) < limit {
+			withdraw()
 			r := newRegistration(s, source, priority)
 			r.opening = true
 			s.streams[r] = true
@@ -196,6 +241,9 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-promote:
+				priority, promote = 0, nil
+				continue
 			case <-r.opened:
 			}
 			s.mu.Lock()
@@ -216,9 +264,9 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			continue
 		}
 		var candidate *registration
-		if source.reg == nil || source.reg.yield {
+		if source.reg == nil {
 			for r := range s.streams {
-				if r.closing || r.opening {
+				if r.closing || r.opening || waiting != nil && r.busy != 0 {
 					continue
 				}
 				if candidate == nil || r.busy == 0 && candidate.busy != 0 || r.priority == 1 && candidate.priority == 0 && r.busy == candidate.busy {
@@ -226,10 +274,13 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 				}
 			}
 			if candidate != nil {
-				candidate.yield = true
 				if candidate.busy == 0 {
+					withdraw()
 					candidate.closing = true
 					go candidate.release(1)
+				} else {
+					waiting, level = candidate, priority
+					waiting.contenders[level]++
 				}
 			}
 		}
@@ -240,6 +291,8 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8) (
 			return nil, ctx.Err()
 		case <-s.ctx.Done():
 			return nil, ErrNewConnection
+		case <-promote:
+			priority, promote = 0, nil
 		case <-changed:
 		}
 	}
@@ -262,7 +315,7 @@ func (s *Session) openRegistration(r *registration) {
 func (s *Session) unborrow(r *registration) {
 	s.mu.Lock()
 	r.busy--
-	if r.busy == 0 && r.yield && !r.closing {
+	if r.busy == 0 && !r.closing && (r.yield || r.contenders != [2]int{}) {
 		r.closing = true
 		reason := byte(1)
 		if r.completed {
@@ -278,6 +331,7 @@ type readKey struct {
 	source *Source
 	offset uint64
 	length uint32
+	mode   requestMode
 }
 
 type readCall struct {
@@ -286,28 +340,44 @@ type readCall struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	done     chan struct{}
-	waiters  int // session.mu
+	waiters  int           // session.mu
+	promote  chan struct{} // closed once when foreground joins a background operation
 	data     []byte
 	err      error
 }
 
 func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset uint64, priority uint8) error {
-	key := readKey{source, offset, uint32(len(dst))}
+	data, err := s.request(ctx, readKey{source: source, offset: offset, length: uint32(len(dst))}, priority)
+	copy(dst, data)
+	return err
+}
+
+func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]byte, error) {
 	s.mu.Lock()
-	if priority == 0 {
-		s.demandReaders++
-		s.signal()
-	}
 	call := s.calls[key]
 	if call == nil {
 		life, cancel := context.WithCancel(s.ctx)
 		call = &readCall{key: key, ctx: life, cancel: cancel, done: make(chan struct{})}
+		if priority == 1 {
+			call.promote = make(chan struct{})
+		}
 		call.priority.Store(uint32(priority))
 		s.calls[key] = call
 		go s.perform(call)
-	} else if priority == 0 {
-		call.priority.Store(0)
+	}
+	markDemand := func() {
+		priority = 0
+		s.demandReaders++
+		if call.priority.Swap(0) != 0 && call.promote != nil {
+			close(call.promote)
+		}
 		s.signal()
+	}
+	var demand <-chan struct{}
+	if priority == 0 {
+		markDemand()
+	} else {
+		demand = livepriority.Demand(ctx)
 	}
 	call.waiters++
 	s.mu.Unlock()
@@ -328,15 +398,21 @@ func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset u
 		}
 		s.mu.Unlock()
 	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-call.done:
-		if call.err != nil {
-			return call.err
+	for {
+		select {
+		case <-demand:
+			demand = nil
+			s.mu.Lock()
+			markDemand()
+			s.mu.Unlock()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return call.data, nil
 		}
-		copy(dst, call.data)
-		return nil
 	}
 }
 
@@ -394,6 +470,29 @@ func (s *Session) perform(call *readCall) {
 		s.signal()
 		s.mu.Unlock()
 	}()
+	if call.key.mode != dataOnly {
+		budget := layoutBudget
+		if call.key.mode == runsOrData {
+			budget = max(budget, int(call.key.length))
+		}
+		_, release, err := s.reserve(call, budget)
+		if err != nil {
+			call.err = err
+			return
+		}
+		defer release()
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()), call.promote)
+		if err != nil {
+			call.err = err
+			return
+		}
+		defer s.unborrow(r)
+		// A legacy registration may have supplied the entire layout on reopen.
+		if r.ranged {
+			call.data, call.err = r.request(call.ctx, readRequest{call.key.offset, call.key.length, uint8(call.priority.Load())}, call.key.mode, call.promote)
+		}
+		return
+	}
 	for offset := 0; offset < int(call.key.length); {
 		count, release, err := s.reserve(call, int(call.key.length)-offset)
 		if err != nil {
@@ -403,7 +502,7 @@ func (s *Session) perform(call *readCall) {
 		if call.data == nil {
 			call.data = make([]byte, call.key.length)
 		}
-		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()))
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()), call.promote)
 		if err != nil {
 			release()
 			call.err = err
@@ -412,7 +511,18 @@ func (s *Session) perform(call *readCall) {
 		priority := uint8(call.priority.Load())
 		// A foreground request may have arrived while this registration waited.
 		count = min(count, s.chunkSize(priority))
-		data, err := r.read(call.ctx, readRequest{offset: call.key.offset + uint64(offset), length: uint32(count), priority: priority})
+		start := call.key.offset + uint64(offset)
+		if len(r.legacy) > 0 {
+			i := sort.Search(len(r.legacy), func(i int) bool { return r.legacy[i].end > start })
+			if i == len(r.legacy) || r.legacy[i].start > start || r.legacy[i].kind != sparse.Data {
+				s.unborrow(r)
+				release()
+				call.err = ErrProtocol
+				return
+			}
+			count = int(min(uint64(count), r.legacy[i].end-start))
+		}
+		data, err := r.request(call.ctx, readRequest{offset: start, length: uint32(count), priority: priority}, dataOnly, call.promote)
 		s.unborrow(r)
 		release()
 		if err != nil {
@@ -427,13 +537,11 @@ func (s *Session) perform(call *readCall) {
 // Background marks reads made by a normal sequential capture sink. It does not
 // change the source's identity or lower the priority of concurrent Guest reads.
 func Background(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundKey{}, true)
+	return livepriority.Background(ctx, nil)
 }
 
-type backgroundKey struct{}
-
 func readPriority(ctx context.Context) uint8 {
-	if v, _ := ctx.Value(backgroundKey{}).(bool); v {
+	if livepriority.IsBackground(ctx) {
 		return 1
 	}
 	return 0

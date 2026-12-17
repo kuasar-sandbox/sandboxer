@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/livepriority"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
@@ -96,8 +99,9 @@ func (s *Service) serve(conn *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	liveOpen := m.Type == "open-live"
 	disk := m.Type == "open-disk"
-	if !disk && m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
+	if !liveOpen && !disk && m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
@@ -147,7 +151,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		return
 	}
 	defer guard.Close()
-	if disk && r.Origin.Kind != "disk" {
+	if disk && r.Origin.Kind != "disk" || liveOpen && r.Origin.Kind != "live" {
 		_ = writeFrame(conn, message{Type: "error", Code: "CONFLICT"}, nil)
 		return
 	}
@@ -196,6 +200,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
+	lazy := liveOpen && carrier.DiskRole(metadata.Role)
 	var presence []byte
 	if disk {
 		presence, err = diskPresence(ctx, source)
@@ -220,8 +225,10 @@ func (s *Service) serve(conn *net.UnixConn) {
 			}
 			start += uint64(len(b))
 		}
-	} else if err = encodeLayouts(ctx, source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
-		return
+	} else if !lazy {
+		if err = encodeLayouts(live.Background(ctx), source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
+			return
+		}
 	}
 	// Send the entire initial bitmap or layout before any change notification.
 	var workers sync.WaitGroup
@@ -244,7 +251,11 @@ func (s *Service) serve(conn *net.UnixConn) {
 	}()
 	defer func() { cancel(); workers.Wait() }()
 	var requestsMu sync.Mutex
-	requests := map[uint64]bool{}
+	type pending struct {
+		stop   context.CancelFunc
+		demand chan struct{}
+	}
+	requests := map[uint64]*pending{}
 	var lastID uint64
 	for {
 		var m message
@@ -253,8 +264,21 @@ func (s *Service) serve(conn *net.UnixConn) {
 		case <-ctx.Done():
 			return
 		}
-		query := disk && m.Type == "get-layout"
-		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil {
+		if lazy && (m.Type == "cancel" || m.Type == "promote") && *m.ID <= lastID {
+			requestsMu.Lock()
+			if p := requests[*m.ID]; p != nil {
+				if m.Type == "cancel" {
+					p.stop()
+				} else if p.demand != nil {
+					close(p.demand)
+					p.demand = nil
+				}
+			}
+			requestsMu.Unlock()
+			continue
+		}
+		query := disk && m.Type == "get-layout" || lazy && m.Type == "get-runs"
+		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil || m.Background && !lazy {
 			_ = send(message{Type: "error", Code: "PROTOCOL"}, nil)
 			return
 		}
@@ -262,26 +286,31 @@ func (s *Service) serve(conn *net.UnixConn) {
 		requestsMu.Lock()
 		invalid := id <= lastID || len(requests) >= MaxPending
 		outOfRange := off >= source.Size() || uint64(length) > source.Size()-off
-		if !invalid {
-			lastID = id
-			if !outOfRange {
-				requests[id] = true
-			}
-		}
-		requestsMu.Unlock()
 		if invalid {
+			requestsMu.Unlock()
 			_ = send(message{Type: "error", ID: &id, Code: "PROTOCOL"}, nil)
 			return
 		}
+		lastID = id
 		if outOfRange {
+			requestsMu.Unlock()
 			if err := send(message{Type: "error", ID: &id, Code: "RANGE"}, nil); err != nil {
 				return
 			}
 			continue
 		}
+		request, stop := context.WithCancel(ctx)
+		p := &pending{stop: stop}
+		if m.Background {
+			p.demand = make(chan struct{})
+			request = livepriority.Background(request, p.demand)
+		}
+		requests[id] = p
+		requestsMu.Unlock()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer stop()
 			var body []byte
 			var err error
 			reply := "data"
@@ -289,14 +318,20 @@ func (s *Service) serve(conn *net.UnixConn) {
 				reply = "disk-layout"
 				end := off + uint64(length)
 				var next uint64
-				body, next, err = encodeLayoutRange(ctx, source, off, end, true)
-				if err == nil && next != end {
+				if lazy {
+					// Return only the first run. Walking the tail could trigger
+					// more foreground GET_RUNS calls than the follower asked for.
+					body, next, err = carrier.EncodeRuns(request, source, off, end, 1, 0)
+				} else {
+					body, next, err = encodeLayoutRange(request, source, off, end, true)
+				}
+				if err == nil && disk && next != end {
 					err = ErrProtocol
 				}
 			} else {
 				body = make([]byte, length)
 				var n int
-				n, err = source.ReadAt(ctx, body, off)
+				n, err = source.ReadAt(request, body, off)
 				if err == nil && n != len(body) {
 					err = io.ErrUnexpectedEOF
 				}

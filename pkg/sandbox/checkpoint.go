@@ -15,6 +15,7 @@ import (
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -153,6 +154,10 @@ func (s *checkpointStream) Close() error {
 type checkpointSourceStream struct {
 	sparse.Source
 	close func() error
+}
+
+func (s *checkpointSourceStream) RunAtContext(ctx context.Context, off, limit uint64) (sparse.Run, error) {
+	return carrier.RunAtContext(ctx, s.Source, off, limit)
 }
 
 func (s *checkpointSourceStream) Close() error { return s.close() }
@@ -340,7 +345,7 @@ func prepareCheckpointDisks(ctx context.Context, opts RunOptions, disks []SnapDi
 			}
 			layers = append(layers, stream)
 		}
-		return fetch.NewLayered(layers...), nil
+		return carrier.Layered(layers...), nil
 	}
 	for i, d := range disks {
 		if i > 0 && c0.Boot.Disks[i-1].Unbound() && d.Slot && d.SnapshotView == nil {
@@ -406,7 +411,7 @@ func prepareCheckpointDisks(ctx context.Context, opts RunOptions, disks []SnapDi
 					return fail(err)
 				}
 				streams = append(streams, &checkpointSourceStream{Source: holes, close: func() error { return nil }})
-				combined := fetch.NewLayered(streams...)
+				combined := carrier.Layered(streams...)
 				return &checkpointSourceStream{Source: combined, close: func() error { return errors.Join(combined.Close(), access.Close()) }}, nil
 			}
 			diffs[i].MergeBase = key

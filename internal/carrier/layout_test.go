@@ -77,3 +77,42 @@ func TestRunAtContextThroughCarrierAndZIP(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedLayoutLifetime(t *testing.T) {
+	raw, err := sparse.NewSource(bytes.NewReader(bytes.Repeat([]byte{1}, 8192)), 8192, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &layoutProbe{Source: raw}
+	owner := WithOwner(probe, nil)
+	measure, stop := context.WithCancel(t.Context())
+	p, err := Prepare(measure, "overlay", owner)
+	stop()
+	if err != nil || probe.calls == 0 {
+		t.Fatalf("measurement: %v, calls=%d", err, probe.calls)
+	}
+	if _, err := p.Plan(t.Context()); err != nil {
+		t.Fatalf("cached context leaked: %v", err)
+	}
+	first := probe.calls
+	ctx, cancel := context.WithCancel(t.Context())
+	write, err := PrepareForWrite(ctx, "overlay", owner)
+	if err != nil || first != probe.calls {
+		cancel()
+		t.Fatalf("identity remeasured: %v, calls=%d", err, probe.calls)
+	}
+	probe.cancel = cancel
+	_, err = write.Plan(ctx)
+	cancel()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("write did not cancel: %v", err)
+	}
+	probe.cancel = nil
+	fresh, err := Prepare(t.Context(), "overlay", owner)
+	if err != nil || fresh != p {
+		t.Fatalf("cached identity changed: %v", err)
+	}
+	if _, err := fresh.Plan(t.Context()); err != nil {
+		t.Fatalf("write cancellation leaked: %v", err)
+	}
+}
