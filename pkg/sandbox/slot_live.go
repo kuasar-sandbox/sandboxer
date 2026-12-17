@@ -35,12 +35,15 @@ type liveBindAttempt struct {
 
 // The reader can still be dropping its open guard when Close returns.
 // Retry only transient holder contention, outside the capture gate.
-func retirePrivateBind(storage *artifact.ProcessStorage, directory, sandboxID string) error {
+func retirePrivateBind(storage *artifact.ProcessStorage, directory, sandboxID string, owner *artifact.LiveOwner) error {
 	c := artifact.Checkpoint{Directory: directory, SandboxID: sandboxID, Retain: []artifact.CheckpointSource{}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for {
 		err := storage.CleanupHolderTasks(ctx, c)
+		if err == nil {
+			break
+		}
 		if !errors.Is(err, artifact.ErrCheckpointMemoryReadersBusy) && !errors.Is(err, holder.ErrInUse) {
 			return err
 		}
@@ -50,6 +53,15 @@ func retirePrivateBind(storage *artifact.ProcessStorage, directory, sandboxID st
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// An automatic launch must never overwrite a deletion tombstone.
+	// Keep the retired records together and vacate the canonical attempt
+	// path before releasing the reservation. Reset looks up that exact path.
+	if owner != nil {
+		if err := owner.Wait(ctx); err != nil {
+			return err
+		}
+	}
+	return os.Rename(directory, filepath.Join(filepath.Dir(directory), ".retired-"+ctl.NewBindAttemptID()))
 }
 
 func absentLiveBind(intent, run string) *liveBindAttempt {
@@ -228,12 +240,6 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 		h.capture.finish(false)
 		return fmt.Errorf("%w: slot is reserved", ctl.ErrDiskBusy)
 	}
-	// The signed size can rule out a fresh bind without starting a
-	// receiver. The actual opened disk is still checked at publication.
-	if entry.State == diskUnbound && entry.SizeBytes != nil && req.Disk.Size != nil && *entry.SizeBytes != *req.Disk.Size {
-		h.capture.finish(false)
-		return fmt.Errorf("%w: slot %s requires %d bytes, requested %d", ctl.ErrDiskCapacity, entry.Name, *entry.SizeBytes, *req.Disk.Size)
-	}
 	var prior *liveBindAttempt
 	if entry.State != diskUnbound {
 		for _, old := range r.liveBindAttempts {
@@ -246,6 +252,12 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 			h.capture.finish(false)
 			return fmt.Errorf("%w: slot is bound to another intent", ctl.ErrDiskConflict)
 		}
+	}
+	// Disk identity excludes size. Check an explicit assertion against
+	// both fixed slots and installed writers before any (re)connection.
+	if entry.SizeBytes != nil && req.Disk.Size != nil && *entry.SizeBytes != *req.Disk.Size {
+		h.capture.finish(false)
+		return fmt.Errorf("%w: slot %s requires %d bytes, requested %d", ctl.ErrDiskCapacity, entry.Name, *entry.SizeBytes, *req.Disk.Size)
 	}
 	locations, err := mergeDiskLocations(r.diskLaunch.RefLocations, req.RefLocations)
 	if err != nil {
@@ -277,7 +289,7 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 				retErr = errors.Join(retErr, attempt.owner.Close())
 			}
 			if privateDir != "" {
-				if err := retirePrivateBind(baseAccess, privateDir, r.sandboxID); err != nil {
+				if err := retirePrivateBind(baseAccess, privateDir, r.sandboxID, attempt.owner); err != nil {
 					retErr = errors.Join(retErr, err)
 					deferred = true
 					r.retryPrivateBindCleanup(baseAccess, privateDir)

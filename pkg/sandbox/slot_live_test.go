@@ -482,13 +482,22 @@ func TestLiveSlotRejectsMismatchedCapacity(t *testing.T) {
 			if len(entered) == 0 {
 				t.Fatal("missing capacity probe")
 			}
-			store, err := holder.NewStore(dir)
+			// Opening a store at the old path would recreate the directory
+			// and silently test an empty store.
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatal("private path not released", err)
+			}
+			retired, err := os.ReadDir(filepath.Dir(dir))
+			if err != nil || len(retired) != 1 {
+				t.Fatal("expected one retired receiver", err)
+			}
+			store, err := holder.NewStore(filepath.Join(filepath.Dir(dir), retired[0].Name()))
 			if err != nil {
 				t.Fatal(err)
 			}
 			records, err := store.Records()
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || len(records) != 1 {
+				t.Fatal("retired records", len(records), err)
 			}
 			for _, rec := range records {
 				if !rec.Deleted {
@@ -569,4 +578,127 @@ func TestLiveSlotRetirementOutlivesOpeningGuard(t *testing.T) {
 		}
 	}
 	r.opsWG.Wait()
+}
+
+func TestLiveSlotRetryAfterCancellation(t *testing.T) {
+	for _, reconcile := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "after-absence"}[reconcile], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
+			defer cancel()
+			r := newLiveSlotRuntime(t, ctx, 1)
+			endpoint, ref, entered, release := serveSlowLiveSlot(t, ctx)
+			req := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID(), ExpectedRunID: r.RunID()}
+			dir := filepath.Join(r.checkpointDirectoryOwner().Directory, ".live", "binds", req.AttemptID)
+			op, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- r.BindDisk(op, req) }()
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatal("did not open source", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			store, err := holder.NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			generation, _, err := store.Bindings()
+			if err != nil || generation == "" {
+				t.Fatal("missing private binding", err)
+			}
+			guard, err := store.PinOpening()
+			if err != nil {
+				t.Fatal(err)
+			}
+			drop := sync.OnceFunc(func() {
+				if err := guard.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			defer drop()
+			stop()
+			select {
+			case err := <-done:
+				t.Fatal("retired before the opening guard was released", err)
+			case <-time.After(250 * time.Millisecond):
+			}
+			drop()
+			if err := <-done; err == nil || len(r.diskOwned) != 0 {
+				t.Fatal("cancel", err)
+			}
+			release()
+			if reconcile {
+				probe := req
+				probe.ReconcileOnly = true
+				if err := r.BindDisk(ctx, probe); !errors.Is(err, ctl.ErrDiskNotFound) {
+					t.Fatal("reconcile", err)
+				}
+				if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskNotFound) || len(r.diskOwned) != 0 {
+					t.Fatal("late replay", err)
+				}
+				req.AttemptID = ctl.NewBindAttemptID()
+			}
+			if err := r.BindDisk(ctx, req); err != nil {
+				t.Fatal("retry", err)
+			}
+			if !reconcile {
+				if next, _, err := store.Bindings(); err != nil || next == "" || next == generation {
+					t.Fatal("retry needs a fresh receiver at the same path", err)
+				}
+			}
+			req.ReconcileOnly = true
+			if err := r.BindDisk(ctx, req); err != nil || len(r.diskOwned) != 1 || len(r.liveBindOwners) != 1 {
+				t.Fatal("committed retry", err)
+			}
+		})
+	}
+}
+
+func TestLiveSlotInstalledCapacity(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "dynamic", true: "fixed"}[fixed], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r := newLiveSlotRuntime(t, ctx, 1)
+			size, wrong := int64(8192), int64(16384)
+			if fixed {
+				r.diskInventory[0].dynamic = false
+				r.diskInventory[0].SizeBytes = &size
+			}
+			endpoint, ref, _, release := serveSlowLiveSlot(t, ctx)
+			release()
+			req := BindDiskRequest{SlotName: "A", Disk: config.DiskV1{Kind: "disk", Version: 1, Base: ref}, LiveFrom: []ctl.LiveBindSource{{Endpoint: endpoint}}, AttemptID: ctl.NewBindAttemptID(), ExpectedRunID: r.RunID()}
+			if err := r.BindDisk(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.liveBindOwners[0].Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			writer := r.diskOwned[0].cow
+			req.Disk.Size = &wrong
+			if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskConflict) {
+				t.Fatal("changed original intent", err)
+			}
+			req.AttemptID = ctl.NewBindAttemptID()
+			if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskCapacity) {
+				t.Errorf("wrong installed capacity: %v", err)
+			}
+			req.ReconcileOnly = true
+			if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskNotFound) {
+				t.Errorf("rejected attempt reconciled: %v", err)
+			}
+			req.ReconcileOnly = false
+			for _, assertion := range []*int64{&size, nil} {
+				req.AttemptID, req.Disk.Size = ctl.NewBindAttemptID(), assertion
+				if err := r.BindDisk(ctx, req); err != nil {
+					t.Fatal("valid retry", err)
+				}
+			}
+			if len(r.diskOwned) != 1 || r.diskOwned[0].cow != writer || *r.diskInventory[0].SizeBytes != size {
+				t.Fatal("installed disk changed")
+			}
+		})
+	}
 }
