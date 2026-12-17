@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 )
 
 type registration struct {
@@ -32,9 +35,11 @@ type registration struct {
 	opened                             chan struct{}
 	openErr                            error // session.mu
 	promoted                           atomic.Bool
+	ranged                             bool
 }
 
 type pendingRead struct {
+	mode    requestMode
 	request readRequest
 	result  chan readResult
 }
@@ -62,6 +67,7 @@ func (r *registration) open(ctx context.Context) error {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
+	request.Header.Set(layoutHeader, rangeLayout)
 	// Cancel an individual OPEN through its request body. Cancelling the HTTP
 	// request context lets RoundTrip return before HTTP/2 has flushed its reset,
 	// so releasing our admission slot then can race a new stream against the
@@ -69,7 +75,9 @@ func (r *registration) open(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { _ = writer.CloseWithError(ctx.Err()) })
 	defer stop()
 	r.session.mu.Lock()
-	haveLayout := r.source.verified
+	verified := r.source.verified
+	ranges := r.source.ranges
+	haveLayout := verified && (ranges == nil || ranges.complete(r.source.Size()))
 	r.session.mu.Unlock()
 	f, err := jsonFrame(RegisterOp, 0, Registration{Ref: r.source.ref, Priority: r.priority, HaveLayout: haveLayout})
 	if err != nil {
@@ -113,11 +121,20 @@ func (r *registration) open(ctx context.Context) error {
 	if meta.Ref != r.source.ref {
 		return &ArtifactError{Code: "STALE"}
 	}
-	if haveLayout && meta != r.source.metadata {
+	if verified && meta != r.source.metadata {
 		return &ArtifactError{Code: "STALE"}
 	}
+	if values := response.Header.Values(layoutHeader); len(values) != 0 {
+		if len(values) != 1 || values[0] != rangeLayout || !carrier.DiskRole(meta.Role) {
+			return ErrProtocol
+		}
+		r.ranged = true
+		if !verified {
+			ranges = &layoutCache{}
+		}
+	}
 	var layout []layoutRun
-	if !haveLayout {
+	if !haveLayout && !r.ranged {
 		var offset uint64
 		for offset < meta.Size {
 			f, err = ReadFrame(response.Body)
@@ -129,14 +146,21 @@ func (r *registration) open(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			layout = append(layout, page...)
+			if ranges != nil {
+				if err = ranges.add(page); err != nil {
+					return err
+				}
+			} else {
+				layout = append(layout, page...)
+			}
 		}
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
 	r.session.mu.Lock()
-	if !haveLayout {
+	if !verified {
+		r.source.ranges = ranges
 		r.source.metadata, r.source.layout, r.source.verified = meta, layout, true
 	}
 	r.session.mu.Unlock()
@@ -191,8 +215,11 @@ func (r *registration) fail(err error) {
 		r.source.reg = nil
 	}
 	var fatal *ArtifactError
-	if errors.As(err, &fatal) && (fatal.Code == "STALE" || fatal.Code == "INTEGRITY") {
+	if errors.Is(err, ErrProtocol) || errors.As(err, &fatal) && (fatal.Code == "STALE" || fatal.Code == "INTEGRITY") {
 		r.source.fatal = err
+		if c := r.source.ranges; c != nil {
+			c.fail(err)
+		}
 	}
 	r.session.signal()
 	r.session.mu.Unlock()
@@ -208,6 +235,9 @@ func (r *registration) send(f Frame) error {
 }
 
 func (r *registration) read(ctx context.Context, request readRequest) ([]byte, error) {
+	return r.request(ctx, request, dataOnly)
+}
+func (r *registration) request(ctx context.Context, request readRequest, mode requestMode) ([]byte, error) {
 	limit := MaxPending
 	if request.priority == 1 {
 		limit--
@@ -245,10 +275,17 @@ func (r *registration) read(ctx context.Context, request readRequest) ([]byte, e
 		}
 		r.nextID++
 		id := r.nextID
-		pending := &pendingRead{request: request, result: make(chan readResult, 1)}
+		pending := &pendingRead{mode: mode, request: request, result: make(chan readResult, 1)}
 		r.pending[id] = pending
 		r.mu.Unlock()
-		err := WriteFrame(r.body, readFrame(id, request))
+		f := readFrame(id, request)
+		if mode != dataOnly {
+			f.Op = getRunsOp
+			if mode == runsOrData {
+				f.Payload = append(f.Payload, 1)
+			}
+		}
+		err := WriteFrame(r.body, f)
 		r.writeMu.Unlock()
 		if err != nil {
 			r.fail(err)
@@ -314,7 +351,7 @@ func (r *registration) pump() {
 			r.fail(nil)
 			return
 		}
-		if f.Op != DataOp && f.Op != ErrorOp {
+		if f.Op != RunsOp && f.Op != DataOp && f.Op != ErrorOp {
 			r.fail(ErrProtocol)
 			return
 		}
@@ -341,7 +378,7 @@ func (r *registration) pump() {
 		}
 		r.mu.Lock()
 		pending := r.pending[f.ID]
-		if pending == nil {
+		if pending == nil || f.Op == RunsOp && pending.mode == dataOnly || f.Op == DataOp && pending.mode == runsOnly {
 			r.mu.Unlock()
 			r.fail(ErrProtocol)
 			return
@@ -351,11 +388,36 @@ func (r *registration) pump() {
 			r.fail(ErrProtocol)
 			return
 		}
+		if f.Op == DataOp && pending.mode == runsOrData {
+			req := pending.request
+			if err := r.source.ranges.add([]layoutRun{{kind: sparse.Data, start: req.offset, end: req.offset + uint64(req.length)}}); err != nil {
+				r.mu.Unlock()
+				r.fail(err)
+				return
+			}
+		}
+		if f.Op == RunsOp {
+			req := pending.request
+			page, next, err := parseRuns(Frame{Op: RunsOp, Payload: f.Payload}, req.offset, req.offset+uint64(req.length))
+			if err == nil && req.priority == 1 && next-req.offset < uint64(req.length) {
+				r.source.ranges.shorten(next - req.offset)
+			}
+			if err == nil {
+				err = r.source.ranges.add(page)
+			}
+			if err != nil {
+				r.mu.Unlock()
+				r.fail(err)
+				return
+			}
+		}
 		delete(r.pending, f.ID)
 		r.signal()
 		r.mu.Unlock()
 		if wireErr != nil {
 			pending.result <- readResult{err: wireErr}
+		} else if f.Op == RunsOp {
+			pending.result <- readResult{}
 		} else {
 			pending.result <- readResult{data: f.Payload[8:]}
 		}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 )
 
@@ -256,7 +257,11 @@ func validateDiskPresence(size uint64, p []byte) error {
 	return nil
 }
 
-func newHolderStream(ctx context.Context, origin Origin, size, payload uint64, stream fetch.Stream) (*live.SwitchingSource, error) {
+func newHolderStream(ctx context.Context, origin Origin, m Metadata, stream fetch.Stream) (*live.SwitchingSource, error) {
+	size, payload := m.Size, m.PayloadSize
+	if origin.Kind == "live" && carrier.DiskRole(m.Role) {
+		return live.NewSwitchingSource(live.Metadata{Ref: origin.Ref, Role: m.Role, Entry: m.Entry, Size: size, PayloadSize: payload}, stream)
+	}
 	if origin.Kind == "disk" && stream != nil {
 		p, err := diskPresence(ctx, stream)
 		if err != nil {
@@ -292,7 +297,7 @@ func equalHolderLayout(ctx context.Context, origin Origin, a, b sparse.Source) e
 			return nil
 		}
 	}
-	return equalLayout(a, b)
+	return equalLayout(live.Background(ctx), a, b)
 }
 
 func (o *object) initialize(done chan struct{}) {
@@ -302,7 +307,7 @@ func (o *object) initialize(done chan struct{}) {
 	}
 	var stable *live.SwitchingSource
 	if err == nil {
-		stable, err = newHolderStream(o.ctx, o.task.Record.Origin, metadata.Size, metadata.PayloadSize, source)
+		stable, err = newHolderStream(o.ctx, o.task.Record.Origin, metadata, source)
 	}
 	if err == nil {
 		// Prepare has transferred ownership of the only frozen source. Retry

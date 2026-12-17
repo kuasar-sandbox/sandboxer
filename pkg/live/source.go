@@ -9,39 +9,66 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 )
 
-// Source is a concurrent random-access sparse reader. Its immutable layout
-// survives registration yield/reopen. It never exposes a partially read layout.
+// Source retains verified metadata and known intervals across registrations.
 type Source struct {
 	session   *Session
 	ref       string
 	metadata  Metadata
 	layout    []layoutRun
+	ranges    *layoutCache
 	verified  bool
 	reg       *registration // session.mu
 	borrowers int           // session.mu
 	fatal     error         // session.mu
 }
 
-func (s *Source) Metadata() Metadata          { return s.metadata }
-func (s *Source) verifiedLayout() []layoutRun { return s.layout }
-func (s *Source) Size() uint64                { return s.metadata.Size }
+func (s *Source) verifiedRanges() *layoutCache { return s.ranges }
+func (s *Source) Metadata() Metadata           { return s.metadata }
+func (s *Source) verifiedLayout() []layoutRun  { return s.layout }
+func (s *Source) Size() uint64                 { return s.metadata.Size }
 func (s *Source) PayloadCommitment() (uint64, [32]byte, bool) {
 	return s.metadata.PayloadSize, [32]byte{}, false
 }
 func (*Source) TarStreamDigest(string) ([32]byte, bool) { return [32]byte{}, false }
 
 func (s *Source) RunAt(offset, limit uint64) (sparse.Run, error) {
+	return s.RunAtContext(context.Background(), offset, limit)
+}
+func (s *Source) RunAtContext(ctx context.Context, offset, limit uint64) (sparse.Run, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if offset >= s.Size() {
 		return nil, io.EOF
 	}
 	if limit == 0 {
 		return nil, fmt.Errorf("live: zero run limit")
 	}
+	end := offset + min(limit, s.Size()-offset)
+	if s.ranges != nil {
+		run, hit, err := s.ranges.find(offset, end, readPriority(ctx) == 1)
+		if err != nil {
+			return nil, err
+		}
+		if !hit {
+			if err := s.fetchLayout(ctx, run.start, run.end); err != nil {
+				return nil, err
+			}
+			run, hit, err = s.ranges.lookup(offset, end)
+			if err != nil {
+				return nil, err
+			}
+			if !hit {
+				return nil, ErrProtocol
+			}
+		}
+		return sourceRun{source: s, offset: offset, end: run.end, kind: run.kind}, nil
+	}
 	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > offset })
 	if i == len(s.layout) || s.layout[i].start > offset {
 		return nil, fmt.Errorf("%w: missing verified layout", ErrProtocol)
 	}
-	end := offset + min(limit, s.Size()-offset)
+
 	return sourceRun{source: s, offset: offset, end: min(end, s.layout[i].end), kind: s.layout[i].kind}, nil
 }
 
@@ -61,7 +88,27 @@ func (s *Source) ReadAt(ctx context.Context, buf []byte, offset uint64) (int, er
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		run, err := s.RunAt(offset+uint64(n), uint64(length-n))
+		start := offset + uint64(n)
+		if priority == 0 && s.ranges != nil {
+			// A direct byte read knows the exact extent. Let a single GET_RUNS
+			// return its bytes when that entire extent is Data. A sparse reply
+			// installs only the verified prefix, consumed by the normal loop.
+			miss, hit, err := s.ranges.lookup(start, start+uint64(min(length-n, MaxRead)))
+			if err != nil {
+				return 0, err
+			}
+			if !hit {
+				data, err := s.session.request(ctx, readKey{source: s, offset: start, length: uint32(miss.end - start), mode: runsOrData}, priority)
+				if err != nil {
+					return 0, err
+				}
+				if data != nil {
+					n += copy(buf[n:], data)
+					continue
+				}
+			}
+		}
+		run, err := s.RunAtContext(ctx, start, uint64(length-n))
 		if err != nil {
 			return 0, err
 		}

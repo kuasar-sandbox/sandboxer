@@ -30,7 +30,7 @@ func runtimeFixture(t *testing.T, count int) (*Store, string, []Task) {
 		data := []byte("fixed-content-" + id)
 		m := Metadata{Role: "overlay", Entry: "overlay", Size: uint64(len(data)), PayloadSize: uint64(len(data))}
 		local := localStream(data)
-		tasks = append(tasks, Task{Record: Record{Version: Version, ID: id, Owner: owner, Origin: Origin{Kind: "live", Ref: "live:" + id, Binding: "bound-scope"}}, Prepare: func(ctx context.Context) (fetch.Stream, Metadata, error) {
+		tasks = append(tasks, Task{Record: Record{Version: Version, ID: id, Owner: owner, Origin: Origin{Kind: "live", Ref: liveRef(t, id), Binding: "bound-scope"}}, Prepare: func(ctx context.Context) (fetch.Stream, Metadata, error) {
 			stream, err := local(ctx, Record{})
 			return stream, m, err
 		}, Save: func(ctx context.Context, _ sparse.Source, _ Record) (Completion, fetch.Stream, error) {
@@ -336,7 +336,7 @@ func TestDiskHandoffKeepsOriginalCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk := &coverageOnlyDisk{Stream: raw, p: 1}
-	stable, err := newHolderStream(ctx, origin, disk.Size(), disk.Size(), disk)
+	stable, err := newHolderStream(ctx, origin, Metadata{Size: disk.Size(), PayloadSize: disk.Size()}, disk)
 	if err != nil {
 		t.Fatal(err)
 	}

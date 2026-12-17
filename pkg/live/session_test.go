@@ -434,7 +434,7 @@ func TestConcurrentReadsCancellationAndExactRangeSharing(t *testing.T) {
 	}()
 	for {
 		session.mu.Lock()
-		call := session.calls[readKey{s, 0, 32}]
+		call := session.calls[readKey{source: s, length: 32}]
 		joined := call != nil && call.waiters == 2
 		changed := session.changed
 		session.mu.Unlock()
@@ -508,7 +508,7 @@ func TestCanceledReadDoesNotAbsorbNewWaitersWhileDraining(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	key := readKey{s, 0, 32}
+	key := readKey{source: s, length: 32}
 	session.mu.Lock()
 	old := session.calls[key]
 	session.mu.Unlock()

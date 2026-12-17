@@ -37,7 +37,7 @@ func TestRaceServerRegistrationCancelsLayoutBeforeUnpin(t *testing.T) {
 	ref := testRef(t, "overlay/stalled-layout")
 	ctx, session := testSession(t, map[string]OpenArtifact{ref: func(context.Context) (*Artifact, error) {
 		return &Artifact{
-			Metadata: Metadata{Ref: ref, Role: "overlay", Entry: "overlay", Size: src.Size(), PayloadSize: src.Size()},
+			Metadata: Metadata{Ref: ref, Role: "memory", Entry: "memory", Size: src.Size(), PayloadSize: src.Size()},
 			Source:   src,
 			Close: func() error {
 				select {
@@ -95,7 +95,7 @@ func TestRaceServerReadCancelsLayoutAndReleasesWorker(t *testing.T) {
 	stream := &serverStream{ctx: ctx, artifact: &Artifact{Source: src, Metadata: Metadata{Size: src.Size()}}, queue: q, out: make(chan serverResponse, 1)}
 	query, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go stream.read(query, 1, readRequest{length: 1})
+	go stream.read(query, 1, readRequest{length: 1}, dataOnly)
 	select {
 	case <-src.entered:
 	case <-stream.out:

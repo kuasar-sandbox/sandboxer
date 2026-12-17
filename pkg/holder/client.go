@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"golang.org/x/sys/unix"
@@ -37,6 +38,7 @@ type rpcSource struct {
 	metadata Metadata
 	layout   []layoutRun
 	presence []byte
+	lazy     bool
 	window   []layoutRun // last validated disk query, protected by mu
 	writeMu  sync.Mutex
 	mu       sync.Mutex
@@ -87,13 +89,21 @@ func dialProvider(ctx context.Context, p Provider) (*net.UnixConn, error) {
 	return u, nil
 }
 
-var errLegacyOpen = errors.New("holder: peer closed before disk OPEN reply")
+var errLegacyOpen = errors.New("holder: peer closed before extended OPEN reply")
 
-func connectSource(ctx context.Context, r Record) (*rpcSource, *Provider, error) {
-	if r.Origin.Kind == "disk" {
-		source, redirect, err := openRPC(ctx, r, "open-disk")
+func connectSource(ctx context.Context, store *Store, r Record) (*rpcSource, *Provider, error) {
+	if r.Origin.Kind == "disk" || r.Origin.Kind == "live" {
+		source, redirect, err := openRPC(ctx, r, "open-"+r.Origin.Kind)
 		if err != errLegacyOpen {
 			return source, redirect, err
+		}
+		// A completed activation may also close without a reply. Never
+		// dial a retired provider while waiting for an obsolete OPEN.
+		if r.Origin.Kind == "live" {
+			latest, readErr := store.Read(r.ID)
+			if readErr != nil || latest.Complete || latest.Deleting || !activatedOrigin(r.Origin, latest.Origin) {
+				return nil, nil, errors.Join(err, readErr)
+			}
 		}
 		// Older holders close on an unknown opcode without sending any
 		// response. Retry OPEN once against the same verified process.
@@ -125,7 +135,7 @@ func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, e
 	header := &io.LimitedReader{R: conn, N: 4 + MaxJSON}
 	m, err := readHeader(header)
 	if err != nil {
-		if op == "open-disk" && header.N == 4+MaxJSON && err == io.EOF && ctx.Err() == nil {
+		if op != "open" && header.N == 4+MaxJSON && err == io.EOF && ctx.Err() == nil {
 			return nil, nil, errLegacyOpen
 		}
 		return nil, nil, err
@@ -146,7 +156,9 @@ func openRPC(ctx context.Context, r Record, op string) (*rpcSource, *Provider, e
 		return nil, nil, ErrStale
 	}
 	s := &rpcSource{conn: conn, metadata: *m.Metadata, pending: map[uint64]*pendingRead{}, done: make(chan struct{}), received: make(chan struct{}), slots: make(chan struct{}, MaxPending), changed: make(chan struct{}, 1)}
-	if op == "open-disk" {
+	if op == "open-live" && carrier.DiskRole(s.metadata.Role) {
+		s.lazy = true
+	} else if op == "open-disk" {
 		s.presence, err = readDiskPresence(conn, s.Size())
 		if err != nil {
 			return nil, nil, err
@@ -285,7 +297,7 @@ func (s *rpcSource) request(ctx context.Context, op string, off uint64, length u
 		s.fail(ErrProtocol)
 		return nil, ErrProtocol
 	}
-	p := &pendingRead{size: length, layout: op == "get-layout", result: make(chan readResult, 1)}
+	p := &pendingRead{size: length, layout: op == "get-layout" || op == "get-runs", result: make(chan readResult, 1)}
 	s.pending[id] = p
 	s.mu.Unlock()
 	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size}, nil)
@@ -321,6 +333,19 @@ func (s *rpcSource) RunAtContext(ctx context.Context, off, limit uint64) (sparse
 	if limit == 0 {
 		return nil, ErrProtocol
 	}
+	if s.lazy {
+		end := off + min(limit, s.Size()-off, maxLiveLayout)
+		b, err := s.request(ctx, "get-runs", off, uint32(end-off))
+		if err != nil {
+			return nil, err
+		}
+		runs, _, err := decodeLayout(b, off, end)
+		if err != nil || len(runs) != 1 {
+			s.fail(ErrProtocol)
+			return nil, ErrProtocol
+		}
+		return rpcRun{s, off, runs[0].end, runs[0].kind}, nil
+	}
 	if s.presence != nil {
 		return s.diskRun(ctx, off, min(limit, s.Size()-off))
 	}
@@ -344,7 +369,7 @@ func (s *rpcSource) ReadAt(ctx context.Context, b []byte, off uint64) (int, erro
 	n := 0
 	for n < length {
 		count := min(length-n, MaxRead)
-		if s.presence == nil {
+		if s.presence == nil && !s.lazy {
 			r, err := s.RunAt(off+uint64(n), uint64(count))
 			if err != nil {
 				return n, err
@@ -433,7 +458,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 		stream, err = local(ctx, r)
 	} else {
 		var redirect *Provider
-		remote, redirect, err = connectSource(ctx, r)
+		remote, redirect, err = connectSource(ctx, store, r)
 		if err != nil || redirect != nil {
 			// A completed record is the authority even if its notification or
 			// the connection disappeared. Do not probe/reconnect an old owner.
@@ -464,7 +489,7 @@ func Open(ctx context.Context, store *Store, id string, local LocalOpener) (_ *S
 		stream.Close()
 		return nil, ErrProtocol
 	}
-	switcher, err := newHolderStream(ctx, r.Origin, r.Metadata.Size, r.Metadata.PayloadSize, stream)
+	switcher, err := newHolderStream(ctx, r.Origin, *r.Metadata, stream)
 	if err != nil {
 		stream.Close()
 		return nil, err
@@ -501,7 +526,9 @@ func (s *Source) watch(ctx context.Context, store *Store, original Record, open 
 	if err == nil {
 		stream, err = open(ctx, r)
 	}
-	if err == nil {
+	// For a ranged follower the owner verified complete coverage before
+	// Commit. The peer may already be gone; never fetch missing runs here.
+	if err == nil && !s.remote.lazy {
 		err = equalHolderLayout(ctx, original.Origin, s.SwitchingSource, stream)
 	}
 	s.mu.Lock()
@@ -525,20 +552,20 @@ func (s *Source) watch(ctx context.Context, store *Store, original Record, open 
 	}
 	close(s.changed)
 }
-func equalLayout(a, b sparse.Source) error {
+func equalLayout(ctx context.Context, a, b sparse.Source) error {
 	if a.Size() != b.Size() {
 		return ErrConflict
 	}
 	for off := uint64(0); off < a.Size(); {
-		x, err := a.RunAt(off, a.Size()-off)
+		x, err := carrier.RunAtContext(ctx, a, off, a.Size()-off)
 		if err != nil {
 			return err
 		}
-		y, err := b.RunAt(off, b.Size()-off)
+		y, err := carrier.RunAtContext(ctx, b, off, b.Size()-off)
 		if err != nil {
 			return err
 		}
-		if y == nil || x == nil || y.Offset() != off || x.Offset() != off || y.End() <= off || x.End() <= off || (x.Kind() == sparse.Hole) != (y.Kind() == sparse.Hole) {
+		if y == nil || x == nil || y.Offset() != off || x.Offset() != off || y.End() <= off || x.End() <= off || y.End() > b.Size() || x.End() > a.Size() || y.Kind() > sparse.Data || x.Kind() > sparse.Data || (x.Kind() == sparse.Hole) != (y.Kind() == sparse.Hole) {
 			return ErrConflict
 		}
 		off = min(x.End(), y.End())

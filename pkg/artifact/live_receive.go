@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
@@ -116,7 +117,7 @@ func (s *ProcessStorage) ReceiveLive(ctx context.Context, directory, owner, mode
 		received.Digest = hex.EncodeToString(digest[:])
 		return nil
 	}
-	view := &liveReceiveSource{Source: source, payload: metadata.PayloadSize}
+	view := &liveReceiveSource{ctx: live.Background(ctx), Source: source, payload: metadata.PayloadSize}
 	var sink snapshot.ArtifactSink
 	if mode == "local" {
 		sink = snapshot.NewFileSink(directory, owner, s.LocalCodec(), s.LocalRequired(), nil).WithIdentityCheck(check)
@@ -134,7 +135,7 @@ func (s *ProcessStorage) ReceiveLive(ctx context.Context, directory, owner, mode
 			return received, nil, err
 		}
 		if ref.DigestScheme != "" {
-			view.digest, err = tarstream.NewLogicalDigest(ctx, metadata.Entry, source, metadata.PayloadSize)
+			view.digest, err = tarstream.NewLogicalDigest(ctx, metadata.Entry, view, metadata.PayloadSize)
 			if err != nil {
 				bundle.Close()
 				return received, nil, err
@@ -235,6 +236,7 @@ func validateLiveLocalMetadata(ctx context.Context, metadata live.Metadata, sour
 // liveReceiveSource decorates only the receiver's normal monotone pass. Runs
 // route back through ReadAt so neither ingest path can bypass observation.
 type liveReceiveSource struct {
+	ctx context.Context
 	sparse.Source
 	payload uint64
 	digest  *tarstream.LogicalDigest
@@ -252,7 +254,7 @@ func (s *liveReceiveSource) ReadAt(ctx context.Context, b []byte, off uint64) (i
 	return n, err
 }
 func (s *liveReceiveSource) RunAt(off, limit uint64) (sparse.Run, error) {
-	run, err := s.Source.RunAt(off, limit)
+	run, err := carrier.RunAtContext(s.ctx, s.Source, off, limit)
 	if err != nil {
 		return nil, err
 	}

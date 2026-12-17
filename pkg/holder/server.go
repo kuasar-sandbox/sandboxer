@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 )
 
@@ -96,8 +98,9 @@ func (s *Service) serve(conn *net.UnixConn) {
 	if err != nil {
 		return
 	}
+	liveOpen := m.Type == "open-live"
 	disk := m.Type == "open-disk"
-	if !disk && m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
+	if !liveOpen && !disk && m.Type != "open" && m.Type != "delete" && m.Type != "save-status" {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
@@ -147,7 +150,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		return
 	}
 	defer guard.Close()
-	if disk && r.Origin.Kind != "disk" {
+	if disk && r.Origin.Kind != "disk" || liveOpen && r.Origin.Kind != "live" {
 		_ = writeFrame(conn, message{Type: "error", Code: "CONFLICT"}, nil)
 		return
 	}
@@ -196,6 +199,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		_ = writeFrame(conn, message{Type: "error", Code: "PROTOCOL"}, nil)
 		return
 	}
+	lazy := liveOpen && carrier.DiskRole(metadata.Role)
 	var presence []byte
 	if disk {
 		presence, err = diskPresence(ctx, source)
@@ -220,8 +224,10 @@ func (s *Service) serve(conn *net.UnixConn) {
 			}
 			start += uint64(len(b))
 		}
-	} else if err = encodeLayouts(ctx, source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
-		return
+	} else if !lazy {
+		if err = encodeLayouts(live.Background(ctx), source, func(b []byte) error { return send(message{Type: "layout", Bytes: uint32(len(b))}, b) }); err != nil {
+			return
+		}
 	}
 	// Send the entire initial bitmap or layout before any change notification.
 	var workers sync.WaitGroup
@@ -253,7 +259,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 		case <-ctx.Done():
 			return
 		}
-		query := disk && m.Type == "get-layout"
+		query := disk && m.Type == "get-layout" || lazy && m.Type == "get-runs"
 		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil {
 			_ = send(message{Type: "error", Code: "PROTOCOL"}, nil)
 			return
@@ -289,8 +295,14 @@ func (s *Service) serve(conn *net.UnixConn) {
 				reply = "disk-layout"
 				end := off + uint64(length)
 				var next uint64
-				body, next, err = encodeLayoutRange(ctx, source, off, end, true)
-				if err == nil && next != end {
+				if lazy {
+					// Return only the first run. Walking the tail could trigger
+					// more foreground GET_RUNS calls than the follower asked for.
+					body, next, err = carrier.EncodeRuns(ctx, source, off, end, 1, 0)
+				} else {
+					body, next, err = encodeLayoutRange(ctx, source, off, end, true)
+				}
+				if err == nil && disk && next != end {
 					err = ErrProtocol
 				}
 			} else {

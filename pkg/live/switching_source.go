@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 )
 
 // SwitchingSource preserves one verified logical layout across backend changes.
@@ -18,6 +19,7 @@ import (
 type SwitchingSource struct {
 	metadata     Metadata
 	layout       []layoutRun
+	ranges       *layoutCache
 	presence     []byte // Frozen disk coverage, independent of the current reader.
 	mu           sync.Mutex
 	active       *sourceBackend
@@ -84,6 +86,7 @@ func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 	if remote, ok := stream.(interface {
 		Metadata() Metadata
 		verifiedLayout() []layoutRun
+		verifiedRanges() *layoutCache
 	}); ok {
 		verified := remote.Metadata()
 		if metadata.Ref != "" && metadata != verified || metadata.Size != verified.Size || metadata.PayloadSize != verified.PayloadSize {
@@ -91,6 +94,9 @@ func newSwitchingSource(metadata Metadata, stream fetch.Stream) (*SwitchingSourc
 		}
 		// The transport already validated and owns this immutable layout.
 		s.layout = remote.verifiedLayout()
+		s.ranges = remote.verifiedRanges()
+	} else if carrier.DiskRole(metadata.Role) {
+		s.ranges = &layoutCache{}
 	} else {
 		for off := uint64(0); off < stream.Size(); {
 			run, err := stream.RunAt(off, stream.Size()-off)
@@ -160,26 +166,34 @@ func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (
 	if limit == 0 {
 		return nil, errors.New("live: zero run limit")
 	}
-	if s.presence != nil {
+	if s.ranges != nil {
+		run, hit, err := s.ranges.find(off, off+min(limit, s.Size()-off), readPriority(ctx) == 1)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
+			return switchingRun{s, off, run.end, run.kind}, nil
+		}
+		limit = run.end - off
+	}
+	if s.presence != nil || s.ranges != nil {
 		backend, err := s.acquireBackend()
 		if err != nil {
 			return nil, err
 		}
 		defer s.releaseBackend(backend)
 		limit = min(limit, s.Size()-off)
-		var run sparse.Run
-		if source, ok := backend.stream.(interface {
-			RunAtContext(context.Context, uint64, uint64) (sparse.Run, error)
-		}); ok {
-			run, err = source.RunAtContext(ctx, off, limit)
-		} else {
-			run, err = backend.stream.RunAt(off, limit)
-		}
+		run, err := carrier.RunAtContext(ctx, backend.stream, off, limit)
 		if err != nil {
 			return nil, err
 		}
 		if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit || run.Kind() > sparse.Data {
 			return nil, ErrProtocol
+		}
+		if s.ranges != nil {
+			if err := s.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
+				return nil, err
+			}
 		}
 		// Never let a run keep the old writer or RPC stream after this call.
 		return switchingRun{s, off, run.End(), run.Kind()}, nil

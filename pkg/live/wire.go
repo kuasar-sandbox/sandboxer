@@ -39,6 +39,7 @@ const (
 	CancelOp
 	ReleaseOp
 	ReleasedOp
+	getRunsOp
 )
 
 var ErrProtocol = errors.New("live: stream protocol error")
@@ -236,6 +237,14 @@ func parseRuns(f Frame, start, size uint64) ([]layoutRun, uint64, error) {
 	}
 	return runs, start, nil
 }
+
+type requestMode uint8
+
+const (
+	dataOnly requestMode = iota
+	runsOnly
+	runsOrData // foreground GET_RUNS may satisfy a contiguous Data read inline
+)
 
 type readRequest struct {
 	offset   uint64

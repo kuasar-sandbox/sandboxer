@@ -1681,3 +1681,11 @@ For a deferred slot bind, the initial configuration can contain only an empty sl
 Use `run --live-prestarted` with `--enable-checkpoint` and the same `--sandbox-id`
 as the receiver. This keeps the existing receiver available until the runtime
 binds the selected disk. It cannot be combined with `--live-from`.
+
+#### Reading a Live disk before localization
+
+When both peers support range layouts, opening E, overlay and image objects waits for authentication, scope and metadata validation. Reading the ZIP directory at the end of E only queries the requested bytes. A cache miss for a layout lookup costs a round trip. A direct read of a contiguous Data extent can obtain the bytes in that same exchange. Hole exposes the parent layer and explicit Zero masks it. Missing ranges stay unknown until verified.
+
+The existing HTTP/2 artifact stream negotiates `Kuasar-Live-Layout: ranges-v1` in both directions. REGISTER and META are unchanged. GET_RUNS (11) uses the READ request ID, byte offset, length and priority. Its RUNS reply names the same request and covers a nonempty contiguous prefix. Foreground byte reads may append byte 1 to request a DATA reply for a wholly Data extent. Background capture pipelines up to eight 128 MiB windows, each capped at 1024 runs, and adapts to short replies. Layout and payload operations share the same limits, priorities, cancellation and authenticated connection.
+
+Upgrade both publishers and receivers, including programs linked against the Holder client, for the shorter open path. Older peers retain the full layout exchange. S and memory keep their original validation. A negotiated protocol violation fails the operation. Reconnecting revalidates scope and metadata and retains verified intervals. Only full coverage permits `haveLayout`. Local completion still requires a verified save and handoff. Reads already in flight drain before upstream release.

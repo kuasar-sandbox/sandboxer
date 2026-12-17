@@ -250,7 +250,7 @@ func TestDiskOpenFallbackOnlyBeforeFirstByte(t *testing.T) {
 				}
 				done <- nil
 			}()
-			_, redirect, err := connectSource(boundedContext(t), r)
+			_, redirect, err := connectSource(boundedContext(t), nil, r)
 			if partial {
 				if !errors.Is(err, io.EOF) {
 					t.Fatal("retried a partial response", err)

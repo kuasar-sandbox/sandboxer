@@ -120,6 +120,7 @@ func (s *Session) openKnown(ctx context.Context, ref string, background bool, kn
 		source = &Source{session: s, ref: ref}
 		if known != nil && known.verified && known.ref == ref {
 			source.metadata, source.layout, source.verified = known.metadata, known.layout, true
+			source.ranges = known.ranges
 		}
 		s.sources[ref] = source
 	}
@@ -278,6 +279,7 @@ type readKey struct {
 	source *Source
 	offset uint64
 	length uint32
+	mode   requestMode
 }
 
 type readCall struct {
@@ -292,7 +294,12 @@ type readCall struct {
 }
 
 func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset uint64, priority uint8) error {
-	key := readKey{source, offset, uint32(len(dst))}
+	data, err := s.request(ctx, readKey{source: source, offset: offset, length: uint32(len(dst))}, priority)
+	copy(dst, data)
+	return err
+}
+
+func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]byte, error) {
 	s.mu.Lock()
 	if priority == 0 {
 		s.demandReaders++
@@ -330,13 +337,12 @@ func (s *Session) read(ctx context.Context, source *Source, dst []byte, offset u
 	}()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-call.done:
 		if call.err != nil {
-			return call.err
+			return nil, call.err
 		}
-		copy(dst, call.data)
-		return nil
+		return call.data, nil
 	}
 }
 
@@ -394,6 +400,29 @@ func (s *Session) perform(call *readCall) {
 		s.signal()
 		s.mu.Unlock()
 	}()
+	if call.key.mode != dataOnly {
+		budget := layoutBudget
+		if call.key.mode == runsOrData {
+			budget = max(budget, int(call.key.length))
+		}
+		_, release, err := s.reserve(call, budget)
+		if err != nil {
+			call.err = err
+			return
+		}
+		defer release()
+		r, err := s.acquire(call.ctx, call.key.source, uint8(call.priority.Load()))
+		if err != nil {
+			call.err = err
+			return
+		}
+		defer s.unborrow(r)
+		// A legacy registration may have supplied the entire layout on reopen.
+		if r.ranged {
+			call.data, call.err = r.request(call.ctx, readRequest{call.key.offset, call.key.length, uint8(call.priority.Load())}, call.key.mode)
+		}
+		return
+	}
 	for offset := 0; offset < int(call.key.length); {
 		count, release, err := s.reserve(call, int(call.key.length)-offset)
 		if err != nil {
