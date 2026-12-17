@@ -29,7 +29,7 @@ func (s *pendingLiveLayout) RunAtContext(ctx context.Context, off, limit uint64)
 // Disconnecting a registration must drain both blocked lookups and queued
 // reads without closing the shared pin or cancelling the next registration.
 func TestRaceLiveFrozenLayoutCancellation(t *testing.T) {
-	for _, path := range []string{"root", "overlay", "layered", "layered-read"} {
+	for _, path := range []string{"root", "overlay", "layered", "layered-read", "holder-cascade"} {
 		t.Run(path, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				raw := publishSource(t, bytes.Repeat([]byte{7}, 4096))
@@ -41,6 +41,8 @@ func TestRaceLiveFrozenLayoutCancellation(t *testing.T) {
 				defer view.Close()
 				var src sparse.Source = &liveFrozenSource{Source: view}
 				switch path {
+				case "holder-cascade":
+					src = &liveHolderSource{Stream: &liveReader{Stream: pending, release: func() {}}}
 				case "root":
 					cfg, _ := publishPortable(t, "")
 					first, err := sandboxfile.BuildSourceContext(t.Context(), view, nil, cfg)

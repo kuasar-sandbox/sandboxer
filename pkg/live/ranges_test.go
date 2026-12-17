@@ -448,3 +448,65 @@ func TestRangePrefixProgressAndPartialReopen(t *testing.T) {
 		t.Fatalf("opened %d, probes %d", opens.Load(), src.layoutCalls.Load())
 	}
 }
+
+func TestRaceRangeHandoffDoesNotPublishRetiredLayout(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const page = 4096
+	initial := &rangeProbe{&testSparse{size: 3 * page, unit: page}, func(ctx context.Context, off, n uint64) error {
+		if off == page {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}}
+	local, err := sparse.NewSource(bytes.NewReader(append(make([]byte, 2*page), sequence(2*page, page)...)), 3*page, []sparse.Extent{{Size: page}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := NewSwitchingSource(Metadata{Ref: testRef(t, "image/zero"), Role: "image", Entry: "image", Size: 3 * page}, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mid.Close()
+	// Expose only the last part of an explicit zero before the switch.
+	old, err := mid.RunAt(page+1024, page-1024)
+	if err != nil || old.Kind() != sparse.Zero {
+		t.Fatalf("original zero %v %v", old, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mid.RunAtContext(ctx, page, page)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := mid.SwitchLocal(&switchingTestBackend{Source: local, closed: make(chan struct{})}); err != nil {
+		t.Fatal(err)
+	}
+	// The local encoding stores the zero as data. A delayed RPC must not
+	// change the prefix now exposed to another registration.
+	prefix, err := mid.RunAt(page, page)
+	close(release)
+	if err != nil || prefix.Kind() != sparse.Data || prefix.End() != old.Offset() {
+		t.Fatalf("local prefix %v %v", prefix, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mid.WaitRemoteDrained()
+	for _, r := range []sparse.Run{old, prefix} {
+		got, err := mid.RunAtContext(Background(ctx), r.Offset(), page)
+		if err != nil || got.Kind() != r.Kind() || got.End() != r.End() {
+			t.Fatalf("unstable layout %v %v", got, err)
+		}
+	}
+}

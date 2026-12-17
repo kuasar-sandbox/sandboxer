@@ -35,6 +35,7 @@ type sourceBackend struct {
 	stream   fetch.Stream
 	users    int
 	retired  bool
+	local    bool
 	complete bool
 	drained  chan struct{}
 }
@@ -166,37 +167,18 @@ func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (
 	if limit == 0 {
 		return nil, errors.New("live: zero run limit")
 	}
-	if s.ranges != nil {
-		run, hit, err := s.ranges.find(off, off+min(limit, s.Size()-off), readPriority(ctx) == 1)
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return switchingRun{s, off, run.end, run.kind}, nil
-		}
-		limit = run.end - off
-	}
 	if s.presence != nil || s.ranges != nil {
-		backend, err := s.acquireBackend()
-		if err != nil {
-			return nil, err
-		}
-		defer s.releaseBackend(backend)
-		limit = min(limit, s.Size()-off)
-		run, err := carrier.RunAtContext(ctx, backend.stream, off, limit)
-		if err != nil {
-			return nil, err
-		}
-		if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit || run.Kind() > sparse.Data {
-			return nil, ErrProtocol
-		}
-		if s.ranges != nil {
-			if err := s.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
+		for {
+			backend, err := s.acquireBackend()
+			if err != nil {
 				return nil, err
 			}
+			run, retry, err := s.backendRun(ctx, backend, off, min(limit, s.Size()-off))
+			s.releaseBackend(backend)
+			if !retry {
+				return run, err
+			}
 		}
-		// Never let a run keep the old writer or RPC stream after this call.
-		return switchingRun{s, off, run.End(), run.Kind()}, nil
 	}
 	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > off })
 	if i == len(s.layout) {
@@ -204,6 +186,45 @@ func (s *SwitchingSource) RunAtContext(ctx context.Context, off, limit uint64) (
 	}
 	r := s.layout[i]
 	return switchingRun{s, off, min(r.end, off+min(limit, s.Size()-off)), r.kind}, nil
+}
+
+// backendRun borrows a single backend for the lookup. Never hold the switch
+// lock across I/O. If the backend retired, repeat against the current one.
+func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend, off, limit uint64) (sparse.Run, bool, error) {
+	if s.ranges != nil {
+		// A follower may have exposed only part of a logical Zero when the
+		// verified local carrier starts serving it as zero-filled Data. Preserve
+		// every published boundary and consult local storage only for gaps.
+		capture := !backend.local && readPriority(ctx) == 1
+		run, hit, err := s.ranges.find(off, off+limit, capture)
+		if err != nil {
+			return nil, false, err
+		}
+		if hit {
+			return switchingRun{s, off, run.end, run.kind}, false, nil
+		}
+		limit = run.end - off
+	}
+	run, err := carrier.RunAtContext(ctx, backend.stream, off, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	if run == nil || run.Offset() != off || run.End() <= off || run.End() > off+limit || run.Kind() > sparse.Data {
+		return nil, false, ErrProtocol
+	}
+	if s.ranges != nil {
+		// Publish atomically with respect to SwitchLocal. A late result cannot
+		// override an interval already served by the new backend.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if backend != s.active {
+			return nil, true, nil
+		}
+		if err := s.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
+			return nil, false, err
+		}
+	}
+	return switchingRun{s, off, run.End(), run.Kind()}, false, nil
 }
 
 type switchingRun struct {
@@ -262,7 +283,7 @@ func (s *SwitchingSource) SwitchLocal(local fetch.Stream) error {
 		return io.ErrClosedPipe
 	}
 	old := s.active
-	s.active = &sourceBackend{stream: local, drained: make(chan struct{})}
+	s.active = &sourceBackend{stream: local, local: true, drained: make(chan struct{})}
 	s.retireLocked(old, true)
 	return nil
 }
