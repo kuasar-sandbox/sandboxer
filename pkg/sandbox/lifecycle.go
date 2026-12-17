@@ -45,17 +45,18 @@ import (
 
 // RunOptions controls a single sandbox-ctl run invocation.
 type RunOptions struct {
-	throttle                 *throttleDrain
-	HolderExecutable         string // installed sandbox-ctl; resolved before a frozen capture
-	RunID                    string // exact execution identity, independent of retained disks
-	runtime                  *Runtime
-	captureAttempt           *captureAttempt
-	memoryAsyncDisabled      bool
-	memoryLayout             snapshot.MemoryLayout
-	memoryLogf               func(string, ...any)
-	captureMemory            func(context.Context) (*memory.CaptureView, error)
-	EnableCheckpoint         bool
-	CheckpointMode           string // local|bundle for newly saved checkpoint data
+	throttle            *throttleDrain
+	HolderExecutable    string // installed sandbox-ctl; resolved before a frozen capture
+	RunID               string // exact execution identity, independent of retained disks
+	runtime             *Runtime
+	captureAttempt      *captureAttempt
+	memoryAsyncDisabled bool
+	memoryLayout        snapshot.MemoryLayout
+	memoryLogf          func(string, ...any)
+	captureMemory       func(context.Context) (*memory.CaptureView, error)
+	EnableCheckpoint    bool
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode           string
 	LiveFrom                 []live.Input
 	LiveFiles                map[int]*os.File
 	LiveRefs                 []string // Complete inventory from the same Live publication.
@@ -155,7 +156,6 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	if err != nil {
 		return -1, err
 	}
-	opts.CheckpointMode = mode
 	if err := ValidateCheckpointCapacity(opts.Cfg, opts.EnableCheckpoint); err != nil {
 		return -1, err
 	}
@@ -207,7 +207,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		if storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
 		}
-		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: opts.CheckpointMode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(opts.Cfg), Executable: opts.HolderExecutable})
+		owner, err := storage.NewLiveOwner(context.Background(), artifact.LiveOptions{Directory: filepath.Join(DefaultBaseDir(opts.BaseRoot, opts.PathID), "checkpoint"), Owner: opts.SandboxID, Mode: mode, EnableCheckpoint: opts.EnableCheckpoint, Inputs: opts.LiveFrom, Files: opts.LiveFiles, Refs: opts.LiveRefs, RequiredRefs: artifact.KnownLiveRefs(opts.Cfg), Executable: opts.HolderExecutable})
 		if err != nil {
 			return -1, err
 		}
@@ -1059,35 +1059,36 @@ type SnapshotHandler struct {
 	checkpointOwnershipReady chan struct{}
 	checkpointOwnershipErr   error
 	EnableCheckpoint         bool
-	CheckpointMode           string // local|bundle for newly saved checkpoint data
-	CheckpointDir            string // derived from the owning VM BaseDir
-	usageSampler             *usage.Sampler
-	Cfg                      *config.SandboxConfig
-	PortableConfig           *config.PortableSandboxConfig
-	SourceBinding            *RunSourceBinding
-	MemoryBinding            *MemorySourceBinding
-	ManifestCfg              *config.ManifestConfig   // storage settings for local/bundle capture
-	Storage                  *artifact.ProcessStorage // borrowed exact Live/checkpoint resolution scope
-	Fetcher                  fetch.Fetcher
-	BundleReader             *manifestbundle.Reader
-	BundleFetcher            *manifestbundle.ManifestFetcher
-	RefLocations             config.RefLocations
-	CustomerKeyFn            ingest.CustomerKeyFunc
-	LocalCodec               tarstream.Codec
-	LocalRequired            bool
-	SandboxID                string // required: snapshot.Take rejects empty
-	Memfd                    *memory.Memfd
-	Disks                    []SnapDiskRef   // writable diffs to capture, logical order (root, then data disks)
-	Servers                  []*vhost.Server // all vhost servers (quiesced together around the dump)
-	CHSock                   string
-	RunDir                   string
-	Pinger                   *guestlink.Pinger        // optional; if non-nil, paused around quiesce/Take
-	Forwarder                *Forwarder               // optional; if non-nil, paused + active relays collapsed around quiesce
-	Reattach                 func() error             // optional; re-establishes the stdio MUX whenever a snapshot attempt resumes
-	Memory                   *resctl.MemoryController // optional; blocks local Budget mutation across capture
-	CHProcess                func() processSignaler   // late-bound after CH starts; used to guarantee destroy completion
-	Context                  context.Context
-	Logf                     func(string, ...any)
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode string
+	CheckpointDir  string // derived from the owning VM BaseDir
+	usageSampler   *usage.Sampler
+	Cfg            *config.SandboxConfig
+	PortableConfig *config.PortableSandboxConfig
+	SourceBinding  *RunSourceBinding
+	MemoryBinding  *MemorySourceBinding
+	ManifestCfg    *config.ManifestConfig   // storage settings for local/bundle capture
+	Storage        *artifact.ProcessStorage // borrowed exact Live/checkpoint resolution scope
+	Fetcher        fetch.Fetcher
+	BundleReader   *manifestbundle.Reader
+	BundleFetcher  *manifestbundle.ManifestFetcher
+	RefLocations   config.RefLocations
+	CustomerKeyFn  ingest.CustomerKeyFunc
+	LocalCodec     tarstream.Codec
+	LocalRequired  bool
+	SandboxID      string // required: snapshot.Take rejects empty
+	Memfd          *memory.Memfd
+	Disks          []SnapDiskRef   // writable diffs to capture, logical order (root, then data disks)
+	Servers        []*vhost.Server // all vhost servers (quiesced together around the dump)
+	CHSock         string
+	RunDir         string
+	Pinger         *guestlink.Pinger        // optional; if non-nil, paused around quiesce/Take
+	Forwarder      *Forwarder               // optional; if non-nil, paused + active relays collapsed around quiesce
+	Reattach       func() error             // optional; re-establishes the stdio MUX whenever a snapshot attempt resumes
+	Memory         *resctl.MemoryController // optional; blocks local Budget mutation across capture
+	CHProcess      func() processSignaler   // late-bound after CH starts; used to guarantee destroy completion
+	Context        context.Context
+	Logf           func(string, ...any)
 
 	diskRefsMu sync.RWMutex // protects copies of the active disk list during online checkpoint listing
 	capture    captureGate
@@ -1359,7 +1360,7 @@ func handleExportRequest(
 		return ctl.Response{}, err
 	}
 	opts.namedCheckpoint = req.CheckpointID != ""
-	mode, err := req.SnapshotMode()
+	mode, err := captureMode(req, opts)
 	if err != nil {
 		return ctl.Response{}, err
 	}
@@ -1895,7 +1896,7 @@ func handleSnapshotRequest(
 			err = errors.Join(err, dependencyPlan.Close())
 		}
 	}()
-	if snapshotMode == ctl.SnapshotModeBundle && save == nil {
+	if snapshotMode == ctl.SnapshotModeBundle {
 		bundleAdmission, err = opts.ManifestCfg.WriteAdmission(ctx)
 		if err != nil {
 			return ctl.Response{}, fmt.Errorf("snapshot Bundle admission: %w", err)
@@ -1924,12 +1925,7 @@ func handleSnapshotRequest(
 	// Construct the sink before quiesce as well: malformed manifest/store
 	// configuration must not be discovered only after the guest is frozen.
 	var sink snapshot.ArtifactSink
-	if save != nil && snapshotMode == ctl.SnapshotModeBundle {
-		sink, err = save.newSink()
-		if err != nil {
-			return ctl.Response{}, err
-		}
-	} else if snapshotMode == ctl.SnapshotModeBundle {
+	if bundleSink != nil {
 		sink = bundleSink
 	} else {
 		sink = snapshot.NewFileSink(req.OutDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, logf)

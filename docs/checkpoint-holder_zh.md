@@ -1,3 +1,5 @@
+[English](checkpoint-holder.md) | [简体中文](checkpoint-holder_zh.md)
+
 # 整机检查点 Holder
 
 带内存和纯磁盘的终止式整机检查点共用一份不可变捕获清单。独立 Holder 能提供全部
@@ -6,6 +8,11 @@
 
 普通 snapshot/export 和 Builder 输出保持原有行为。纯磁盘 --resume 和单盘捕获
 保持同步，但冻结前须完成磁盘接管。带内存的命名捕获不支持 --resume。
+
+新启动的受管检查点 Holder 无需格式参数。E 和 S 描述使用 local tarstream，
+遵循本地加密配置。磁盘和原生内存版本使用 DIFF。仅在显式[接收 Live 制品](artifacts_zh.md)
+时使用 `holder --mode local|bundle`。升级期间，Holder 仍接受旧进程传入的
+`--checkpoint-mode`，包括旧版内存交接。
 
 ## 可读性与磁盘归属
 

@@ -310,7 +310,13 @@ PY_MEMORY_ENOSPC
 }
 
 case_phase_begin capture-retirement-and-enospc
-start cold "$PATH_ID" --config "$WORK/cold.yaml" --enable-checkpoint --checkpoint-mode "$FIRST_FORMAT"
+# Exercise the new defaults, the legacy bundle option, and explicit legacy
+# local on the branch below. All must save the same local E/S representation.
+cold_mode=()
+restore_mode=()
+if [ "$FIRST_FORMAT" = bundle ]; then cold_mode=(--checkpoint-mode bundle); fi
+if [ "$SECOND_FORMAT" = bundle ]; then restore_mode=(--checkpoint-mode bundle); fi
+start cold "$PATH_ID" --config "$WORK/cold.yaml" --enable-checkpoint "${cold_mode[@]}"
 FIRST_RUN=$RUN_PID
 capture first
 S_FIRST="$(snapshot_path first)"
@@ -321,7 +327,7 @@ check_pending_memory initial
 wait_memory_enospc
 
 case_phase_begin restore-publish-and-second-capture
-start resumed "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"
+start resumed "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_FIRST" --enable-checkpoint "${restore_mode[@]}"
 SECOND_RUN=$RUN_PID
 check_memory resumed
 python3 - "$RUN_ROOT/$PATH_ID" "$SID" "$OUT/resumed-run-identity.json" <<'PY'
@@ -331,8 +337,8 @@ a,b=run.lstat(),pid.lstat()
 json.dump({'run':[a.st_dev,a.st_ino], 'pid_file':[b.st_dev,b.st_ino], 'pid':pid.read_text()},open(sys.argv[3],'w'))
 PY
 # A portable publisher must consume the frozen view while the disk is blocked.
-# Both frozen memory and disk DIFF produce new payloads. Verify both follow
-# the publication mode even when the descriptor used the opposite format.
+# Both frozen memory and disk DIFF produce new payloads. Verify the delivery
+# mode independently of the instance's legacy Live receive option.
 PUBLISH_FORMAT=local
 [ "$FIRST_FORMAT" != local ] || PUBLISH_FORMAT=bundle
 "$BIN/sandbox-ctl" publish --json --manifest-config "$WORK/publish.yaml" --mode "$PUBLISH_FORMAT" \
@@ -451,28 +457,24 @@ assert set(records)=={'first','second','third'},records
 assert len({r['memory_id'] for r in records.values()})==3,records
 assert records['second']['deleted'],records['second']
 PY
-python3 - "$CP_DIR" "$FIRST_FORMAT" "$SECOND_FORMAT" <<'PY'
-from holder_records import capture, captures, read_capture, alive, wait_complete
-import json,pathlib,sys,tarfile,zipfile
+python3 - "$CP_DIR" <<'PY'
+from holder_records import captures
+import pathlib,sys,tarfile
 root=pathlib.Path(sys.argv[1]);records={r['checkpoint_id']:r for r in captures(root)}
-for checkpoint,mode in zip(('first','third'),sys.argv[2:4]):
+for checkpoint in ('first','third'):
     r=records[checkpoint]
     assert r['runtime_retired'] and r['file_ready'] and not r.get('deleted'),r
     assert r['holder'] is None and r['provider']['ref']==r['payload_ref'],r
-    ref=r['payload_ref']
-    if r['memory_version']:
-        v=r['memory_version']
-        assert ref == '@kuasar.memory.'+r['memory_id'],r
-        path=root/'memory'/'diffs'/(v['diff_id']+'.diff')
-        assert path.read_bytes()[:10] == b'\x89KDXTS1\n\x00\x04',path
-        assert r['versions'] == [{'path':'memory/diffs/'+v['diff_id']+'.diff','diff_id':v['diff_id'],'checkpoint_id':checkpoint}],r
-        continue
-    assert ref.startswith('file://'),ref
-    name=ref[7:].split('@',1)[0];path=pathlib.Path(name)
-    assert not path.is_absolute() and '..' not in path.parts and path.parts[0]=='.holder',ref
-    assert (root/path).resolve().is_relative_to(root.resolve()) and (root/path).is_file(),ref
-    if mode=='bundle':assert '@manifest:' in ref and zipfile.is_zipfile(root/name),ref
-    else:assert '@digest:' in ref and tarfile.is_tarfile(root/name),ref
+    for ref in (r['sandbox_ref'],r['snapshot_ref']):
+        assert ref.startswith('file://') and '@digest:' in ref and '@manifest:' not in ref,ref
+        name=ref[7:].split('@',1)[0]
+        assert name==pathlib.Path(name).name and tarfile.is_tarfile(root/name),ref
+    v=r['memory_version']
+    assert v and r['payload_ref']=='@kuasar.memory.'+r['memory_id'],r
+    path=root/'memory'/'diffs'/(v['diff_id']+'.diff')
+    with path.open('rb') as f:
+        assert f.read(10) == b'\x89KDXTS1\n\x00\x04',path
+    assert r['versions'] == [{'path':'memory/diffs/'+v['diff_id']+'.diff','diff_id':v['diff_id'],'checkpoint_id':checkpoint}],r
 PY
 case_phase_begin materialized-restore
 start next-resume "$PATH_ID" --config "$WORK/restore.yaml" --restore "$S_THIRD" --enable-checkpoint --checkpoint-mode "$SECOND_FORMAT"

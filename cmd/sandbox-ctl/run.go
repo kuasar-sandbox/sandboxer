@@ -48,7 +48,7 @@ func runCmd(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 
 	enableCheckpoint := fs.Bool("enable-checkpoint", false, "retain versioned writable disks in BaseRoot/PathID/checkpoint")
-	checkpointMode := fs.String("checkpoint-mode", "", "carrier for new checkpoint data: local|bundle (default local; requires --enable-checkpoint)")
+	checkpointMode := fs.String("checkpoint-mode", "", "deprecated: local|bundle only for automatic Live reception and BindDisk. New checkpoints use local (requires --enable-checkpoint)")
 	prestarted := fs.Bool("live-prestarted", false, "use a prestarted checkpoint receiver for a deferred Live slot bind")
 	var liveInputs liveInputFlags
 	fs.Var(&liveInputs, "live-from", "Live source [name=]uds:/path|tcp:host:port|fd:N (repeatable; requires --enable-checkpoint)")
@@ -384,7 +384,7 @@ func runCmd(args []string) int {
 	if restoreR != "" {
 		return runRestore(ctx, cfg, presence, manifestCfg, restoreR,
 			*sandboxID, *pathID, chBin, rd, br, *statsJSON, stdioMode, *pingFatal, *statsInterval, forwards, refLocations,
-			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{Checkpoint: *enableCheckpoint, Mode: mode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
+			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{Checkpoint: *enableCheckpoint, Mode: *checkpointMode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
 	}
 
 	var sourceLaunch sandbox.LaunchSpec
@@ -417,7 +417,7 @@ func runCmd(args []string) int {
 
 	exit, err := sandbox.Run(ctx, sandbox.RunOptions{
 		EnableCheckpoint:   *enableCheckpoint,
-		CheckpointMode:     mode,
+		CheckpointMode:     *checkpointMode,
 		CurrentRun:         currentRun,
 		RunID:              *currentRunID,
 		Cfg:                cfg,

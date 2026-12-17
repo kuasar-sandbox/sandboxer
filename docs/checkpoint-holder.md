@@ -1,3 +1,5 @@
+[English](checkpoint-holder.md) | [简体中文](checkpoint-holder_zh.md)
+
 # Whole-machine checkpoint holders
 
 A terminal whole-machine checkpoint, with or without memory, commits one immutable
@@ -10,6 +12,12 @@ This applies to named whole-machine checkpoints. Ordinary snapshot/export and
 Builder output keep their existing behavior. Disk-only captures with --resume
 and single-disk captures remain synchronous. They wait for disk ownership before
 freezing. Named memory captures do not support --resume.
+
+New managed checkpoint Holders take no format argument. E and S descriptors
+use local tarstream under the configured local encryption policy. The disk
+and native memory versions use DIFF. Only explicit [Live reception](artifacts.md)
+accepts `holder --mode local|bundle`. During upgrades, the Holder still accepts
+`--checkpoint-mode` from an older process, including the legacy memory handoff.
 
 ## Availability and ownership
 

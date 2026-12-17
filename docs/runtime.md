@@ -803,8 +803,12 @@ Managed versions use `checkpoint create --checkpoint ID --snapshot=true` in the 
 
 ### Named checkpoint memory saving
 
-Start cold or restored instances with `--enable-checkpoint --checkpoint-mode=local|bundle`
-(default `local`). `checkpoint create --checkpoint ID --snapshot=true` commits
+Start cold or restored instances with `--enable-checkpoint`. Automatic Live
+reception and BindDisk default to local. The deprecated `--checkpoint-mode`
+and SDK `CheckpointMode` affect only those receivers. To use Bundle, prestart
+a [Live Holder](artifacts.md) with `--mode bundle`. New checkpoint descriptors
+always use local with the configured `crypto.local` policy.
+`checkpoint create --checkpoint ID --snapshot=true` commits
 an immutable memory object and its S/E pair in the owner-derived directory. The ID
 is shared with the disk checkpoint. Memory checkpoint creation cannot resume the
 old VM and rejects per-operation `--mode`; ordinary snapshot/export/publish keep
@@ -849,8 +853,11 @@ defines CID accounting and restart recovery.
 also call `Runtime.WaitMemorySave` to join that Runtime's physical cleanup and
 final capture responses; this method no longer waits for the independent
 Holder's save. SDK embedders must configure a matching Holder executable and keep
-the Runtime process alive until its own cleanup completes. The launcher reads
-only the first complete ready line and reaps the child asynchronously. Lost ready
+the Runtime process alive until its own cleanup completes. If multiple versions
+are installed, set `RestoreSpec.HolderExecutable` to the absolute path of the
+matching `sandbox-ctl`. Restore uses it for initial Live reception and for later
+BindDisk and checkpoint saves. Older binaries may reject `holder --mode bundle`.
+The launcher reads only the first complete ready line and reaps the child asynchronously. Lost ready
 output is reconciled against exact object records and the actual provider process.
 
 Write failures preserve a valid source and retry. Once payload encoding succeeds,
@@ -1172,7 +1179,7 @@ Cold `--from` uses the target kernel/runtime and creates a new C0 while preservi
 ## CLI mutual exclusion
 
 - Ordinary snapshot/export requires `--output` and accepts no upload or checkpoint-creation options.
-- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every checkpoint create rejects mode. Select the instance format with `run --enable-checkpoint --checkpoint-mode=local|bundle`.
+- Checkpoint create defaults to no memory; memory policy requires `snapshot=true`, and every checkpoint create rejects mode. Select the delivery format with `publish --mode local|bundle`.
 - Publish accepts frozen sources only; `--output` and `--to-ref-location` are exclusive. Assembly uses `--from` and `--config`.
 - Irrelevant options are rejected before I/O even when explicitly false, empty or equal to their default.
 

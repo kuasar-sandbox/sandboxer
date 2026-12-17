@@ -336,7 +336,10 @@ func (o *LiveOwner) missingRefs(ctx context.Context, input live.Input, refs []st
 	return missing, nil
 }
 func (o *LiveOwner) launchBatch(ctx context.Context, input live.Input, refs []string, files map[int]*os.File) error {
-	args := []string{"--checkpoint-dir", filepath.Dir(o.directory), "--checkpoint-mode", o.mode, "--json", "--automatic"}
+	args := []string{"--checkpoint-dir", filepath.Dir(o.directory), "--json", "--automatic"}
+	if o.mode == "bundle" {
+		args = append(args, "--mode", o.mode)
+	}
 	var inherited []*os.File
 	endpoint := input.Endpoint.String()
 	if input.Endpoint.Network == "fd" {

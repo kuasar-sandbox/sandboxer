@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"io"
 	"log"
@@ -98,14 +100,16 @@ type PostSpawnCtx struct {
 // callers (sandbox.Run / restore.Run) keep their own thin front-half
 // (config resolution, cgroup, controller admit) and converge here.
 type VMParams struct {
-	RunID              string // new Host execution identity, never restored from Guest memory
-	DiskStorage        *artifact.ProcessStorage
-	DiskCache          *diffstore.Cache
-	DiskIO             *vhost.IOController // runtime-wide rate policy; nil means unrestricted
-	DiskCurrentRun     *artifact.CurrentRun
-	DiskPlan           *CheckpointDiskPlan
-	EnableCheckpoint   bool
-	CheckpointMode     string                    // local|bundle for newly saved checkpoint data
+	RunID            string // new Host execution identity, never restored from Guest memory
+	DiskStorage      *artifact.ProcessStorage
+	DiskCache        *diffstore.Cache
+	DiskIO           *vhost.IOController // runtime-wide rate policy; nil means unrestricted
+	DiskCurrentRun   *artifact.CurrentRun
+	DiskPlan         *CheckpointDiskPlan
+	HolderExecutable string // explicit executable for Holder launches after restore
+	EnableCheckpoint bool
+	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
+	CheckpointMode     string
 	CheckpointOwner    *diffstore.DirectoryOwner // borrowed target owner, separate from source export pins
 	owner              *Runtime
 	Ctx                context.Context
@@ -246,6 +250,17 @@ type SnapDiskRef struct {
 	CheckError        func() error
 }
 
+// Cold starts already have a populated RuntimeSpec. Restore reconstructs it
+// for subsequent disk binds and checkpoint saves, including detached Holders.
+func (s *RuntimeSpec) restoreDisks(p *VMParams, restoredShapes []RuntimeDiskSpec) {
+	s.Disks = restoredShapes
+	s.CurrentRun = p.DiskCurrentRun
+	s.EnableCheckpoint = p.EnableCheckpoint
+	s.CheckpointMode = p.CheckpointMode
+	s.HolderExecutable = p.HolderExecutable
+	s.checkpointPlan = p.DiskPlan
+}
+
 // ServeAndWait owns the half of the sandbox lifecycle that is identical
 // between cold start and restore: memfd + uffd va_report handler,
 // vhost-blk backends, the launch server (guest→host mem_report /
@@ -262,7 +277,12 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			p.CheckpointMode = p.owner.spec.CheckpointMode
 		}
 	}
-	mode, modeErr := NormalizeCheckpointMode(enabled, p.CheckpointMode)
+	// Cold start and restore already diagnosed the option at their entry points.
+	resolve := checkpointmode.Normalize
+	if p.owner == nil && (p.Ctx == nil || !HasRuntimeOwner(p.Ctx)) {
+		resolve = checkpointmode.ForInstance
+	}
+	mode, modeErr := resolve(enabled, p.CheckpointMode)
 	if modeErr != nil {
 		return -1, modeErr
 	}
@@ -958,11 +978,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		}
 		r.diskFatal = reportReadFatal
 		if restoreSet != nil {
-			r.spec.Disks = restoredShapes
-			r.spec.CurrentRun = p.DiskCurrentRun
-			r.spec.EnableCheckpoint = p.EnableCheckpoint
-			r.spec.CheckpointMode = p.CheckpointMode
-			r.spec.checkpointPlan = p.DiskPlan
+			r.spec.restoreDisks(&p, restoredShapes)
 			r.checkpointOwner = p.CheckpointOwner
 			defer func() { r.checkpointOwner = nil }()
 			r.sandboxID = p.SandboxID

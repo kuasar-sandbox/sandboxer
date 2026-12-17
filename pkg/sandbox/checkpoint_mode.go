@@ -3,34 +3,26 @@ package sandbox
 import (
 	"fmt"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
+
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
-// NormalizeCheckpointMode fixes the carrier of newly saved checkpoint data for
-// one instance. Existing carriers retain their encoding. An empty mode selects
-// local when checkpointing is enabled, and remains empty otherwise.
+// NormalizeCheckpointMode validates the legacy automatic Live receive option.
+//
+// Deprecated: enable checkpointing without a mode. For explicit Live reception,
+// set the mode on the receiving Holder.
 func NormalizeCheckpointMode(enabled bool, mode string) (string, error) {
-	if !enabled {
-		if mode != "" {
-			return "", fmt.Errorf("checkpoint mode requires enable-checkpoint")
-		}
-		return "", nil
-	}
-	switch mode {
-	case "", ctl.SnapshotModeLocal:
-		return ctl.SnapshotModeLocal, nil
-	case ctl.SnapshotModeBundle:
-		return mode, nil
-	default:
-		return "", fmt.Errorf("invalid checkpoint mode %q: expected local or bundle", mode)
-	}
+	return checkpointmode.Normalize(enabled, mode)
 }
 
 func captureMode(req ctl.Request, opts RunOptions) (string, error) {
-	if req.CheckpointID != "" && req.Type == ctl.TypeCheckpointSnapshotRequest {
-		return NormalizeCheckpointMode(opts.EnableCheckpoint, opts.CheckpointMode)
+	if req.CheckpointID != "" {
+		// Named E and S descriptors always use the local codec policy.
+		_, err := checkpointmode.Normalize(opts.EnableCheckpoint, opts.CheckpointMode)
+		return ctl.SnapshotModeLocal, err
 	}
 	return req.SnapshotMode()
 }

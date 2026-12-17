@@ -3,10 +3,13 @@ package sandbox
 import (
 	"context"
 	"fmt"
-	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"strings"
 	"testing"
 
+	"os"
+	"path/filepath"
+
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 )
 
@@ -82,4 +85,52 @@ func TestCheckpointCapacityUsesFinalCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCaptureModeIndependentOfLegacyLivePolicy(t *testing.T) {
+	for _, legacy := range []string{"", "local", "bundle"} {
+		opts := RunOptions{EnableCheckpoint: true, CheckpointMode: legacy}
+		for _, kind := range []string{ctl.TypeCheckpointSnapshotRequest, ctl.TypeCheckpointExportRequest} {
+			mode, err := captureMode(ctl.Request{Type: kind, CheckpointID: "managed"}, opts)
+			if err != nil || mode != ctl.SnapshotModeLocal {
+				t.Fatalf("%s checkpoint, legacy %q: %q %v", kind, legacy, mode, err)
+			}
+		}
+		for _, kind := range []string{ctl.TypeSnapshotRequest, ctl.TypeExportRequest} {
+			mode, err := captureMode(ctl.Request{Type: kind, Mode: ctl.SnapshotModeBundle}, opts)
+			if err != nil || mode != ctl.SnapshotModeBundle {
+				t.Fatalf("ordinary %s, legacy %q: %q %v", kind, legacy, mode, err)
+			}
+		}
+	}
+}
+
+// A restored SDK runtime must use the explicit executable even when there
+// is no sandbox-ctl in PATH. Exercise the actual detached save in the caller.
+func restoredCheckpointRuntime(t *testing.T, mode string) *Runtime {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+	r := &Runtime{}
+	params := VMParams{EnableCheckpoint: true, CheckpointMode: mode, HolderExecutable: checkpointHandoffBinary(t, mode)}
+	r.spec.restoreDisks(&params, nil)
+	return r
+}
+
+// Check the new handoff argv, then simulate an already-running old launcher
+// adding its legacy option before exec of the newly installed Holder.
+func checkpointHandoffBinary(t *testing.T, legacy string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sandbox-ctl")
+	if err := os.Symlink(testHolderBinary, path+".real"); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nfor arg do case \"$arg\" in --mode|--checkpoint-mode|--mode=*|--checkpoint-mode=*) exit 2;; esac; done\n"
+	script += "exec \"$0.real\" \"$@\""
+	if legacy != "" {
+		script += " --checkpoint-mode " + legacy
+	}
+	if err := os.WriteFile(path, []byte(script+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

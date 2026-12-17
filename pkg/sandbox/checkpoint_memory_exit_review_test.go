@@ -64,10 +64,7 @@ func TestExitedManagedHolderResolvesSplitBeforeReplacement(t *testing.T) {
 			}
 			defer save.file.Close()
 			defer save.releasePreparation()
-			sink, err := save.newSink()
-			if err != nil {
-				t.Fatal(err)
-			}
+			sink := snapshot.NewFileSink(opts.checkpointDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, opts.memoryLogf)
 			defer sink.Close()
 			cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: "manifest://" + strings.Repeat("a", 64)})
 			if err != nil {

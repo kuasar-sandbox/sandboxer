@@ -29,11 +29,11 @@ import (
 // No VMM is needed to verify that encoding does not change the frozen layer or
 // require a final payload before the initial checkpoint is readable.
 func TestCheckpointMemorySaveFormats(t *testing.T) {
-	binary := testHolderBinary
 	for _, tc := range []struct {
 		name, mode                    string
 		encrypted, required, noConfig bool
 	}{
+		{name: "default"},
 		{name: "local", mode: ctl.SnapshotModeLocal},
 		{name: "bundle", mode: ctl.SnapshotModeBundle},
 		{name: "local-sdk-required-manifest-off", mode: ctl.SnapshotModeLocal, encrypted: true, required: true},
@@ -43,6 +43,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := tc.mode
+			runtime := restoredCheckpointRuntime(t, mode)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			directory := t.TempDir()
@@ -62,7 +63,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			}
 			key := [32]byte{0x31, 0x72}
 			resolverClosed := false
-			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{spec: RuntimeSpec{HolderExecutable: binary}}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
+			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: runtime, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
 				CustomerKeyFn: func() ([32]byte, error) {
 					if resolverClosed {
 						return [32]byte{}, errors.New("borrowed resolver closed")
@@ -82,10 +83,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				t.Fatalf("prepare: %v %v", save, err)
 			}
 			defer save.abort()
-			sink, err := save.newSink()
-			if err != nil {
-				t.Fatal(err)
-			}
+			sink := snapshot.NewFileSink(opts.checkpointDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, opts.memoryLogf)
 			defer sink.Close()
 			cfgBytes, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: "manifest://" + strings.Repeat("a", 64)})
 			if err != nil {
@@ -111,8 +109,14 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 				}
 				return artifact.OpenFile(ctx, filepath.Join(directory, ref.Path), ref, cfg, func() ([32]byte, error) { return key, nil }, nil, opts.LocalCodec, opts.LocalRequired)
 			}
-			// Absorb already returns a fully readable local carrier, including
-			// for Bundle. The holder record therefore never stores a bare key.
+			want := "@digest:"
+			if tc.encrypted {
+				want = "@hmac:"
+			}
+			if strings.Contains(rootRef, "@manifest:") || !strings.Contains(rootRef, want) {
+				t.Fatalf("checkpoint S must use local: %s", rootRef)
+			}
+			// Read with the configured local encryption policy through the normal loader.
 			root, err := open(ctx, rootRef)
 			if err != nil {
 				t.Fatal(err)

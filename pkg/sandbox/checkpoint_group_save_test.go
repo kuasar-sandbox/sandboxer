@@ -64,7 +64,8 @@ func TestCheckpointGroupIndependentHolder(t *testing.T) {
 				if err = cow.Discard(4096, 4096); err != nil {
 					t.Fatal(err)
 				}
-				runtime := &Runtime{spec: RuntimeSpec{HolderExecutable: testHolderBinary}, checkpointOwner: owner}
+				runtime := restoredCheckpointRuntime(t, mode)
+				runtime.checkpointOwner = owner
 				opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, SandboxID: "sid", checkpointDir: dir, checkpointStorage: storage, runtime: runtime, PortableConfig: portable,
 					ManifestCfg: cfg, CustomerKeyFn: func() ([32]byte, error) { return key, nil }, LocalCodec: codec, LocalRequired: true, memoryLogf: t.Logf}
 				req := ctl.Request{CheckpointID: "C1"}
@@ -93,14 +94,7 @@ func TestCheckpointGroupIndependentHolder(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer save.group.releaseProducer()
-				makeSink, err := checkpointMemorySink(ctx, opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				sink, err := makeSink()
-				if err != nil {
-					t.Fatal(err)
-				}
+				sink := snapshot.NewFileSink(opts.checkpointDir, opts.SandboxID, opts.LocalCodec, opts.LocalRequired, opts.memoryLogf)
 				defer sink.Close()
 				source, err := sandboxfile.BuildCheckpointSource(ctx, portable, cp)
 				if err != nil {

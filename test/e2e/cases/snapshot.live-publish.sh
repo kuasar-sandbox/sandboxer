@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e-requires: ["docker","kvm","userfaultfd"]
 # Real CLI publication and VM cold/restore paths, all three transports, both
-# instance formats, capture of inherited Live layers, and offline reopen.
+# Live receive formats, capture of inherited Live layers, and offline reopen.
 set -euo pipefail
 umask 077
 source "${E2E_LIB:?}/common.sh"
@@ -67,7 +67,10 @@ def start(label, role, source, mode, livefrom=None, fd=None, live_refs=None):
         livefrom=None;fd=None
     args=[ctl,'run','--sandbox-id',label,'--path-id',label,'--run-root',str(runroot),'--base-root',str(baseroot),
           '--ch-binary',str(binary/'cloud-hypervisor'),'--manifest-config',str(keyfile),'--ref-location','fixture=file://'+str(work/'fixture'),
-          '--enable-checkpoint','--checkpoint-mode='+mode,'--console=off']
+          '--enable-checkpoint','--console=off']
+    # A run with a prestarted Holder reuses its pending or completed content.
+    # Only the legacy automatic Bundle case still supplies the old option.
+    if livefrom and mode=='bundle': args+=['--checkpoint-mode=bundle']
     if role=='initial': args+=['--config',str(coldfile)]
     else: args+=['--config',str(restore),'--from' if role=='E' else '--restore',source]
     if livefrom: args+=['--live-from',livefrom]
@@ -88,7 +91,7 @@ def capture(label, path, memory, resume=False):
     if resume: args+=['--resume']
     report=json.loads(command(label,args));event(label+'.freeze-return',report=report)
     role='snapshotRef' if memory else 'sandboxRef'
-    raw=report[role]; assert raw.startswith('file://'),report
+    raw=report[role]; assert raw.startswith('file://') and '@digest:' in raw and '@manifest:' not in raw,report
     return str(baseroot/path/'checkpoint'/raw[7:].split('@',1)[0])
 def publication(source, label, transport, expected, disk=None):
     peer=None; connection=None
@@ -122,7 +125,12 @@ def publication(source, label, transport, expected, disk=None):
     return proc,report,peer,endpoint
 def prestart_holder(label, mode, endpoint, fd, refs):
     directory=baseroot/label/'checkpoint';directory.mkdir(parents=True,exist_ok=True)
-    args=[ctl,'holder','--checkpoint-dir',str(directory),'--checkpoint-mode',mode,'--manifest-config',str(keyfile),'--live-from',endpoint,'--json']
+    # Keep an old launcher in the FD matrix to check upgrade compatibility.
+    mode_arg='--checkpoint-mode' if fd is not None else '--mode'
+    args=[ctl,'holder','--checkpoint-dir',str(directory),mode_arg,mode,'--manifest-config',str(keyfile),'--live-from',endpoint,'--json']
+    if fd is not None and mode=='local':
+        # A transitional launcher may pass both spellings with the same value.
+        args+=['--mode',mode]
     for ref in refs:args+=['--live-ref',ref]
     with (out/(label+'.holder.log')).open('wb') as log:
         proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=log,pass_fds=() if fd is None else (fd,))
@@ -228,7 +236,7 @@ try:
                 publisher,report,peer,endpoint=publication(source,label+'-service',transport,expected)
                 ref=report['sandboxRef' if role=='E' else 'snapshotRef']
                 try:
-                    receiver,status=start(label,role,ref,mode,endpoint if peer is None else 'fd:'+str(peer.fileno()),None if peer is None else peer.fileno(),report['liveRefs'])
+                    receiver,status=start(label,role,ref,mode,endpoint if peer is None else 'fd:'+str(peer.fileno()),None if peer is None else peer.fileno(),None if transport=='uds' else report['liveRefs'])
                 finally:
                     if peer: peer.close()
                 assert status['disk']==baseline['disk'],(label,status,baseline)
@@ -304,6 +312,11 @@ try:
             if bound and all(record and all(e['complete'] for e in record) for record in bound): break
             if time.monotonic()>deadline: raise TimeoutError('bound disk receive closure')
             time.sleep(.05)
+        # Reusing the explicit Bundle Holder above does not change the
+        # instance default for separate automatic BindDisk imports.
+        for record in bound:
+            for entry in record:
+                assert '@digest:' in entry['local_ref'] and '@manifest:' not in entry['local_ref'],entry
         for server in [ap,*diskservices]: stop(server)
         close_proxy()
         completed('cascade-C',br['liveRefs'],'local')

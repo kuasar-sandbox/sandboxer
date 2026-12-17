@@ -115,6 +115,7 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			}
 			// Retain an endpoint which would work if incorrectly dialled. Completion
 			// records, not endpoint reachability, must satisfy this open.
+			opts.Mode = "" // the new default must reuse a completed Bundle too
 			reopened, err := storage.NewLiveOwner(ctx, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -141,6 +142,9 @@ func TestLiveOwnerSharedReceiveAndOfflineReopen(t *testing.T) {
 			for _, entry := range reopened.record.Entries {
 				if entry.Legacy || entry.Received == nil || entry.Input != ref.String() {
 					t.Fatalf("expected unconstrained v2 completion: %+v", entry)
+				}
+				if strings.Contains(entry.Received.LocalRef, "@manifest:") != (mode == "bundle") {
+					t.Fatalf("changed receive format %s: %s", mode, entry.Received.LocalRef)
 				}
 				if mode == "bundle" && entry.Received.Digest != "" {
 					t.Fatal("unconstrained Bundle unexpectedly has digest evidence")
