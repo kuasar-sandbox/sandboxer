@@ -36,6 +36,7 @@ type registration struct {
 	openErr                            error // session.mu
 	promoted                           atomic.Bool
 	ranged                             bool
+	legacy                             []layoutRun // physical READ boundaries on a legacy peer after a ranged session
 }
 
 type pendingRead struct {
@@ -77,7 +78,7 @@ func (r *registration) open(ctx context.Context) error {
 	r.session.mu.Lock()
 	verified := r.source.verified
 	ranges := r.source.ranges
-	haveLayout := verified && (ranges == nil || ranges.complete(r.source.Size()))
+	haveLayout := verified && (ranges == nil || r.source.negotiated && ranges.complete(r.source.Size()))
 	r.session.mu.Unlock()
 	f, err := jsonFrame(RegisterOp, 0, Registration{Ref: r.source.ref, Priority: r.priority, HaveLayout: haveLayout})
 	if err != nil {
@@ -133,6 +134,9 @@ func (r *registration) open(ctx context.Context) error {
 			ranges = &layoutCache{}
 		}
 	}
+	if haveLayout && ranges != nil && !r.ranged {
+		return ErrProtocol
+	}
 	var layout []layoutRun
 	if !haveLayout && !r.ranged {
 		var offset uint64
@@ -147,6 +151,9 @@ func (r *registration) open(ctx context.Context) error {
 				return err
 			}
 			if ranges != nil {
+				// add coalesces adjacent runs. Old READ validates each physical
+				// boundary, so retain a private copy for this registration.
+				r.legacy = append(r.legacy, page...)
 				if err = ranges.add(page); err != nil {
 					return err
 				}
@@ -159,6 +166,7 @@ func (r *registration) open(ctx context.Context) error {
 		return err
 	}
 	r.session.mu.Lock()
+	r.source.negotiated = r.ranged
 	if !verified {
 		r.source.ranges = ranges
 		r.source.metadata, r.source.layout, r.source.verified = meta, layout, true
@@ -235,9 +243,9 @@ func (r *registration) send(f Frame) error {
 }
 
 func (r *registration) read(ctx context.Context, request readRequest) ([]byte, error) {
-	return r.request(ctx, request, dataOnly)
+	return r.request(ctx, request, dataOnly, nil)
 }
-func (r *registration) request(ctx context.Context, request readRequest, mode requestMode) ([]byte, error) {
+func (r *registration) request(ctx context.Context, request readRequest, mode requestMode, promote <-chan struct{}) ([]byte, error) {
 	limit := MaxPending
 	if request.priority == 1 {
 		limit--
@@ -265,6 +273,8 @@ func (r *registration) request(ctx context.Context, request readRequest, mode re
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-changed:
+			case <-promote:
+				request.priority, limit, promote = 0, MaxPending, nil
 			}
 			continue
 		}
@@ -297,7 +307,20 @@ func (r *registration) request(ctx context.Context, request readRequest, mode re
 		})
 		// Cancellation does not free the wire slot or byte budget until its
 		// one terminal response has actually been consumed by the pump.
-		result := <-pending.result
+		var result readResult
+		if request.priority == 0 {
+			promote = nil
+		}
+		select {
+		case result = <-pending.result:
+		case <-promote:
+			// A nonzero ID promotes only the negotiated GET_RUNS that was
+			// joined. Never boost unrelated capture traffic on this stream.
+			if err := r.send(Frame{Op: PromoteOp, ID: id}); err != nil {
+				r.fail(err)
+			}
+			result = <-pending.result
+		}
 		stop()
 		return result.data, result.err
 	}
@@ -399,8 +422,8 @@ func (r *registration) pump() {
 		if f.Op == RunsOp {
 			req := pending.request
 			page, next, err := parseRuns(Frame{Op: RunsOp, Payload: f.Payload}, req.offset, req.offset+uint64(req.length))
-			if err == nil && req.priority == 1 && next-req.offset < uint64(req.length) {
-				r.source.ranges.shorten(next - req.offset)
+			if err == nil && req.priority == 1 {
+				r.source.ranges.observe(next-req.offset, uint64(req.length), len(page))
 			}
 			if err == nil {
 				err = r.source.ranges.add(page)

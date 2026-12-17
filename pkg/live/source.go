@@ -11,15 +11,16 @@ import (
 
 // Source retains verified metadata and known intervals across registrations.
 type Source struct {
-	session   *Session
-	ref       string
-	metadata  Metadata
-	layout    []layoutRun
-	ranges    *layoutCache
-	verified  bool
-	reg       *registration // session.mu
-	borrowers int           // session.mu
-	fatal     error         // session.mu
+	session    *Session
+	ref        string
+	metadata   Metadata
+	layout     []layoutRun
+	ranges     *layoutCache
+	verified   bool
+	negotiated bool          // this HTTP/2 peer accepted range queries (session.mu)
+	reg        *registration // session.mu
+	borrowers  int           // session.mu
+	fatal      error         // session.mu
 }
 
 func (s *Source) verifiedRanges() *layoutCache { return s.ranges }
@@ -46,23 +47,20 @@ func (s *Source) RunAtContext(ctx context.Context, offset, limit uint64) (sparse
 	}
 	end := offset + min(limit, s.Size()-offset)
 	if s.ranges != nil {
-		run, hit, err := s.ranges.find(offset, end, readPriority(ctx) == 1)
-		if err != nil {
-			return nil, err
-		}
-		if !hit {
-			if err := s.fetchLayout(ctx, run.start, run.end); err != nil {
-				return nil, err
-			}
-			run, hit, err = s.ranges.lookup(offset, end)
+		for {
+			run, hit, err := s.ranges.find(offset, end, readPriority(ctx) == 1)
 			if err != nil {
 				return nil, err
 			}
-			if !hit {
-				return nil, ErrProtocol
+			if hit {
+				return sourceRun{source: s, offset: offset, end: run.end, kind: run.kind}, nil
 			}
+			if err = s.fetchLayout(ctx, run.start, run.end); err != nil {
+				return nil, err
+			}
+			// Even a valid prefix can end at an unverified byte boundary.
+			// Recheck it before handing a run to a presence encoder.
 		}
-		return sourceRun{source: s, offset: offset, end: run.end, kind: run.kind}, nil
 	}
 	i := sort.Search(len(s.layout), func(i int) bool { return s.layout[i].end > offset })
 	if i == len(s.layout) || s.layout[i].start > offset {

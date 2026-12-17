@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"golang.org/x/net/http2"
 )
 
@@ -288,7 +290,8 @@ type readCall struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	done     chan struct{}
-	waiters  int // session.mu
+	waiters  int           // session.mu
+	promote  chan struct{} // closed once when foreground joins a background layout lookup
 	data     []byte
 	err      error
 }
@@ -309,11 +312,16 @@ func (s *Session) request(ctx context.Context, key readKey, priority uint8) ([]b
 	if call == nil {
 		life, cancel := context.WithCancel(s.ctx)
 		call = &readCall{key: key, ctx: life, cancel: cancel, done: make(chan struct{})}
+		if priority == 1 && key.mode == runsOnly {
+			call.promote = make(chan struct{})
+		}
 		call.priority.Store(uint32(priority))
 		s.calls[key] = call
 		go s.perform(call)
 	} else if priority == 0 {
-		call.priority.Store(0)
+		if call.priority.Swap(0) != 0 && call.promote != nil {
+			close(call.promote)
+		}
 		s.signal()
 	}
 	call.waiters++
@@ -419,7 +427,7 @@ func (s *Session) perform(call *readCall) {
 		defer s.unborrow(r)
 		// A legacy registration may have supplied the entire layout on reopen.
 		if r.ranged {
-			call.data, call.err = r.request(call.ctx, readRequest{call.key.offset, call.key.length, uint8(call.priority.Load())}, call.key.mode)
+			call.data, call.err = r.request(call.ctx, readRequest{call.key.offset, call.key.length, uint8(call.priority.Load())}, call.key.mode, call.promote)
 		}
 		return
 	}
@@ -441,7 +449,18 @@ func (s *Session) perform(call *readCall) {
 		priority := uint8(call.priority.Load())
 		// A foreground request may have arrived while this registration waited.
 		count = min(count, s.chunkSize(priority))
-		data, err := r.read(call.ctx, readRequest{offset: call.key.offset + uint64(offset), length: uint32(count), priority: priority})
+		start := call.key.offset + uint64(offset)
+		if len(r.legacy) > 0 {
+			i := sort.Search(len(r.legacy), func(i int) bool { return r.legacy[i].end > start })
+			if i == len(r.legacy) || r.legacy[i].start > start || r.legacy[i].kind != sparse.Data {
+				s.unborrow(r)
+				release()
+				call.err = ErrProtocol
+				return
+			}
+			count = int(min(uint64(count), r.legacy[i].end-start))
+		}
+		data, err := r.read(call.ctx, readRequest{offset: start, length: uint32(count), priority: priority})
 		s.unborrow(r)
 		release()
 		if err != nil {
@@ -476,3 +495,7 @@ func (s *Session) chunkSize(priority uint8) int {
 	}
 	return MaxRead
 }
+
+// IsBackground reports whether a capture marked this context for background
+// I/O, so a local Holder can preserve priority across its process boundary.
+func IsBackground(ctx context.Context) bool { return readPriority(ctx) == 1 }

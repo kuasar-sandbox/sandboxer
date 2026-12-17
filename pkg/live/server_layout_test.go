@@ -95,7 +95,7 @@ func TestRaceServerReadCancelsLayoutAndReleasesWorker(t *testing.T) {
 	stream := &serverStream{ctx: ctx, artifact: &Artifact{Source: src, Metadata: Metadata{Size: src.Size()}}, queue: q, out: make(chan serverResponse, 1)}
 	query, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go stream.read(query, 1, readRequest{length: 1}, dataOnly)
+	go stream.read(query, 1, readRequest{length: 1}, dataOnly, &serverRead{})
 	select {
 	case <-src.entered:
 	case <-stream.out:

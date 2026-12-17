@@ -64,6 +64,7 @@ func (m Metadata) Validate() error {
 }
 
 type message struct {
+	Background bool      `json:"background,omitempty"`
 	Version    int       `json:"version,omitempty"`
 	Type       string    `json:"type"`
 	ArtifactID string    `json:"artifact_id,omitempty"`
@@ -182,7 +183,13 @@ func readHeader(r io.Reader) (message, error) {
 		if m.ID == nil || m.Offset == nil || *m.Offset%diskPageSize != 0 || m.Length == 0 || m.Length%diskPageSize != 0 || m.Length > diskPageSize*diskWindowPages {
 			return m, ErrProtocol
 		}
+	case "cancel":
+		required = []string{"id"}
+		if m.ID == nil || *m.ID == 0 {
+			return m, ErrProtocol
+		}
 	case "read", "get-runs":
+		allowed["background"] = true
 		maxLength := uint32(MaxRead)
 		if m.Type == "get-runs" {
 			maxLength = maxLiveLayout

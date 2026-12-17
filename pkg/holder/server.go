@@ -250,7 +250,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 	}()
 	defer func() { cancel(); workers.Wait() }()
 	var requestsMu sync.Mutex
-	requests := map[uint64]bool{}
+	requests := map[uint64]context.CancelFunc{}
 	var lastID uint64
 	for {
 		var m message
@@ -259,8 +259,17 @@ func (s *Service) serve(conn *net.UnixConn) {
 		case <-ctx.Done():
 			return
 		}
+		if lazy && m.Type == "cancel" && *m.ID <= lastID {
+			requestsMu.Lock()
+			stop := requests[*m.ID]
+			requestsMu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			continue
+		}
 		query := disk && m.Type == "get-layout" || lazy && m.Type == "get-runs"
-		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil {
+		if !query && m.Type != "read" || m.ID == nil || m.Offset == nil || m.Background && !lazy {
 			_ = send(message{Type: "error", Code: "PROTOCOL"}, nil)
 			return
 		}
@@ -268,26 +277,29 @@ func (s *Service) serve(conn *net.UnixConn) {
 		requestsMu.Lock()
 		invalid := id <= lastID || len(requests) >= MaxPending
 		outOfRange := off >= source.Size() || uint64(length) > source.Size()-off
-		if !invalid {
-			lastID = id
-			if !outOfRange {
-				requests[id] = true
-			}
-		}
-		requestsMu.Unlock()
 		if invalid {
+			requestsMu.Unlock()
 			_ = send(message{Type: "error", ID: &id, Code: "PROTOCOL"}, nil)
 			return
 		}
+		lastID = id
 		if outOfRange {
+			requestsMu.Unlock()
 			if err := send(message{Type: "error", ID: &id, Code: "RANGE"}, nil); err != nil {
 				return
 			}
 			continue
 		}
+		request, stop := context.WithCancel(ctx)
+		requests[id] = stop
+		requestsMu.Unlock()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer stop()
+			if m.Background {
+				request = live.Background(request)
+			}
 			var body []byte
 			var err error
 			reply := "data"
@@ -298,9 +310,9 @@ func (s *Service) serve(conn *net.UnixConn) {
 				if lazy {
 					// Return only the first run. Walking the tail could trigger
 					// more foreground GET_RUNS calls than the follower asked for.
-					body, next, err = carrier.EncodeRuns(ctx, source, off, end, 1, 0)
+					body, next, err = carrier.EncodeRuns(request, source, off, end, 1, 0)
 				} else {
-					body, next, err = encodeLayoutRange(ctx, source, off, end, true)
+					body, next, err = encodeLayoutRange(request, source, off, end, true)
 				}
 				if err == nil && disk && next != end {
 					err = ErrProtocol
@@ -308,7 +320,7 @@ func (s *Service) serve(conn *net.UnixConn) {
 			} else {
 				body = make([]byte, length)
 				var n int
-				n, err = source.ReadAt(ctx, body, off)
+				n, err = source.ReadAt(request, body, off)
 				if err == nil && n != len(body) {
 					err = io.ErrUnexpectedEOF
 				}

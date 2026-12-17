@@ -77,7 +77,7 @@ func (q *workQueue) promote(owner any) {
 	q.mu.Lock()
 	var remain []*work
 	for _, w := range q.queues[1] {
-		if w.owner == owner {
+		if w.owner == owner || w.promotion == owner {
 			w.priority = 0
 			q.queues[0] = append(q.queues[0], w)
 		} else {

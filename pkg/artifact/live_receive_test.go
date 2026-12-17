@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
@@ -183,6 +185,72 @@ func TestLiveReceiveIntegrityFailureDoesNotCommitCarrier(t *testing.T) {
 			entries, err := os.ReadDir(dir)
 			if err != nil || len(entries) != 0 {
 				t.Fatal("failed receiver committed or leaked a carrier", entries, err)
+			}
+		})
+	}
+}
+
+// A sector read can leave the first unknown byte 512 bytes into a presence
+// page. It must not split a logical Hole at the end of a capture batch.
+func TestLiveReceiveAfterSectorProbe(t *testing.T) {
+	const size = 2 << 30
+	raw, err := sparse.NewSource(bytes.NewReader(nil), size, []sparse.Extent{{Size: size}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, key := sourceBundleConfig(manifestcrypto.LocalOff)
+	storage, err := NewProcessStorageWithCustomerKey(cfg, func() ([32]byte, error) { return key, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	_, digest, err := tarstream.WriteTo(t.Context(), io.Discard, "overlay", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := manifest.NewLiveRef(manifest.LiveLocator{ArtifactID: "overlay/frozen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.DigestScheme, ref.Digest = "digest", digest
+	meta := live.Metadata{Ref: ref.String(), Role: "overlay", Entry: "overlay", Size: size, PayloadSize: size}
+	server, err := live.NewServer(key, map[string]live.OpenArtifact{meta.Ref: func(context.Context) (*live.Artifact, error) {
+		return &live.Artifact{Metadata: meta, Source: raw, Close: func() error { return nil }}, nil
+	}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			a, b := net.Pipe()
+			go server.ServeConn(ctx, b)
+			session, err := live.NewSession(ctx, a, key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			remote, err := session.Open(ctx, meta.Ref, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stable, err := live.NewSwitchingSource(meta, remote)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stable.Close()
+			if _, err := stable.RunAtContext(ctx, 0, 512); err != nil {
+				t.Fatal(err)
+			}
+			got, local, err := storage.ReceiveLive(ctx, t.TempDir(), "receiver", mode, meta, stable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer local.Close()
+			r, err := local.RunAt(1<<30, 4096)
+			if got.Digest != digest || err != nil || r.Kind() != sparse.Hole {
+				t.Fatal(got.Digest, err, r)
 			}
 		})
 	}

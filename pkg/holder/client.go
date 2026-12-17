@@ -300,13 +300,23 @@ func (s *rpcSource) request(ctx context.Context, op string, off uint64, length u
 	p := &pendingRead{size: length, layout: op == "get-layout" || op == "get-runs", result: make(chan readResult, 1)}
 	s.pending[id] = p
 	s.mu.Unlock()
-	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size}, nil)
+	err := writeFrame(s.conn, message{Type: op, ID: &id, Offset: &off, Length: p.size, Background: s.lazy && live.IsBackground(ctx)}, nil)
 	s.writeMu.Unlock()
 	if err != nil {
 		s.fail(err)
 	}
 	select {
 	case <-ctx.Done():
+		// Only negotiated lazy sessions understand per-request cancellation.
+		// The pump retains the slot until this ID's terminal response.
+		if s.lazy {
+			s.writeMu.Lock()
+			err := writeFrame(s.conn, message{Type: "cancel", ID: &id}, nil)
+			s.writeMu.Unlock()
+			if err != nil {
+				s.fail(err)
+			}
+		}
 		return nil, ctx.Err()
 	case r := <-p.result:
 		if r.err != nil {

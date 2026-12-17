@@ -29,10 +29,19 @@ type layoutCache struct {
 // Scale the next batch to a measured short prefix. Otherwise, when a
 // 128 MiB request yields only 1024 pages, a small fragmented disk could
 // still pay an RTT for every remaining page of layout.
-func (c *layoutCache) shorten(span uint64) {
+func (c *layoutCache) observe(span, requested uint64, runs int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.window = max(4096, span&^4095)
+	if span < requested {
+		next := max(4096, span&^4095)
+		if c.window == 0 || next < c.window {
+			c.window = next
+		}
+	} else if requested == c.window && runs <= MaxRuns/8 {
+		// Grow at most once per batch of equal-width windows. Replies from
+		// earlier, larger requests cannot undo a recent fragmentation signal.
+		c.window = min(layoutWindow, 2*c.window)
+	}
 }
 
 func (c *layoutCache) complete(size uint64) bool {
@@ -64,7 +73,10 @@ func (c *layoutCache) find(off, end uint64, capture bool) (layoutRun, bool, erro
 			// A byte-sized foreground probe can end in the middle of a
 			// presence page. Resolve the unknown edge before advertising a
 			// run boundary to a page-based capture or digest encoder.
-			if capture && r.end < end && r.end%4096 != 0 && (i+1 == len(c.runs) || c.runs[i+1].start > r.end) {
+			if r.end < end && r.end%4096 != 0 && (i+1 == len(c.runs) || c.runs[i+1].start > r.end) {
+				if !capture && i+1 < len(c.runs) {
+					end = min(end, c.runs[i+1].start)
+				}
 				return layoutRun{start: r.end, end: end}, false, c.err
 			}
 			r.start = off
@@ -157,6 +169,10 @@ func (s *Source) fetchLayout(ctx context.Context, off, end uint64) error {
 		}
 		start := off
 		off += min(s.Size()-off, width)
+		// A sector probe may have left the first gap mid-page.
+		if off < s.Size() {
+			off &^= 4095
+		}
 		stop := off
 		r, hit, err := s.ranges.find(start, stop, true)
 		if err != nil {

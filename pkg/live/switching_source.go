@@ -203,7 +203,7 @@ func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend
 		if hit {
 			return switchingRun{s, off, run.end, run.kind}, false, nil
 		}
-		limit = run.end - off
+		off, limit = run.start, run.end-run.start
 	}
 	run, err := carrier.RunAtContext(ctx, backend.stream, off, limit)
 	if err != nil {
@@ -223,6 +223,9 @@ func (s *SwitchingSource) backendRun(ctx context.Context, backend *sourceBackend
 		if err := s.ranges.add([]layoutRun{{start: off, end: run.End(), kind: run.Kind()}}); err != nil {
 			return nil, false, err
 		}
+		// Re-read the merged logical run from its original offset. A
+		// sector-sized cache edge alone is not a verified boundary.
+		return nil, true, nil
 	}
 	return switchingRun{s, off, run.End(), run.Kind()}, false, nil
 }
