@@ -79,6 +79,17 @@ func VerifyLiveReuse(evidence LiveReceived, input manifest.Ref, key [32]byte) er
 	return checkLiveDigest(input, digest, key)
 }
 
+func validateLiveEntry(metadata live.Metadata) error {
+	if err := metadata.Validate(); err != nil {
+		return err
+	}
+	entries := map[string]string{"E": "sandbox", "S": "snapshot", "image": "image", "overlay": "overlay", "memory": "memory"}
+	if entries[metadata.Role] != metadata.Entry {
+		return errors.New("Live role and tarstream entry disagree")
+	}
+	return nil
+}
+
 // ReceiveLive writes one layer through ordinary capture sinks. It does not
 // publish a binding or switch a runtime reader; the single receiving owner does
 // those after this function returns. No extra carrier, sync or reread is added.
@@ -87,12 +98,8 @@ func (s *ProcessStorage) ReceiveLive(ctx context.Context, directory, owner, mode
 	if s == nil || source == nil || source.Size() != metadata.Size || !filepath.IsAbs(directory) {
 		return received, nil, errors.New("Live receive requires storage, an owned absolute directory and matching source")
 	}
-	if err := metadata.Validate(); err != nil {
+	if err := validateLiveEntry(metadata); err != nil {
 		return received, nil, err
-	}
-	entries := map[string]string{"E": "sandbox", "S": "snapshot", "image": "image", "overlay": "overlay", "memory": "memory"}
-	if entries[metadata.Role] != metadata.Entry {
-		return received, nil, errors.New("Live role and tarstream entry disagree")
 	}
 	ref, err := manifest.ParseRef(metadata.Ref)
 	if err != nil || ref.Scheme != manifest.RefSchemeLive || ref.String() != ref.Service().String() {

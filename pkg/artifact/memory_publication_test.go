@@ -18,6 +18,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
@@ -320,7 +321,7 @@ func TestRewriteBareMemoryWithZIP(t *testing.T) {
 			entries[i] = tailzip.Entry{Name: fmt.Sprintf("f%03d", i), Body: []byte{1}}
 		}
 		if count == 3 {
-			// A full-size image carrier identifies bare memory even when
+			// A full-size payload carrier identifies bare memory even when
 			// its last bytes form a valid three-entry Snapshot archive.
 			cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: d.ref})
 			requireDiskIO(t, err)
@@ -335,21 +336,71 @@ func TestRewriteBareMemoryWithZIP(t *testing.T) {
 		data := bytes.Repeat([]byte("x"), 4*4096)
 		copy(data[len(data)-len(tail):], tail)
 		top := rewriteSaveS(t, sink, &snapshot.Config{Version: 1, SandboxRef: d.ref}, rewriteSparse(t, data))
-		raw, _, err := sink.AbsorbImageSource(t.Context(), rewriteSparse(t, data))
-		requireDiskIO(t, err)
-		for _, skip := range []bool{false, true} {
-			t.Run(fmt.Sprintf("entries-%d/skip-%t", count, skip), func(t *testing.T) {
-				dir := t.TempDir()
-				p := modePublisher(t, st, dir, "", "bundle")
-				opts := RewriteOptions{Reductions: []RefReduction{{Top: absolute(top), Target: absolute(raw)}}, SkipVerify: skip}
-				result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: absolute(top)}, opts)
-				requireDiskIO(t, err)
-				s := publishedMemory(t, p, dir, result.Ref, "local")
-				got := make([]byte, len(data))
-				if n, err := s.Memory.ReadAt(t.Context(), got, 0); n != len(got) || err != nil || !bytes.Equal(got, data) {
-					t.Fatalf("bare memory changed: n=%d err=%v", n, err)
-				}
-			})
+		for _, role := range []struct {
+			name  string
+			write func(context.Context, sparse.Source) (string, string, error)
+		}{
+			{"memory", sink.AbsorbMemorySource},
+			{"image", sink.AbsorbImageSource},
+			{"overlay", sink.AbsorbOverlaySource},
+		} {
+			raw, _, err := role.write(t.Context(), rewriteSparse(t, data))
+			requireDiskIO(t, err)
+			for _, skip := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/entries-%d/skip-%t", role.name, count, skip), func(t *testing.T) {
+					dir := t.TempDir()
+					p := modePublisher(t, st, dir, "", "bundle")
+					opts := RewriteOptions{Reductions: []RefReduction{{Top: absolute(top), Target: absolute(raw)}}, SkipVerify: skip}
+					result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: absolute(top)}, opts)
+					requireDiskIO(t, err)
+					s := publishedMemory(t, p, dir, result.Ref, "local")
+					got := make([]byte, len(data))
+					if n, err := s.Memory.ReadAt(t.Context(), got, 0); n != len(got) || err != nil || !bytes.Equal(got, data) {
+						t.Fatalf("bare memory changed: n=%d err=%v", n, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestClaimsMemorySnapshotLiveRole(t *testing.T) {
+	tail, err := snapshotfile.BuildZIP([]byte("{}"), []byte("{}"), []byte("version: 1\n"))
+	requireDiskIO(t, err)
+	data := make([]byte, 16384)
+	copy(data[len(data)-len(tail):], tail)
+	src := rewriteSparse(t, data)
+	size := src.Size()
+	ref := manifest.NewLiveObjectRef([32]byte{1}).String()
+	for _, tc := range []struct {
+		role, entry string
+		payload     uint64
+		claim       bool
+	}{
+		{"memory", "memory", size, false},
+		{"image", "image", size, false},
+		{"overlay", "overlay", size, false},
+		{"S", "snapshot", size - uint64(len(tail)), true},
+		{"image", "image", size - 1, true},
+	} {
+		m := live.Metadata{Ref: ref, Role: tc.role, Entry: tc.entry, Size: size, PayloadSize: tc.payload}
+		s := &liveHolderSource{Stream: rewriteSourceStream{src}, metadata: m}
+		for _, stream := range []fetch.Stream{s, &liveFrozenSource{Source: s}} {
+			got, err := claimsMemorySnapshot(t.Context(), stream)
+			if err != nil || got != tc.claim {
+				t.Errorf("role %s payload %d %T: snapshot=%t error=%v", tc.role, tc.payload, stream, got, err)
+			}
+		}
+	}
+
+	for _, m := range []live.Metadata{
+		{Ref: ref, Role: "S", Entry: "memory", Size: size, PayloadSize: size},
+		{Ref: ref, Role: "memory", Entry: "memory", Size: size - 1, PayloadSize: size - 1},
+		{Ref: ref, Role: "memory", Entry: "memory", Size: size, PayloadSize: size + 1},
+	} {
+		s := &liveHolderSource{Stream: rewriteSourceStream{src}, metadata: m}
+		if _, err := claimsMemorySnapshot(t.Context(), s); err == nil {
+			t.Errorf("inconsistent Live metadata accepted: %+v", m)
 		}
 	}
 }

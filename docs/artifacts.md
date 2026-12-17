@@ -305,7 +305,8 @@ remain separate devices, as do individual data disks.
 
 An explicit memory reduction target may be a Snapshot or a bare memory stream.
 For equal-size targets the reader uses the selected carrier's role and payload
-boundary when available. A full-size image or overlay can contain any bytes,
+boundary when available, including the metadata of a Live Holder. A memory,
+image or overlay payload occupying the entire stream can contain any bytes,
 including a ZIP. For an untyped stream the reader checks the ZIP footer and
 bounded directory for the ordered Snapshot entries. A Snapshot must open and
 match the requested memory capacity even with `--skip-verify-ref`. A bare
