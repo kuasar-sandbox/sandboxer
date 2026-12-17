@@ -28,6 +28,7 @@ import (
 
 type versionFixture struct {
 	publicationSandboxRef string
+	descriptorSize        uint64
 	pauseSave             func(*testing.T, holder.Task)
 	storage               *ProcessStorage
 	directory             string
@@ -105,9 +106,20 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID})
+	descriptor := memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID}
+	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, descriptor)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if f.descriptorSize != 0 {
+		if source.Size() > f.descriptorSize {
+			t.Fatal("descriptor exceeds requested size")
+		}
+		state := append([]byte("{}"), bytes.Repeat([]byte(" "), int(f.descriptorSize-source.Size()))...)
+		source, err = snapshotfile.BuildLocalSource([]byte("{}"), state, cfg, descriptor)
+		if err != nil || source.Size() != f.descriptorSize {
+			t.Fatalf("padding local snapshot: %v", err)
+		}
 	}
 	ref, _, err := sink.AbsorbSnapshot(ctx, source)
 	if err != nil {

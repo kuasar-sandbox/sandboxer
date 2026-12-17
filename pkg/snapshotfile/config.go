@@ -12,6 +12,25 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
+// ClaimsSnapshot distinguishes a Snapshot envelope from bare memory. Inspect
+// only the ZIP footer and bounded directory. A claim still requires a full
+// Snapshot open, including when the caller skips content comparison.
+func ClaimsSnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
+	if stream == nil {
+		return false, errors.New("snapshot probe: nil stream")
+	}
+	names, _, err := tailzip.Names(ctx, tailReaderAt{ctx: ctx, stream: stream}, stream.Size(), 64, 128<<10)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		if name == SnapshotCfgName || name == MemoryCheckpointName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ReadConfig reads only snapshot.cfg and the bounded ZIP headers required to
 // locate it. It validates the canonical three/four-entry layout, limits and the
 // selected entry's CRC. CPU/state bodies belong to execution restore, not a

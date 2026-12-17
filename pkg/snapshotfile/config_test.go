@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 )
 
@@ -20,7 +21,7 @@ type configReadStream struct {
 func (s *configReadStream) Close() error { return nil }
 func (s *configReadStream) ReadAt(ctx context.Context, b []byte, off uint64) (int, error) {
 	if off < s.forbiddenEnd && off+uint64(len(b)) > s.forbiddenStart {
-		return 0, errors.New("read execution-state body")
+		return 0, readerr.Mark(errors.New("read outside allowed region"), false)
 	}
 	s.readBytes += len(b)
 	return s.Source.ReadAt(ctx, b, off)
@@ -95,5 +96,28 @@ func BenchmarkReadConfigMetadata(b *testing.B) {
 			}
 			b.ReportMetric(float64(stream.readBytes)/float64(b.N), "read-B/op")
 		})
+	}
+}
+
+func TestClaimsSnapshotDoesNotReadMemoryOrExecutionBodies(t *testing.T) {
+	b := bytes.Repeat([]byte("m"), 4096)
+	copy(b, MemoryCheckpointName)
+	memory := sparse.Dense(bytes.NewReader(b), uint64(len(b)))
+	bare := &configReadStream{Source: memory, forbiddenEnd: 4096 - 22}
+	if ok, err := ClaimsSnapshot(t.Context(), bare); err != nil || ok || bare.readBytes != 22 {
+		t.Fatalf("bare memory: claim=%v read=%d err=%v", ok, bare.readBytes, err)
+	}
+	bare.forbiddenEnd = 4096
+	if _, err := ClaimsSnapshot(t.Context(), bare); err == nil {
+		t.Fatal("footer I/O error accepted as bare memory")
+	}
+	body := append([]byte("{}"), bytes.Repeat([]byte(" "), 1<<20)...)
+	src, err := BuildSource(memory, body, body, []byte("version: 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &configReadStream{Source: src, forbiddenEnd: 4096 + 2*uint64(len(body))}
+	if ok, err := ClaimsSnapshot(t.Context(), wrapped); err != nil || !ok || wrapped.readBytes > 1024 {
+		t.Fatalf("Snapshot: claim=%v read=%d err=%v", ok, wrapped.readBytes, err)
 	}
 }

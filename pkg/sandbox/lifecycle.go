@@ -2643,10 +2643,17 @@ func (p *snapshotBundlePlan) emit(ctx context.Context, sink snapshot.ArtifactSin
 		var ref string
 		var absorbErr error
 		if publisher != nil {
+			writer := publisher
 			var role artifact.LogicalRole
 			switch item.role {
 			case dependencyMemorySnapshot:
 				role = artifact.RoleSnapshot
+				// A generated memory lower has no file format to inherit.
+				// Give it the destination policy without changing disk imports.
+				switch sink.(type) {
+				case *snapshot.BundleSink, *snapshot.CheckpointBundleSink:
+					writer, absorbErr = publisher.WithMode(ctl.SnapshotModeBundle)
+				}
 			case dependencyDiskLayer, dependencyPureBlock:
 				role = artifact.RoleOverlay
 			case dependencyRootImage:
@@ -2655,7 +2662,7 @@ func (p *snapshotBundlePlan) emit(ctx context.Context, sink snapshot.ArtifactSin
 				absorbErr = fmt.Errorf("unsupported dependency role %d", item.role)
 			}
 			if absorbErr == nil {
-				ref, absorbErr = publisher.PublishLayer(ctx, role, item.stream)
+				ref, absorbErr = writer.PublishLayer(ctx, role, item.stream)
 			}
 		} else {
 			switch item.role {

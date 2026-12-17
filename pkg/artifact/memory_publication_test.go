@@ -1,10 +1,12 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -242,19 +244,60 @@ func TestRewriteMemoryVersionAsExplicitReductionTarget(t *testing.T) {
 	for i := range data {
 		data[i] = byte('a' + i/4096)
 	}
-	ref := rewriteSaveS(t, sink, &snapshot.Config{Version: 1, SandboxRef: d.ref}, rewriteSparse(t, data))
+	cfg := &snapshot.Config{Version: 1, SandboxRef: d.ref}
+	ref := rewriteSaveS(t, sink, cfg, rewriteSparse(t, data))
+
+	// Neither a descriptor's logical length nor the length of a complete
+	// Snapshot establishes the size of its actual memory payload.
+	f.descriptorSize = uint64(len(data))
+	equal, _ := f.capture(t, "equal", "", "abcd", 15, 15, 0)
+	bare, _, err := sink.AbsorbImageSource(t.Context(), rewriteSparse(t, data))
+	requireDiskIO(t, err)
+	encoded, err := snapshot.MarshalConfig(cfg)
+	requireDiskIO(t, err)
+	short := rewriteSparse(t, data[:3*4096])
+	ordinary, err := snapshotfile.BuildSource(short, []byte("{}"), []byte("{}"), encoded)
+	requireDiskIO(t, err)
+	state := []byte("{}" + strings.Repeat(" ", len(data)-int(ordinary.Size())))
+	ordinary, err = snapshotfile.BuildSource(short, []byte("{}"), state, encoded)
+	requireDiskIO(t, err)
+	if ordinary.Size() != uint64(len(data)) {
+		t.Fatal("expected equal-size archive")
+	}
+	wrong, _, err := sink.AbsorbSnapshot(t.Context(), ordinary)
+	requireDiskIO(t, err)
 	absolute := func(raw string) string {
 		r, err := manifest.ParseRef(raw)
 		requireDiskIO(t, err)
 		r.Path = filepath.Join(d.dir, r.Path)
 		return r.String()
 	}
-	for _, skip := range []bool{false, true} {
-		dir := t.TempDir()
-		p := modePublisher(t, st, dir, "", "bundle")
-		result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: absolute(ref)}, RewriteOptions{Reductions: []RefReduction{{Top: absolute(ref), Target: absolute(target)}}, SkipVerify: skip})
-		requireDiskIO(t, err)
-		s := publishedMemory(t, p, dir, result.Ref, "bundle")
-		assertMemoryPages(t, s.Memory, "DDDD", "abcd")
+	for _, tc := range []struct{ name, ref, format string }{
+		{"version", target, "bundle"},
+		{"equal-descriptor", equal, "bundle"},
+		{"bare", bare, "local"},
+		{"wrong-capacity", wrong, ""},
+	} {
+		for _, skip := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/skip-%t", tc.name, skip), func(t *testing.T) {
+				dir := t.TempDir()
+				p := modePublisher(t, st, dir, "", "bundle")
+				opts := RewriteOptions{Reductions: []RefReduction{{Top: absolute(ref), Target: absolute(tc.ref)}}, SkipVerify: skip}
+				result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: absolute(ref)}, opts)
+				if tc.format == "" {
+					if err == nil || !strings.Contains(err.Error(), "reduction target capacity differs") {
+						t.Fatalf("capacity check: %v", err)
+					}
+					return
+				}
+				requireDiskIO(t, err)
+				s := publishedMemory(t, p, dir, result.Ref, tc.format)
+				got := make([]byte, len(data))
+				n, err := s.Memory.ReadAt(t.Context(), got, 0)
+				if err != nil || n != len(got) || !bytes.Equal(got, data) {
+					t.Fatalf("explicit target changed memory: n=%d first=%x err=%v", n, got[:4], err)
+				}
+			})
+		}
 	}
 }

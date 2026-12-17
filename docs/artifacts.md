@@ -303,6 +303,12 @@ ref as its top selector and keeps its generated payload inside the new E, with
 execution state accompanies the new memory payload. EROFS and writable upper
 remain separate devices, as do individual data disks.
 
+An explicit memory reduction target may be a Snapshot or a bare memory stream.
+If its total size matches the requested memory capacity, the reader checks the
+ZIP footer and bounded directory for Snapshot entries. A matching Snapshot
+must open successfully and its memory must have the required capacity even
+with `--skip-verify-ref`. A bare stream keeps its existing file format.
+
 The plan resolves scopes, validates configuration/roles/capacities, tracks all
 explicit matches and proves requested replacements before writing dependencies.
 Default equivalence first compares usable trusted payload commitments, then

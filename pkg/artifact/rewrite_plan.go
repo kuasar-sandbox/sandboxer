@@ -414,7 +414,7 @@ func (p *publicationRewrite) sandbox(ctx context.Context, raw string, scope publ
 	}
 	return planned, nil
 }
-func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope publishScope, use rewriteUse) (*rewriteValue, error) {
+func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope publishScope, use rewriteUse, reductionTop *rewriteValue) (*rewriteValue, error) {
 	ref, err := manifest.ParseRef(raw)
 	if err != nil {
 		return nil, err
@@ -440,6 +440,20 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 	}
 	out := &rewriteValue{raw: raw, scope: child, use: use, forceWrite: force}
 	if use == rewriteMemory {
+		// Only a reduction target can be bare memory. A descriptor ZIP can
+		// have exactly the expected capacity, so check the same pinned stream
+		// for a Snapshot claim before allowing that shorthand.
+		if reductionTop != nil && stream.Size() == reductionTop.payload.Size() {
+			claimed, err := snapshotfile.ClaimsSnapshot(ctx, stream)
+			if err != nil {
+				return nil, errors.Join(err, stream.Close())
+			}
+			if !claimed {
+				p.keep(stream.Close)
+				out.payload, out.source, out.role = stream, stream, RoleSnapshot
+				return out, nil
+			}
+		}
 		root, err := p.p.openSnapshot(ctx, stream, child)
 		if err != nil {
 			return nil, err
@@ -490,12 +504,12 @@ func (p *publicationRewrite) changedValue(ctx context.Context, raw string, scope
 	if apply {
 		mapped = p.rules.replace(raw)
 	}
-	value, err := p.openValue(ctx, mapped, scope, use)
+	value, err := p.openValue(ctx, mapped, scope, use, nil)
 	if err != nil {
 		return nil, err
 	}
 	if mapped != raw && !p.rules.options.SkipVerify {
-		old, err := p.openValue(ctx, raw, scope, use)
+		old, err := p.openValue(ctx, raw, scope, use, nil)
 		if err != nil {
 			return nil, fmt.Errorf("replace %s: %w", raw, err)
 		}
@@ -504,22 +518,6 @@ func (p *publicationRewrite) changedValue(ctx context.Context, raw string, scope
 		}
 	}
 	return value, nil
-}
-
-// An explicitly supplied merged memory target can be a bare logical stream.
-func (p *publicationRewrite) memoryTarget(ctx context.Context, raw string, scope publishScope, size uint64) (*rewriteValue, error) {
-	stream, child, err := p.open(ctx, raw, scope)
-	if err != nil {
-		return nil, err
-	}
-	if stream.Size() == size {
-		p.keep(stream.Close)
-		return &rewriteValue{raw: raw, scope: child, use: rewriteMemory, payload: stream, source: stream, role: RoleSnapshot}, nil
-	}
-	if err = stream.Close(); err != nil {
-		return nil, err
-	}
-	return p.openValue(ctx, raw, scope, rewriteMemory)
 }
 
 func (p *publicationRewrite) chain(ctx context.Context, selector string, base *string, lowers *[]string, scope publishScope, embedded *rewriteValue, use rewriteUse, apply bool) (*rewriteChain, error) {
@@ -543,13 +541,7 @@ func (p *publicationRewrite) chain(ctx context.Context, selector string, base *s
 	// refs when the caller owns the equivalence assertion. Embedded top size
 	// remains authoritative and is checked even in this mode.
 	if chain.reduced && target != "" && p.rules.options.SkipVerify {
-		var value *rewriteValue
-		var err error
-		if use == rewriteMemory && embedded != nil {
-			value, err = p.memoryTarget(ctx, target, scope, embedded.payload.Size())
-		} else {
-			value, err = p.openValue(ctx, target, scope, use)
-		}
+		value, err := p.openValue(ctx, target, scope, use, embedded)
 		if err != nil {
 			return nil, err
 		}
@@ -583,11 +575,7 @@ func (p *publicationRewrite) chain(ctx context.Context, selector string, base *s
 	}
 	chain.source = layeredRewriteValues(chain.values)
 	if chain.reduced && target != "" {
-		if use == rewriteMemory && embedded != nil {
-			chain.target, err = p.memoryTarget(ctx, target, scope, top.payload.Size())
-		} else {
-			chain.target, err = p.openValue(ctx, target, scope, use)
-		}
+		chain.target, err = p.openValue(ctx, target, scope, use, embedded)
 		if err != nil {
 			return nil, err
 		}

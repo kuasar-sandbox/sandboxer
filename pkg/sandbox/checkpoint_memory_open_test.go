@@ -9,8 +9,9 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/chunker"
+	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
-	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -21,11 +22,13 @@ import (
 )
 
 func TestPrepareSnapshotDependencyPlanMaterializesLocatedMemoryCheckpoint(t *testing.T) {
-	t.Run("reuse", func(t *testing.T) { checkMemoryImport(t, false) })
-	t.Run("compose", func(t *testing.T) { checkMemoryImport(t, true) })
+	for _, mode := range []string{"local", "bundle"} {
+		t.Run(mode+"/reuse", func(t *testing.T) { checkMemoryImport(t, false, mode) })
+		t.Run(mode+"/compose", func(t *testing.T) { checkMemoryImport(t, true, mode) })
+	}
 }
 
-func checkMemoryImport(t *testing.T, compose bool) {
+func checkMemoryImport(t *testing.T, compose bool, mode string) {
 	ctx := context.Background()
 	directory := t.TempDir()
 	sink := snapshot.NewFileSink(directory, "sid", nil, false, nil)
@@ -107,9 +110,20 @@ func checkMemoryImport(t *testing.T, compose bool) {
 	ref.Location = "checkpoint-source"
 	raw = ref.String()
 	output := t.TempDir()
+	cfgOut := &manifest.Config{
+		Manifest: manifest.ManifestSubConfig{WriteGeneration: "G1"},
+		Chunker:  chunker.Config{Mode: "fixed", Fixed: chunker.FixedConfig{Size: "4KiB"}},
+		Crypto:   manifestcrypto.Config{Chunk: "aes", Manifest: "aes"},
+	}
+	keyFn := func() ([32]byte, error) { return [32]byte{0x82}, nil }
+	admission, err := cfgOut.WriteAdmission(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	plan, err := prepareSnapshotDependencyPlan(ctx, RunOptions{
 		PortableConfig: snapshotTestLivePortable(t), RefLocations: config.RefLocations{ref.Location: directory},
-	}, []string{raw}, []bool{true}, output, store.WriteAdmission{}, false)
+		ManifestCfg: cfgOut, CustomerKeyFn: keyFn,
+	}, []string{raw}, []bool{true}, output, admission, mode == "bundle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,9 +138,19 @@ func checkMemoryImport(t *testing.T, compose bool) {
 	if got := carrier.Of(plan.imports[0].stream); got.Format != want || got.Exact != nil {
 		t.Fatalf("memory origin = %+v, want %q", got, want)
 	}
-	target := snapshot.NewFileSink(output, "new-snapshot", nil, false, nil)
-	defer target.Close()
-	replacements, err := plan.Emit(ctx, target, nil)
+	var replacements map[string]string
+	if mode == "bundle" {
+		target, e := snapshot.NewPlannedBundleSink(output, "new-snapshot", cfgOut, keyFn, admission, plan.Refs(), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer target.Close()
+		replacements, err = plan.Ingest(ctx, target, nil)
+	} else {
+		target := snapshot.NewFileSink(output, "new-snapshot", nil, false, nil)
+		defer target.Close()
+		replacements, err = plan.Emit(ctx, target, nil)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,9 +161,15 @@ func checkMemoryImport(t *testing.T, compose bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := artifact.OpenFile(ctx, filepath.Join(output, portableRef.Path), portableRef, nil, nil, nil, nil, false)
+	stream, err := artifact.OpenFile(ctx, filepath.Join(output, portableRef.Path), portableRef, cfgOut, keyFn, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if compose {
+		want = mode
+	}
+	if got := carrier.Of(stream).Format; got != want {
+		t.Errorf("actual memory file format = %q, want %q", got, want)
 	}
 	root, err := snapshotfile.Open(ctx, stream)
 	if err != nil {
