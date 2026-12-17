@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,13 +56,18 @@ func (r liveSlotRun) ReadAt(ctx context.Context, b []byte, off uint64) (int, err
 
 func newLiveSlotRuntime(t *testing.T, ctx context.Context, count int) *Runtime {
 	t.Helper()
+	return newLiveSlotRuntimeWithConfig(t, ctx, count, nil)
+}
+
+func newLiveSlotRuntimeWithConfig(t *testing.T, ctx context.Context, count int, manifestCfg *config.ManifestConfig) *Runtime {
+	t.Helper()
 	dir := t.TempDir()
 	runRoot, err := os.MkdirTemp("", "slot-holder-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(runRoot) })
-	storage, err := artifact.NewProcessStorageWithCustomerKey(nil, func() ([32]byte, error) { return [32]byte{0x81}, nil })
+	storage, err := artifact.NewProcessStorageWithCustomerKey(manifestCfg, func() ([32]byte, error) { return [32]byte{0x81}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,10 +183,26 @@ func serveLiveSlotSource(t *testing.T, ctx context.Context, source sparse.Source
 	return "tcp:" + l.Addr().String(), ref.String(), entered, once
 }
 
+func TestRestoredLiveSlotUsesExplicitHolder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := newLiveSlotRuntimeWithConfig(t, ctx, 3, runFromManifestConfig([32]byte{0x81}, ""))
+	params := VMParams{EnableCheckpoint: true, CheckpointMode: ctl.SnapshotModeBundle,
+		HolderExecutable: testHolderBinary, DiskPlan: r.spec.checkpointPlan}
+	r.spec.HolderExecutable = ""
+	r.spec.restoreDisks(&params, nil)
+	t.Setenv("PATH", t.TempDir())
+	checkLiveSlotReuse(t, ctx, r, true)
+}
+
 func TestLiveSlotReusesKnownBindingAfterPublisherStops(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	r := newLiveSlotRuntime(t, ctx, 3)
+	checkLiveSlotReuse(t, ctx, newLiveSlotRuntime(t, ctx, 3), false)
+}
+
+func checkLiveSlotReuse(t *testing.T, ctx context.Context, r *Runtime, wantBundle bool) {
+	t.Helper()
 	var stop func()
 	endpoint, ref, _, release := serveSlowLiveSlot(t, ctx, &stop)
 	release()
@@ -191,6 +213,14 @@ func TestLiveSlotReusesKnownBindingAfterPublisherStops(t *testing.T) {
 	owner := r.liveBindOwners[0]
 	if err := owner.Wait(ctx); err != nil {
 		t.Fatal(err)
+	}
+	store, err := holder.NewStore(filepath.Join(r.checkpointDirectoryOwner().Directory, ".live", "binds", req.AttemptID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Records()
+	if err != nil || len(records) != 1 || !records[0].Complete || strings.Contains(records[0].LocalRef, "@manifest:") != wantBundle {
+		t.Fatalf("expected completed binding with bundle=%t, got %+v, %v", wantBundle, records, err)
 	}
 	id, ok := owner.BindingID("")
 	if !ok {

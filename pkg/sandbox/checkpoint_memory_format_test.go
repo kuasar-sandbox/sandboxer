@@ -43,7 +43,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := tc.mode
-			binary := checkpointHandoffBinary(t, mode)
+			runtime := restoredCheckpointRuntime(t, mode)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			directory := t.TempDir()
@@ -63,7 +63,7 @@ func TestCheckpointMemorySaveFormats(t *testing.T) {
 			}
 			key := [32]byte{0x31, 0x72}
 			resolverClosed := false
-			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: &Runtime{spec: RuntimeSpec{HolderExecutable: binary}}, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
+			opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, runtime: runtime, SandboxID: "sid", checkpointDir: directory, ManifestCfg: cfg, memoryLogf: t.Logf,
 				CustomerKeyFn: func() ([32]byte, error) {
 					if resolverClosed {
 						return [32]byte{}, errors.New("borrowed resolver closed")

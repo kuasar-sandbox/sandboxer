@@ -106,6 +106,7 @@ type VMParams struct {
 	DiskIO           *vhost.IOController // runtime-wide rate policy; nil means unrestricted
 	DiskCurrentRun   *artifact.CurrentRun
 	DiskPlan         *CheckpointDiskPlan
+	HolderExecutable string // explicit executable for Holder launches after restore
 	EnableCheckpoint bool
 	// Deprecated: only selects automatic Live reception (including BindDisk). New checkpoints use local.
 	CheckpointMode     string
@@ -247,6 +248,17 @@ type SnapDiskRef struct {
 	SnapshotView      func() (io.ReadSeeker, []sparse.Extent, error)
 	WaitReady         func(context.Context) error
 	CheckError        func() error
+}
+
+// Cold starts already have a populated RuntimeSpec. Restore reconstructs it
+// for subsequent disk binds and checkpoint saves, including detached Holders.
+func (s *RuntimeSpec) restoreDisks(p *VMParams, restoredShapes []RuntimeDiskSpec) {
+	s.Disks = restoredShapes
+	s.CurrentRun = p.DiskCurrentRun
+	s.EnableCheckpoint = p.EnableCheckpoint
+	s.CheckpointMode = p.CheckpointMode
+	s.HolderExecutable = p.HolderExecutable
+	s.checkpointPlan = p.DiskPlan
 }
 
 // ServeAndWait owns the half of the sandbox lifecycle that is identical
@@ -966,11 +978,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		}
 		r.diskFatal = reportReadFatal
 		if restoreSet != nil {
-			r.spec.Disks = restoredShapes
-			r.spec.CurrentRun = p.DiskCurrentRun
-			r.spec.EnableCheckpoint = p.EnableCheckpoint
-			r.spec.CheckpointMode = p.CheckpointMode
-			r.spec.checkpointPlan = p.DiskPlan
+			r.spec.restoreDisks(&p, restoredShapes)
 			r.checkpointOwner = p.CheckpointOwner
 			defer func() { r.checkpointOwner = nil }()
 			r.sandboxID = p.SandboxID

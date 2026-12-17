@@ -64,7 +64,8 @@ func TestCheckpointGroupIndependentHolder(t *testing.T) {
 				if err = cow.Discard(4096, 4096); err != nil {
 					t.Fatal(err)
 				}
-				runtime := &Runtime{spec: RuntimeSpec{HolderExecutable: checkpointHandoffBinary(t, mode)}, checkpointOwner: owner}
+				runtime := restoredCheckpointRuntime(t, mode)
+				runtime.checkpointOwner = owner
 				opts := RunOptions{EnableCheckpoint: true, CheckpointMode: mode, SandboxID: "sid", checkpointDir: dir, checkpointStorage: storage, runtime: runtime, PortableConfig: portable,
 					ManifestCfg: cfg, CustomerKeyFn: func() ([32]byte, error) { return key, nil }, LocalCodec: codec, LocalRequired: true, memoryLogf: t.Logf}
 				req := ctl.Request{CheckpointID: "C1"}

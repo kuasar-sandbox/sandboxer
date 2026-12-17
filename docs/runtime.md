@@ -853,8 +853,11 @@ defines CID accounting and restart recovery.
 also call `Runtime.WaitMemorySave` to join that Runtime's physical cleanup and
 final capture responses; this method no longer waits for the independent
 Holder's save. SDK embedders must configure a matching Holder executable and keep
-the Runtime process alive until its own cleanup completes. The launcher reads
-only the first complete ready line and reaps the child asynchronously. Lost ready
+the Runtime process alive until its own cleanup completes. If multiple versions
+are installed, set `RestoreSpec.HolderExecutable` to the absolute path of the
+matching `sandbox-ctl`. Restore uses it for initial Live reception and for later
+BindDisk and checkpoint saves. Older binaries may reject `holder --mode bundle`.
+The launcher reads only the first complete ready line and reaps the child asynchronously. Lost ready
 output is reconciled against exact object records and the actual provider process.
 
 Write failures preserve a valid source and retry. Once payload encoding succeeds,

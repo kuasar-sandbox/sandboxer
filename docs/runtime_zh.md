@@ -728,7 +728,10 @@ SDK 的 `noWaitForPreviousMemorySave` / `NoWaitForPreviousMemorySave` 兼容输�
 `Runtime.Wait` 和 `Close` 结束普通 Runtime 所有权。可执行适配器还调用
 `Runtime.WaitMemorySave` 等待该 Runtime 的物理清理及最终捕获响应；该方法不再等待
 独立 Holder 保存。SDK 嵌入方须配置配套 Holder 可执行文件，并保持 Runtime 进程
-存活到自身清理完成。启动器只读取首个完整 ready 行，异步回收子进程。ready 输出丢失
+存活到自身清理完成。多版本共存时，请将 `RestoreSpec.HolderExecutable` 设为配套
+`sandbox-ctl` 的绝对路径。恢复时的 Live 接收、后续 BindDisk 和检查点保存都会使用
+该路径。旧版程序可能不识别 `holder --mode bundle`。
+启动器只读取首个完整 ready 行，异步回收子进程。ready 输出丢失
 时，核对精确对象记录和实际 provider 进程后恢复结果。
 
 写入失败保留有效来源并重试；payload 编码成功后只重试完成发布。调用方断开不回滚

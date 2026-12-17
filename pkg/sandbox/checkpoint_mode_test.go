@@ -105,6 +105,17 @@ func TestCaptureModeIndependentOfLegacyLivePolicy(t *testing.T) {
 	}
 }
 
+// A restored SDK runtime must use the explicit executable even when there
+// is no sandbox-ctl in PATH. Exercise the actual detached save in the caller.
+func restoredCheckpointRuntime(t *testing.T, mode string) *Runtime {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+	r := &Runtime{}
+	params := VMParams{EnableCheckpoint: true, CheckpointMode: mode, HolderExecutable: checkpointHandoffBinary(t, mode)}
+	r.spec.restoreDisks(&params, nil)
+	return r
+}
+
 // Check the new handoff argv, then simulate an already-running old launcher
 // adding its legacy option before exec of the newly installed Holder.
 func checkpointHandoffBinary(t *testing.T, legacy string) string {

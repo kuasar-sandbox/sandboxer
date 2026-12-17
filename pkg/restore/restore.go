@@ -63,8 +63,8 @@ type Options struct {
 	LiveFrom         []live.Input
 	LiveFiles        map[int]*os.File
 	LiveRefs         []string // Complete inventory from the same Live publication.
-	HolderExecutable string
-	RunID            string // identity of this new execution, independent of retained disks
+	HolderExecutable string   // used for Live reception and later Holder launches on the restored runtime
+	RunID            string   // identity of this new execution, independent of retained disks
 	storage          *artifact.ProcessStorage
 	Storage          *artifact.ProcessStorage // borrowed shared artifact and Live receiving access
 	EnableCheckpoint bool                     // persistent multi-version writable disks
@@ -736,6 +736,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		DiskIO:             sandbox.NewDiskIOController(diskLimits),
 		EnableCheckpoint:   opts.EnableCheckpoint,
 		CheckpointMode:     opts.CheckpointMode,
+		HolderExecutable:   opts.HolderExecutable,
 		CheckpointOwner:    opts.checkpointOwner,
 		Balloon:            balloonCtl,
 		Ctx:                ctx,
