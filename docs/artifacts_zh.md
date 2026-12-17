@@ -593,7 +593,10 @@ Dry-run 不接受这些服务控制选项。采用默认超时时，接收端完
 SDK `Runtime.BindDiskWithFiles` 与 `ctl.BindDiskWithFiles` 接受 context、`BindDiskRequest` 和借入的 `[]*os.File`。
 `live_from` 每项可指定 `source`、可信 `binding_id`，并在 `endpoint` 和 `fd_index` 中恰选一项。
 endpoint 只允许 UDS/TCP；索引必须不重复且覆盖 FD 数组。需要重试时保存 `ctl.NewBindAttemptID()` 生成的 `attempt_id`
-及 `expected_run_id`。Done 表示拓扑已提交，不表示后台接收完成。已有绑定可复用，或用替换连接重新认证，
+及 `expected_run_id`。取消后，若私有接收端已同步清理完成，可用原有两个 ID 直接重试并创建新的接收端。
+若对账已确认该尝试不存在，或清理转入后台，本次运行会阻止旧请求重放。确认不存在后，请换用新的尝试 ID。
+复用已挂载的磁盘时，显式指定的容量必须与现有磁盘一致，动态槽也遵守这一规则。
+Done 表示拓扑已提交，后台接收可能仍在进行。已有绑定可复用，或用替换连接重新认证，
 不会另建接收器或 writer。网络准备不占用 capture gate。
 
 `LiveOwner.Status` 提供每层的来源、绑定、阶段、字节数、时间点、尝试次数和最近错误。写盘失败时，网络仍可用的前台读继续工作，

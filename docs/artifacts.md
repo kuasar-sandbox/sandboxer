@@ -712,6 +712,11 @@ SDK `Runtime.BindDiskWithFiles` and `ctl.BindDiskWithFiles` accept a context,
 `source` and trusted `binding_id`, plus exactly one `endpoint` or `fd_index`.
 Endpoint entries use UDS/TCP; indices cover the received FD array exactly once.
 Save `attempt_id` (from `ctl.NewBindAttemptID`) and `expected_run_id` for retries.
+A direct retry after cancellation can start a fresh receiver under the same
+IDs once the private receiver has retired. If reconciliation reports absence
+or cleanup continues in the background, the old attempt is fenced for the run.
+Use a new attempt ID after confirmed absence. An explicit size must also match
+an already installed writer, including one whose slot adopted its capacity.
 Done acknowledges the installed topology, not background completion. A known
 binding can be reused or reauthenticated with a replacement connection without
 creating another receiver or writer. Network preparation runs outside capture.
