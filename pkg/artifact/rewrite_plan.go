@@ -444,7 +444,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 		// have exactly the expected capacity, so check the same pinned stream
 		// for a Snapshot claim before allowing that shorthand.
 		if reductionTop != nil && stream.Size() == reductionTop.payload.Size() {
-			claimed, err := snapshotfile.ClaimsSnapshot(ctx, stream)
+			claimed, err := claimsMemorySnapshot(ctx, stream)
 			if err != nil {
 				return nil, errors.Join(err, stream.Close())
 			}

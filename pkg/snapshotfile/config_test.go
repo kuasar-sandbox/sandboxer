@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 )
 
 type configReadStream struct {
@@ -119,5 +120,37 @@ func TestClaimsSnapshotDoesNotReadMemoryOrExecutionBodies(t *testing.T) {
 	wrapped := &configReadStream{Source: src, forbiddenEnd: 4096 + 2*uint64(len(body))}
 	if ok, err := ClaimsSnapshot(t.Context(), wrapped); err != nil || !ok || wrapped.readBytes > 1024 {
 		t.Fatalf("Snapshot: claim=%v read=%d err=%v", ok, wrapped.readBytes, err)
+	}
+	wrapped.forbiddenStart = src.Size() - eocdSize - 1
+	wrapped.forbiddenEnd = src.Size() - eocdSize
+	if _, err := ClaimsSnapshot(t.Context(), wrapped); err == nil {
+		t.Fatal("directory I/O error accepted as bare memory")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ClaimsSnapshot(ctx, wrapped); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe cancellation: %v", err)
+	}
+}
+
+func TestClaimsSnapshotIgnoresUnrelatedZIP(t *testing.T) {
+	for _, count := range []int{1, 3, 4, 64, 65} {
+		entries := make([]tailzip.Entry, count)
+		for i := range entries {
+			entries[i] = tailzip.Entry{Name: fmt.Sprintf("f%03d", i), Body: []byte{1}}
+		}
+		entries[0].Name = SnapshotCfgName
+		body, err := tailzip.EncodeCanonical(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := sparse.NewSource(bytes.NewReader(body), uint64(len(body)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &configReadStream{Source: src}
+		if ok, err := ClaimsSnapshot(t.Context(), s); ok || err != nil {
+			t.Errorf("%d ordinary entries: claim=%v err=%v", count, ok, err)
+		}
 	}
 }

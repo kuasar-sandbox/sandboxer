@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
@@ -296,6 +297,57 @@ func TestRewriteMemoryVersionAsExplicitReductionTarget(t *testing.T) {
 				n, err := s.Memory.ReadAt(t.Context(), got, 0)
 				if err != nil || n != len(got) || !bytes.Equal(got, data) {
 					t.Fatalf("explicit target changed memory: n=%d first=%x err=%v", n, got[:4], err)
+				}
+			})
+		}
+	}
+}
+
+func TestRewriteBareMemoryWithZIP(t *testing.T) {
+	st := modeStorage(t)
+	d := newDiffCheckpointFixture(t)
+	sink := snapshot.NewFileSink(d.dir, "old", nil, false, nil)
+	defer sink.Close()
+	absolute := func(raw string) string {
+		r, err := manifest.ParseRef(raw)
+		requireDiskIO(t, err)
+		r.Path = filepath.Join(d.dir, r.Path)
+		return r.String()
+	}
+	for _, count := range []int{3, 64, 65} {
+		entries := make([]tailzip.Entry, count)
+		for i := range entries {
+			entries[i] = tailzip.Entry{Name: fmt.Sprintf("f%03d", i), Body: []byte{1}}
+		}
+		if count == 3 {
+			// A full-size image carrier identifies bare memory even when
+			// its last bytes form a valid three-entry Snapshot archive.
+			cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: d.ref})
+			requireDiskIO(t, err)
+			entries = []tailzip.Entry{
+				{Name: snapshotfile.ConfigJSONName, Body: []byte("{}")},
+				{Name: snapshotfile.StateJSONName, Body: []byte("{}")},
+				{Name: snapshotfile.SnapshotCfgName, Body: cfg},
+			}
+		}
+		tail, err := tailzip.EncodeCanonical(entries)
+		requireDiskIO(t, err)
+		data := bytes.Repeat([]byte("x"), 4*4096)
+		copy(data[len(data)-len(tail):], tail)
+		top := rewriteSaveS(t, sink, &snapshot.Config{Version: 1, SandboxRef: d.ref}, rewriteSparse(t, data))
+		raw, _, err := sink.AbsorbImageSource(t.Context(), rewriteSparse(t, data))
+		requireDiskIO(t, err)
+		for _, skip := range []bool{false, true} {
+			t.Run(fmt.Sprintf("entries-%d/skip-%t", count, skip), func(t *testing.T) {
+				dir := t.TempDir()
+				p := modePublisher(t, st, dir, "", "bundle")
+				opts := RewriteOptions{Reductions: []RefReduction{{Top: absolute(top), Target: absolute(raw)}}, SkipVerify: skip}
+				result, err := p.PublishFrozen(t.Context(), FrozenPublishSource{Reference: absolute(top)}, opts)
+				requireDiskIO(t, err)
+				s := publishedMemory(t, p, dir, result.Ref, "local")
+				got := make([]byte, len(data))
+				if n, err := s.Memory.ReadAt(t.Context(), got, 0); n != len(got) || err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("bare memory changed: n=%d err=%v", n, err)
 				}
 			})
 		}

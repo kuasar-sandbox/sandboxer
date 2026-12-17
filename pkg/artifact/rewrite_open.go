@@ -8,7 +8,31 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/transfer"
+	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
+
+// A bare memory file can contain any bytes, even an entire Snapshot. Use
+// the selected carrier's role and payload boundary before probing an
+// untyped stream. A file name alone is not evidence of either role.
+func claimsMemorySnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if id, ok := stream.(tarstream.IdentityProvider); ok {
+		if _, snapshot := id.TarStreamDigest(string(RoleSnapshot)); snapshot {
+			return true, nil
+		}
+		if n, _, known := id.PayloadCommitment(); known && n == stream.Size() {
+			for _, role := range []LogicalRole{RoleImage, RoleOverlay} {
+				if _, bare := id.TarStreamDigest(string(role)); bare {
+					return false, nil
+				}
+			}
+		}
+	}
+	return snapshotfile.ClaimsSnapshot(ctx, stream)
+}
 
 // open preserves Bundle source selection and gives local tarstreams the same
 // pinned-file, full-identity validation used by manifest-ctl transfers.

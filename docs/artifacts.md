@@ -304,10 +304,12 @@ execution state accompanies the new memory payload. EROFS and writable upper
 remain separate devices, as do individual data disks.
 
 An explicit memory reduction target may be a Snapshot or a bare memory stream.
-If its total size matches the requested memory capacity, the reader checks the
-ZIP footer and bounded directory for Snapshot entries. A matching Snapshot
-must open successfully and its memory must have the required capacity even
-with `--skip-verify-ref`. A bare stream keeps its existing file format.
+For equal-size targets the reader uses the selected carrier's role and payload
+boundary when available. A full-size image or overlay can contain any bytes,
+including a ZIP. For an untyped stream the reader checks the ZIP footer and
+bounded directory for the ordered Snapshot entries. A Snapshot must open and
+match the requested memory capacity even with `--skip-verify-ref`. A bare
+stream keeps its existing file format.
 
 The plan resolves scopes, validates configuration/roles/capacities, tracks all
 explicit matches and proves requested replacements before writing dependencies.

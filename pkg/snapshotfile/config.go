@@ -9,6 +9,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
+	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
@@ -19,16 +20,19 @@ func ClaimsSnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
 	if stream == nil {
 		return false, errors.New("snapshot probe: nil stream")
 	}
-	names, _, err := tailzip.Names(ctx, tailReaderAt{ctx: ctx, stream: stream}, stream.Size(), 64, 128<<10)
+	// A Snapshot has three or four entries. Other ZIPs, incomplete ZIP
+	// fragments and isolated reserved names are ordinary memory bytes.
+	// tailReaderAt marks every failed read as terminal. Do not confuse
+	// such a failure or cancellation with a format mismatch.
+	const maxDirectory = 4 * (centralHeaderSize + len(MemoryCheckpointName))
+	names, _, err := tailzip.Names(ctx, tailReaderAt{ctx: ctx, stream: stream}, stream.Size(), 4, uint64(maxDirectory))
 	if err != nil {
-		return false, err
-	}
-	for _, name := range names {
-		if name == SnapshotCfgName || name == MemoryCheckpointName {
-			return true, nil
+		if readretry.IsTerminal(err) || ctx.Err() != nil {
+			return false, err
 		}
+		return false, nil
 	}
-	return false, nil
+	return len(names) >= 3 && names[0] == ConfigJSONName && names[1] == StateJSONName && names[2] == SnapshotCfgName, nil
 }
 
 // ReadConfig reads only snapshot.cfg and the bounded ZIP headers required to
