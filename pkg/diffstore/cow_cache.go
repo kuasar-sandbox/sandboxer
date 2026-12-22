@@ -1077,6 +1077,9 @@ func (c *Cache) run(w *cacheWorker) {
 			return
 		}
 		if w.paused || c.oldestEligibleLocked(w) == nil {
+			if d := w.cow.versions; d != nil {
+				d.readOverlap.Store(false)
+			}
 			aggregated = false
 			if c.hooks.idle != nil {
 				c.hooks.idle()
@@ -1112,6 +1115,14 @@ func (c *Cache) run(w *cacheWorker) {
 			// Only block numbers survive I/O. A discard or release invalidates
 			// the marker even if the same key is reused before we get here.
 			freeze := w.cow.diff.policy().writebackDataPages
+			// Limit the next Data freeze only when a same-disk backend
+			// read overlapped writeback and the shared cache is full.
+			// Use the current capacity under c.mu, including after a resize.
+			d := w.cow.versions
+			overlap := d != nil && d.readOverlap.Load()
+			if overlap && len(c.pages) == c.capacity {
+				freeze /= 2
+			}
 			for len(pending) > 0 && len(batch) < freeze {
 				block := pending[0]
 				pending = pending[1:]
@@ -1128,6 +1139,11 @@ func (c *Cache) run(w *cacheWorker) {
 			}
 			if len(batch) == 0 {
 				batch, pending = c.selectWritebackLocked(w, anchor, batch, order[:0], freeze)
+			}
+			// DISCARD may have invalidated every pending block. Only
+			// consume the hint on Data, even if there was room to spare.
+			if overlap && len(batch) != 0 && !batch[0].zero {
+				d.readOverlap.Store(false)
 			}
 		}
 		if len(batch) == 0 {
@@ -1261,6 +1277,10 @@ func (c *Cache) writeFrozen(cow *Disk, batch []*cachePage, pages []pageWrite) er
 		if err := c.Err(); err != nil {
 			return err
 		}
+	}
+	if d := cow.versions; d != nil && !pages[0].Zero {
+		d.writingData.Store(true)
+		defer d.writingData.Store(false)
 	}
 	return cow.diff.writePages(context.Background(), pages)
 }
