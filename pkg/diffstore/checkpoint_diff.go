@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore/internal/versioned"
@@ -34,9 +35,19 @@ type checkpointDiff struct {
 	store       *versioned.Store
 	readMu      sync.Mutex
 	read        []byte
+
+	// These are scheduling hints only. The worker must never take the
+	// Store lock while holding the shared cache lock.
+	writingData atomic.Bool
+	readOverlap atomic.Bool
 }
 
-func (d *checkpointDiff) ReadAt(p []byte, off int64) (int, error)  { return d.store.ReadAt(p, off) }
+func (d *checkpointDiff) ReadAt(p []byte, off int64) (int, error) {
+	if d.writingData.Load() {
+		d.readOverlap.Store(true)
+	}
+	return d.store.ReadAt(p, off)
+}
 func (d *checkpointDiff) WriteAt(p []byte, off int64) (int, error) { return d.store.WriteAt(p, off) }
 func (d *checkpointDiff) markModified(ctx context.Context) error   { return d.store.MarkModified(ctx) }
 func (d *checkpointDiff) Sync() error                              { return d.store.Sync() }
@@ -60,7 +71,7 @@ func (d *checkpointDiff) withDirectRead(length int, offset int64, consume func([
 	}
 	p := d.read[:length]
 	defer clear(p)
-	if err := readFullAt(d.store, p, offset); err != nil {
+	if err := readFullAt(d, p, offset); err != nil {
 		return err
 	}
 	return consume(p)

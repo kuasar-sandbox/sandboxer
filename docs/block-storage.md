@@ -573,7 +573,14 @@ zero outside the written span without reading the old backend, template or base.
 
 Each disk's worker plans up to 256 Data pages in FIFO and neighbour order
 or batches up to 1024 Zero pages without a payload workspace. For v4 Data it
-freezes at most 64 pages per transaction. Selection starts from the oldest
+freezes at most 64 pages per transaction. When a backend read overlaps a
+Data writeback on the same v4 disk, the worker caps the next Data selection
+at 32 pages only if the shared cache is full at selection time. With space
+available it consumes the hint and keeps the 64-page limit. Repeated reads
+during one write coalesce into a single hint.
+The worker clears the hint on idle or pause. A cache hit alone has no effect.
+The selected block order, Zero processing and frozen retry inputs are unchanged.
+Selection starts from the oldest
 eligible page. `Store.DiscardPages`
 validates a bounded set of distinct blocks, combines adjacent ranges and removes
 their mappings with presence and retirement updates. Its exact existing-page
