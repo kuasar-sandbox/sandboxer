@@ -958,10 +958,13 @@ V1 `snapshot.cfg` 完整 schema只有:
 
 ```yaml
 version: 1
+executor: kvm
 sandbox_ref: file://<digest>.sandbox@digest:<digest>
 from_refs:
   - file://<parent>.snapshot@digest:<digest>
 ```
+
+可选的 `executor` 将 S 和内存父层绑定到 `kvm` 或 `gvisor`。仅缺失字段时按 `kvm` 处理。KVM 写入端继续省略该字段，重编码保留显式绑定，包括显式的 `kvm`。旧版严格读取器会拒绝两个显式值，写入前应先升级读取端。KVM 恢复在打开关联 E 前拒绝 gVisor 执行状态。
 
 `sandbox_ref` 指向同一 freeze point 生成的 E. `from_refs` 是 top-to-bottom memory parent chain. S 不重复 capacity、runtime、root/data graph、launch、mounts、files、init 或 metadata.
 

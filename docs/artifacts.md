@@ -1103,10 +1103,13 @@ The complete V1 `snapshot.cfg` schema is only:
 
 ```yaml
 version: 1
+executor: kvm
 sandbox_ref: file://<digest>.sandbox@digest:<digest>
 from_refs:
   - file://<parent>.snapshot@digest:<digest>
 ```
+
+The optional `executor` binds S and its memory parents to `kvm` or `gvisor`. Only omission defaults to `kvm`. The KVM writer continues to omit the field. Re-encoding preserves an explicit binding, including `kvm`. Older strict readers reject either explicit value. Upgrade readers before producing snapshots with this field. A KVM restore rejects gVisor state before opening the associated E.
 
 `sandbox_ref` points to the E produced at the same freeze point. `from_refs` is the top-to-bottom memory-parent chain. S does not duplicate capacity, runtime, root/data graphs, launch, mounts, files, init, or metadata.
 

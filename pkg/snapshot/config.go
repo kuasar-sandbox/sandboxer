@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	ExecutorKVM            = "kvm"
+	ExecutorGVisor         = "gvisor"
 	SnapshotConfigVersion  = 1
 	MaxSnapshotConfigBytes = 1 << 20
 	MaxMemoryFromRefs      = 64
@@ -22,8 +24,18 @@ const (
 // live exclusively in the referenced Sandbox E.
 type Config struct {
 	Version    int      `yaml:"version"`
+	Executor   string   `yaml:"executor,omitempty"`
 	SandboxRef string   `yaml:"sandbox_ref"`
 	FromRefs   []string `yaml:"from_refs,omitempty"`
+}
+
+// EffectiveExecutor resolves an omitted V1 field without modifying the
+// canonical representation used for content identity.
+func (c *Config) EffectiveExecutor() string {
+	if c.Executor == "" {
+		return ExecutorKVM
+	}
+	return c.Executor
 }
 
 func (c *Config) Validate() error {
@@ -32,6 +44,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Version != SnapshotConfigVersion {
 		return fmt.Errorf("unsupported snapshot format/version %d", c.Version)
+	}
+	switch c.EffectiveExecutor() {
+	case ExecutorKVM, ExecutorGVisor:
+	default:
+		return fmt.Errorf("unsupported snapshot executor %q", c.Executor)
 	}
 	if err := validateSnapshotRef("sandbox_ref", c.SandboxRef); err != nil {
 		return err
@@ -134,6 +151,11 @@ func ParseConfig(raw []byte) (*Config, error) {
 func validateSnapshotYAMLNode(node *yaml.Node, path string) error {
 	if node == nil || node.Kind == yaml.AliasNode || node.Alias != nil {
 		return fmt.Errorf("%s: YAML aliases are not allowed", snapshotYAMLPath(path))
+	}
+	// yaml.v3 maps null and the empty string to the Go zero value. Only
+	// absence on the wire is eligible for the legacy V1 default.
+	if path == "executor" && (node.Kind != yaml.ScalarNode || node.Tag != "!!str" || node.Value == "") {
+		return errors.New("executor must be a non-empty string")
 	}
 	switch node.Kind {
 	case yaml.MappingNode:

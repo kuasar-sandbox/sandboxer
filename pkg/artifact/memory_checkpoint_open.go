@@ -434,6 +434,9 @@ func (f *memoryOpenFrame) compose(ctx context.Context) (*memoryOpenNode, *snapsh
 	var parentValues, parentCandidates []sparse.Source
 	var singleHistory sparse.Source
 	for i, parent := range f.parents {
+		if f.config.EffectiveExecutor() != parent.config.EffectiveExecutor() {
+			return nil, nil, fmt.Errorf("memory checkpoint parent[%d] executor mismatch: child=%s parent=%s", i, f.config.EffectiveExecutor(), parent.config.EffectiveExecutor())
+		}
 		if parent.values.Size() != f.descriptor.Size {
 			return nil, nil, errors.New("memory checkpoint parent size mismatch")
 		}
