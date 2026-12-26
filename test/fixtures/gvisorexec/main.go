@@ -138,6 +138,10 @@ func pack(dir, lower, upper, kernel, runtime, systemd string) error {
 			Plugin: []config.PortablePluginConfig{{Exec: "/bin/busybox", Args: []string{"sh", "-c", plugin}, Restart: "never", LifecycleHook: true}},
 		},
 	}
+	if os.Getenv("GVISOR_TEST_NETWORK") == "1" {
+		cfg.Network = config.PortableNetworkConfig{Enabled: true, Interface: "eth0"}
+		cfg.Launch.Plugin[0].Args[2] += " network"
+	}
 	raw, err := config.MarshalPortableSandboxConfig(cfg)
 	if err != nil {
 		return err

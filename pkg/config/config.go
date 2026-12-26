@@ -393,21 +393,14 @@ func (c *SandboxConfig) SensorRuntime() (mode string, stallUs, windowUs uint64, 
 	return
 }
 
-// NetworkConfig declares the optional host-side network source (TAP / TapFD)
-// plus the guest-side IP layer config. The IP/Nexthop/MTU/Hostname/Interface
-// fields are propagated to sandbox-init via the launch protocol (and re-applied
-// on restore); sandbox-init applies them via netlink. Replaces the kernel's
-// `ip=...` cmdline + CONFIG_IP_PNP path.
+// NetworkConfig selects a pre-existing TAP or an exec/socket TAPFD provider.
+// KVM uses virtio-net headers. Provider metadata overrides MAC and IP (a bare
+// address retains the configured prefix). sandbox-init applies the L3 fields
+// via netlink on launch and restore.
 //
-// Source modes (at most one, see ValidateCold):
-//   - None: no virtio-net device; all guest-side network fields must be empty.
-//   - TAP: a pre-existing host tap; CH opens it by name (dev/e2e, no provider).
-//   - TapFD: tapfd handoff (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#dynamic-acquisition-contract-normative) — sandbox-ctl execs a helper that
-//     hands over a tap queue fd (with virtio-net header) + metadata.
-//
-// In TapFD mode the handoff metadata OVERRIDES the static identity attributes:
-// meta.mac→MAC, meta.ip→IP (address replaces, configured mask preserved).
-// MTU stays a sandbox/node configuration value.
+// The experimental gVisor executor opens a single raw Ethernet queue. Sentry
+// owns eth0 and its static IPv4 routes. Provider metadata must agree with any
+// configured identity. Only Hostname is passed to sandbox-init.
 type NetworkConfig struct {
 	TAP   string       `yaml:"tap,omitempty"`   // host tap name; CH opens it (attach, don't create)
 	TapFD *TapFDConfig `yaml:"tapfd,omitempty"` // tapfd handoff helper (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#dynamic-acquisition-contract-normative)

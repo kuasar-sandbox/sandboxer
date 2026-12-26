@@ -129,7 +129,7 @@ Usage:
                         [--tty] [--console off|default|file=PATH|journald=TAG[,FIELD=VALUE...]]
                         [--log-to default|journald=TAG[,FIELD=VALUE...]]
                         [--ping-fatal-threshold N] [--stats-interval <dur>]
-                        [--ready-fd N]
+                        [--ready-fd N] [--sentry-network-fd N]
   sandbox-ctl reset     --checkpoint-dir <dir> --sandbox-id <sid>
                         --instance-id <instance-id> --run-id <run-id>
                         --operation-id <id> [--manifest-config <path>] [--json]
@@ -206,7 +206,10 @@ path after applying allowed host/instance overrides. --restore opens a memory
 Snapshot S, follows its sandbox_ref to E, and restores the executor and memory
 state. --replace-boot makes --from use E only for non-boot defaults and takes
 the complete boot definition from --config; it never applies to --restore.
---from and --restore are mutually exclusive. --ready-fd writes the one-shot startup wire
+--from and --restore are mutually exclusive. With a gVisor TAP,
+--sentry-network-fd writes "network_ready\n" on a dedicated Unix stream socket
+and waits up to 30s for "ok\n" before guest launch or restore.
+--ready-fd writes the one-shot startup wire
 "control_ready\nready\n" to an inherited fd and closes that fd after
 ready; run itself continues to own the sandbox and remains blocked. SandboxID is the
 logical identity. PathID is the run-root/base-root directory leaf and defaults

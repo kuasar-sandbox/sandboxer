@@ -153,10 +153,10 @@ type VMParams struct {
 	Hooks             *resctl.ControllerHooks
 	Memory            *resctl.MemoryController
 
-	// TapFile, when non-nil, is a tap queue fd acquired via the tapfd handoff
-	// (docs/tapfd.md). ServeAndWait inherits it into CH after the memfd (CH
-	// fd 4) and surfaces CmdEnv.TapFDNum=4; the caller closes it after the run.
-	// NetMAC is the effective virtio-net MAC, surfaced as CmdEnv.NetMAC.
+	// CH inherits a TAPFD queue after the memfd (fd 4). Sentry inherits a
+	// raw queue after any image descriptors. Close the Sentry handoff copy
+	// once runsc is running. Callers retain fallback cleanup on spawn errors.
+	// NetMAC is the effective guest MAC.
 	TapFile *os.File
 	NetMAC  string
 
@@ -1232,7 +1232,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			cancelPostSpawn()
 			cancelBackends()
 		}
-		if p.TapFile != nil || p.SnapCfg != nil && p.SnapCfg.Network.TAP != "" {
+		if sentry == nil && (p.TapFile != nil || p.SnapCfg != nil && p.SnapCfg.Network.TAP != "") {
 			p.owner.resetFrozenTaps = func() bool {
 				started := time.Now()
 				err := (chapi.Client{Sock: chSock, RespDeadline: 2 * time.Second}).ResetTap()
@@ -1334,7 +1334,10 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		cmd.ExtraFiles = []*os.File{memfd.File()}
 	}
 	if p.TapFile != nil {
-		cmd.ExtraFiles = append(cmd.ExtraFiles, p.TapFile) // CH fd 4
+		if sentry != nil {
+			attachSentryQueue(cmd, p)
+		}
+		cmd.ExtraFiles = append(cmd.ExtraFiles, p.TapFile)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := p.Cgroup.ConfigureSysProcAttr(cmd.SysProcAttr); err != nil {
@@ -1491,6 +1494,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// accepts tasks. No management relay may exec inside a partial kernel.
 	if sentry != nil {
 		if err = sentry.waitRunning(postSpawnCtx); err == nil {
+			if p.TapFile != nil {
+				_ = p.TapFile.Close()
+			} // runsc now owns the queue
 			err = sentry.startLinks(backendCtx, vsockBase, launchSock)
 		}
 		if err != nil {

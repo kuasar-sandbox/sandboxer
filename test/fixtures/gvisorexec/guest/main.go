@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/kuasar-sandbox/guest-runtime/pkg/lifecyclehook"
 )
@@ -27,7 +30,65 @@ func value(kind, id string) []byte {
 	return bytes.Repeat(token, size/len(token)+1)[:size]
 }
 
+// Use one listener for all generations. A new UDP round trip from inside
+// each restore callback proves readiness before the workload is resumed.
+func startNetwork() (net.Listener, error) {
+	ln, err := net.Listen("tcp4", "192.0.2.2:18080")
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.SetDeadline(time.Now().Add(2 * time.Second))
+			b := make([]byte, 16)
+			if _, err := io.ReadFull(c, b); err == nil {
+				c.Write(b)
+			}
+			c.Close()
+		}
+	}()
+	return ln, nil
+}
+
+func networkRoundTrip(id string) error {
+	c, err := net.DialTimeout("udp4", "192.0.2.1:18081", time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(c, id); err != nil {
+		return err
+	}
+	b := make([]byte, len(id)+1)
+	n, err := c.Read(b)
+	if err != nil {
+		return err
+	}
+	if string(b[:n]) != id {
+		return fmt.Errorf("unexpected network response %q for %q", b[:n], id)
+	}
+	return nil
+}
+
 func run() error {
+	network := len(os.Args) > 1 && os.Args[1] == "network"
+	if network {
+		ln, err := startNetwork()
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		if err := networkRoundTrip("cold"); err != nil {
+			return err
+		}
+	}
 	anon, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
 		return err
@@ -110,6 +171,11 @@ func run() error {
 			}
 			if err := check(event.ID); err != nil {
 				return err
+			}
+			if network && event.Kind == lifecyclehook.Restore {
+				if err := networkRoundTrip(event.ID); err != nil {
+					return err
+				}
 			}
 			holding, last = "", event.ID
 		default:

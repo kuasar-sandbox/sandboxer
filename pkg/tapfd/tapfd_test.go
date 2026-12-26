@@ -348,3 +348,92 @@ func TestRetryBusyCancellation(t *testing.T) {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }
+
+func TestExecutorSelectsFraming(t *testing.T) {
+	t.Setenv("TAPFD_WANT_NETNS", "1")
+	t.Setenv("TAPFD_FRAMING", "ethernet")
+	t.Setenv("TAPFD_SOCKET", "fd=100")
+	for _, v := range []struct {
+		raw         bool
+		fields, env string
+	}{
+		{false, "want_netns=1", "TAPFD_WANT_NETNS=1"},
+		{true, "framing=ethernet", "TAPFD_FRAMING=ethernet"},
+	} {
+		req, err := openRequest("PORT=3", v.raw)
+		if err != nil || string(req) != "TAPFD/1 OPEN "+v.fields+" PORT=3\n" {
+			t.Fatalf("%q %v", req, err)
+		}
+		var got []string
+		for _, e := range helperEnv(v.raw) {
+			key, _, _ := strings.Cut(e, "=")
+			switch key {
+			case "TAPFD_FRAMING", "TAPFD_SOCKET", "TAPFD_WANT_NETNS":
+				got = append(got, e)
+			}
+		}
+		if strings.Join(got, " ") != "TAPFD_SOCKET=fd=3 "+v.env {
+			t.Fatal(got)
+		}
+		for _, field := range []string{"framing=ethernet", "TAPFD_FRAMING=virtio", "PORT=7 Framing=ethernet"} {
+			if _, err := openRequest(field, v.raw); err == nil {
+				t.Error("accepted", field)
+			}
+		}
+	}
+}
+
+func TestFramingFailureClosesRights(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		raw    bool
+		n      int
+	}{
+		{"fd=1", true, 1},
+		{"fd=1 framing=virtio", true, 1},
+		{"fd=1 framing=ethernet", false, 1},
+		{"fd=1 framing=ethernet", true, 1}, // A pipe cannot satisfy TUNGETIFF.
+		{"fd=1 netns_fd=1 framing=ethernet", true, 2},
+		{"fd=2 framing=ethernet", true, 2},
+		{"fd=1 framing=ethernet framing=ethernet", true, 1},
+		{"fd=1 framing=ethernet", true, 9},
+		{"fd=1 framing=ethernet " + strings.Repeat("x", 512), true, 1},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			a, b := socketPair(t)
+			defer a.Close()
+			defer b.Close()
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			fds := make([]int, tc.n)
+			for i := range fds {
+				fds[i] = int(w.Fd())
+			}
+			sendMsg(t, a, tc.fields+"\x00", fds...)
+			w.Close()
+			files, ns, _, err := recvFd(b, tc.raw)
+			if err == nil || files != nil || ns != nil {
+				t.Fatalf("accepted invalid queue: %v", err)
+			}
+			// Any surviving SCM_RIGHTS reference keeps the writer open.
+			p := []unix.PollFd{{Fd: int32(r.Fd()), Events: unix.POLLHUP}}
+			if _, err := unix.Poll(p, 0); err != nil || p[0].Revents&unix.POLLHUP == 0 {
+				t.Fatalf("descriptor leaked: %v", err)
+			}
+		})
+	}
+}
+
+func TestEthernetLegacyExecTimeout(t *testing.T) {
+	n := config.NetworkConfig{TapFD: &config.TapFDConfig{Exec: []string{"/bin/sh", "-c", "sleep 2 & wait"}, Timeout: "80ms"}}
+	start := time.Now()
+	if f, _, err := AcquireEthernet(t.Context(), n); err == nil || f != nil {
+		t.Fatalf("unexpected success: %v", err)
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("helper child pinned handoff after deadline: %s", d)
+	}
+}

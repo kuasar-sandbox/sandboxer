@@ -40,6 +40,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/sentrynet"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -115,6 +116,11 @@ type Options struct {
 	// NotifyReadiness receives the one-shot startup milestones for this run.
 	// nil preserves the historical behavior exactly.
 	NotifyReadiness sandbox.ReadinessNotify
+	// OnSentryNetworkReady runs once for an external Sentry NIC after netstack
+	// is configured, before guest launch/restore. The port owner can enable the
+	// current attachment here. Return an error to abort and clean up the target.
+	// The caller still owns port reconciliation, release and publication.
+	OnSentryNetworkReady func(context.Context) error
 
 	checkpointReleaseSources func() error // temporary source pins; writers own the handoff
 }
@@ -363,13 +369,19 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	}
 	snapCfg := *merged
 	sentry := opts.Executor == executor.GVisor
+	if opts.OnSentryNetworkReady != nil && (!sentry || !sentrynet.Enabled(snapCfg.Network)) {
+		return -1, errors.New("network activation requires gvisor and a TAP")
+	}
 	var memorySize uint64
 	if sentry {
 		if err := sandbox.ValidateSentryLaunch(&snapCfg, opts.Forwards); err != nil {
 			return -1, err
 		}
-		if c0.Network.Enabled || snapCfg.Resources.Control.Controller != "" {
-			return -1, errors.New("gvisor restore requires loopback and static resource control")
+		if err := validateRestoreNetworkTopology(c0.Network.Enabled, sentrynet.Enabled(snapCfg.Network)); err != nil {
+			return -1, err
+		}
+		if snapCfg.Resources.Control.Controller != "" {
+			return -1, errors.New("gvisor restore requires static resource control")
 		}
 		info, size, err := inspectSentry(&snapCfg, snapshotRoot, sentryBuild)
 		if err != nil {
@@ -779,7 +791,8 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		f.Start()
 		defer f.Stop()
 	}
-	// Network: when the snapshot has a virtio-net device, re-acquire its host
+	// Sentry always needs a new queue (including for a TAP by name). Rebind
+	// the saved identity before restoring sockets. For virtio-net, re-acquire the host
 	// side for this restore. tapfd mode re-runs
 	// the configured handoff (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#persistent-provider-socket-normative, idempotent) for a fresh queue
 	// fd, passed to CH via --restore net_fds; tap-name mode lets CH reopen the
@@ -789,7 +802,23 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	// provider must use a stable per-port MAC — see https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#lifetime-and-idempotency).
 	var tapFile, netnsFile *os.File
 	var metaMAC, metaIP string
-	if snapCfg.Network.TapFD != nil {
+	if sentry && sentrynet.Enabled(snapCfg.Network) {
+		if snapCfg.Network.TAP != "" {
+			if err := sandbox.VerifyTAP(snapCfg.Network.TAP); err != nil {
+				return -1, err
+			}
+		}
+		f, meta, err := sentrynet.Acquire(ctx, snapCfg.Network)
+		if err != nil {
+			return -1, err
+		}
+		tapFile = f
+		defer tapFile.Close() // fallback if runsc fails before taking ownership
+		if err := sentrynet.ValidateLaunch(snapCfg.Network, meta.IP); err != nil {
+			return -1, err
+		}
+		metaMAC = meta.MAC
+	} else if snapCfg.Network.TapFD != nil {
 		f, nsf, meta, err := tapfd.AcquireConfig(ctx, snapCfg.Network.TapFD)
 		if err != nil {
 			return -1, fmt.Errorf("tapfd handoff: %w", err)
@@ -804,6 +833,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		logf("tapfd: received tap fd for restore (mac=%s ip=%s netns=%t)", meta.MAC, meta.IP, netnsFile != nil)
 	}
 	netMAC, netSpec := snapCfg.Network.Effective(metaMAC, metaIP)
+	if sentry {
+		netSpec = sentrynet.Guest(snapCfg.Network)
+	}
 
 	// The shared back-half (memfd, uffd va_report handler, vhost-blk
 	// backends, the launch server — incl. the guest→host mem_report /
@@ -847,7 +879,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		Hooks:         hooks,
 		Memory:        memoryCtl,
 
-		TapFile:   tapFile, // nil in tap-name/no-network modes; non-nil tapfd is inherited at fd 4
+		TapFile:   tapFile, // CH TAPFD uses fd 4. Sentry appends the queue after image FDs.
 		NetMAC:    netMAC,
 		NetnsFile: netnsFile, // non-nil → launch CH inside the tap's netns
 
@@ -912,6 +944,11 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 				}
 				pc.Logf("VM resumed, vCPU running")
 
+			}
+			if sentry && tapFile != nil {
+				if err := sentrynet.Activate(pc.Ctx, opts.OnSentryNetworkReady); err != nil {
+					return err
+				}
 			}
 			tRestore := time.Now()
 			// 0 = no forced timeout: DialRaw needs a finite value, so fall back

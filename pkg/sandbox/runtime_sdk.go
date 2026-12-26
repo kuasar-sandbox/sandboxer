@@ -33,6 +33,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/sentrynet"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -84,7 +85,12 @@ type RuntimeSpec struct {
 	StatsJSONPath                   string
 	StatsInterval                   time.Duration
 	NotifyReadiness                 ReadinessNotify
-	logf                            func(string, ...any) // executable adapter only; SDK defaults to sandbox-sdk
+	// OnSentryNetworkReady runs once for an external Sentry NIC after netstack
+	// is configured, before guest launch/restore. The port owner can enable the
+	// current attachment here. Return an error to abort and clean up the target.
+	// The caller still owns port reconciliation, release and publication.
+	OnSentryNetworkReady func(context.Context) error
+	logf                 func(string, ...any) // executable adapter only; SDK defaults to sandbox-sdk
 }
 
 // NetworkDeviceSpec is host-only. Acquired TAP/namespace descriptors are owned
@@ -363,6 +369,9 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 	if err != nil {
 		return nil, err
 	}
+	if spec.OnSentryNetworkReady != nil && (spec.Executor != executor.GVisor || !sentrynet.Enabled(spec.config().Network)) {
+		return nil, errors.New("network activation requires gvisor and a TAP")
+	}
 	if spec.Executor == executor.GVisor {
 		if err := validateSentryRuntime(spec); err != nil {
 			return nil, err
@@ -572,7 +581,14 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		}
 	}
 	var metaMAC string
-	if cfg.Network.TapFD != nil {
+	if spec.Executor == executor.GVisor && sentrynet.Enabled(cfg.Network) {
+		f, meta, e := sentrynet.Acquire(ctx, cfg.Network)
+		if e != nil {
+			return nil, e
+		}
+		r.tapFile, metaMAC, r.metaIP = f, meta.MAC, meta.IP
+		r.spec.Network.MAC = meta.MAC
+	} else if cfg.Network.TapFD != nil {
 		f, nsf, meta, e := tapfd.AcquireConfig(ctx, cfg.Network.TapFD)
 		if e != nil {
 			return nil, e
@@ -718,6 +734,15 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	if r.spec.Executor == executor.GVisor {
 		if err := ValidateSentryLaunch(cfg, spec.Forwards); err != nil {
 			return err
+		}
+		if err := sentrynet.ValidateLaunch(cfg.Network, r.metaIP); err != nil {
+			return err
+		}
+		if sentrynet.Enabled(cfg.Network) {
+			cfg.Network.Interface = "eth0"
+		}
+		if source := spec.PortableConfig; source != nil && (source.Network.Enabled != sentrynet.Enabled(cfg.Network) || source.Network.Interface != cfg.Network.Interface) {
+			return errors.New("gvisor: launch network differs from portable topology")
 		}
 	}
 	if err := cfg.ValidateCold(); err != nil && spec.SourceBinding == nil {
@@ -1236,7 +1261,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	ls.Ext4Discard = discardMode
 	if r.spec.Executor == executor.GVisor {
 		ls.Ext4Discard = ""
-		netSpec = nil
+		netSpec = sentrynet.Guest(cfg.Network)
 	}
 	ls.Network = netSpec
 	ls.Mounts = effectiveMounts(cfg.Mounts, imageCfg.Volumes, cfg.Boot.Disks)
@@ -1271,6 +1296,15 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	if r.spec.Executor == executor.GVisor {
 		if err := r.diskSnapshot.sentry.bind(ctx, logical, NewDiskIOController(diskLimits)); err != nil {
 			return fail(err)
+		}
+		if sentrynet.Enabled(cfg.Network) {
+			identity := sentrynet.Identity(cfg.Network, r.spec.Network.MAC)
+			if err := r.diskSnapshot.sentry.run(ctx, nil, "kuasar-network", "--kuasar-net="+identity); err != nil {
+				return fail(err)
+			}
+			if err := sentrynet.Activate(ctx, r.spec.OnSentryNetworkReady); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	r.mu.Lock()

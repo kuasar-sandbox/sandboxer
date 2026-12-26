@@ -575,9 +575,9 @@ func frozenRetirement(r *Runtime, process processSignaler, lock *os.File, releas
 	return sync.OnceValue(func() error {
 		r.markPhysicalRetirement()
 		r.markExiting()
-		if err := r.releaseCheckpointProducer(); err != nil {
-			return err
-		}
+		// Once the group has committed, a producer-close error cannot
+		// revive the Sentry or leave it frozen with its TAP still attached.
+		releaseErr := r.releaseCheckpointProducer()
 		r.mu.Lock()
 		stopBackends := r.stopFrozenBackends
 		resetTaps := r.resetFrozenTaps
@@ -603,7 +603,10 @@ func frozenRetirement(r *Runtime, process processSignaler, lock *os.File, releas
 			<-exited
 			sealErr := c.Seal()
 			<-r.exitDone
-			return errors.Join(decideErr, destroyErr, sealErr, r.exit.Err)
+			return errors.Join(releaseErr, decideErr, destroyErr, sealErr, r.exit.Err)
+		}
+		if releaseErr != nil {
+			return releaseErr
 		}
 		ok := resetTaps == nil || resetTaps()
 		// A successful reset is only an execution fence, not RAM release.

@@ -13,6 +13,8 @@ import (
 	"time"
 	"unsafe"
 
+	vsw "github.com/kuasar-sandbox/connector/pkg/tapfd"
+	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"golang.org/x/sys/unix"
 )
 
@@ -162,5 +164,54 @@ func TestAcquireHandoffIT(t *testing.T) {
 	}
 	if fl := queueFlags(t, f); fl&unix.IFF_VNET_HDR == 0 {
 		t.Errorf("handed-off fd lacks IFF_VNET_HDR (flags %#x)", fl)
+	}
+}
+
+func TestEthernetHandoffIT(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("requires a private netns with TAP access")
+	}
+	const name = "tapfd-raw-it"
+	makePersistentTap(t, name)
+	t.Setenv("GO_TAPFD_HELPER", "1")
+	legacy := &config.TapFDConfig{Exec: []string{os.Args[0], "-test.run=TestHelperProcess", "--", name}}
+	if f, _, err := AcquireEthernet(t.Context(), config.NetworkConfig{TapFD: legacy}); f != nil || err == nil || !strings.Contains(err.Error(), "framing") {
+		t.Fatalf("legacy provider did not fail closed: %v", err)
+	}
+
+	// Every failed transfer must release the only queue for the next owner.
+	for _, mode := range []string{"wrong-header", "raw", "virtio"} {
+		a, b := socketPair(t)
+		flags := uint16(unix.IFF_NO_PI)
+		if mode != "raw" {
+			flags |= unix.IFF_VNET_HDR
+		}
+		q, err := vsw.OpenTap(name, flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := "fd=1 framing=ethernet\x00"
+		if mode == "virtio" {
+			payload = "fd=1\x00"
+		}
+		sendMsg(t, a, payload, int(q.Fd()))
+		q.Close()
+		files, ns, _, err := recvFd(b, mode != "virtio")
+		a.Close()
+		b.Close()
+		if mode == "wrong-header" {
+			if err == nil || files != nil || ns != nil {
+				t.Fatal("accepted virtio header despite ethernet claim")
+			}
+			continue
+		}
+		if err != nil || len(files) != 1 || ns != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		got := queueFlags(t, files[0])
+		files[0].Close()
+		if (got&unix.IFF_VNET_HDR != 0) != (mode == "virtio") {
+			t.Fatalf("%s: flags=%#x", mode, got)
+		}
 	}
 }

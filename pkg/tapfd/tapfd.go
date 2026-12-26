@@ -1,12 +1,10 @@
 // Package tapfd is sandbox-ctl's consumer side of the tapfd handoff
 // protocol (docs/tapfd.md): it execs a provider helper and receives a tap
-// queue fd (with virtio-net header) plus metadata over a unix socket via
-// SCM_RIGHTS, so CH can drive virtio-net off a fd the network provider owns.
+// queue fd plus metadata over a Unix socket. CH expects virtio headers;
+// the Sentry endpoint requires explicitly negotiated Ethernet frames.
 //
-// The wire receive + payload parse are delegated to the canonical
-// connector/pkg/tapfd; this package adds only the exec-helper
-// orchestration and projects the port metadata onto the subset sandbox-ctl
-// needs.
+// Connector owns the TAPFD/1 grammar. Keep the framing extension usable
+// with the released parser, which ignores unknown metadata fields.
 package tapfd
 
 import (
@@ -41,6 +39,24 @@ type Metadata struct {
 // AcquireConfig selects the configured tapfd transport and returns the acquired
 // tap queue fd, optional tap netns fd, and provider metadata.
 func AcquireConfig(ctx context.Context, cfg *config.TapFDConfig) (tap *os.File, netns *os.File, meta Metadata, err error) {
+	return acquireConfig(ctx, cfg, false)
+}
+
+// AcquireEthernet obtains a single raw queue. The caller owns the returned
+// file. No network namespace or other provider capability is forwarded.
+func AcquireEthernet(ctx context.Context, n config.NetworkConfig) (*os.File, Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Metadata{}, err
+	}
+	if n.TapFD == nil {
+		f, err := openEthernet(n.TAP)
+		return f, Metadata{}, err
+	}
+	f, _, m, err := acquireConfig(ctx, n.TapFD, true)
+	return f, m, err
+}
+
+func acquireConfig(ctx context.Context, cfg *config.TapFDConfig, ethernet bool) (tap *os.File, netns *os.File, meta Metadata, err error) {
 	if cfg == nil {
 		return nil, nil, Metadata{}, errors.New("tapfd: nil config")
 	}
@@ -50,7 +66,7 @@ func AcquireConfig(ctx context.Context, cfg *config.TapFDConfig) (tap *os.File, 
 	}
 	if cfg.Socket != "" {
 		return retryBusy(ctx, timeout, func(ctx context.Context, remaining time.Duration) (*os.File, *os.File, Metadata, error) {
-			return AcquireSocket(ctx, cfg.Socket, cfg.Request, remaining)
+			return acquireSocket(ctx, cfg.Socket, cfg.Request, remaining, ethernet)
 		})
 	}
 	argv, err := cfg.ResolvedExec()
@@ -58,10 +74,10 @@ func AcquireConfig(ctx context.Context, cfg *config.TapFDConfig) (tap *os.File, 
 		return nil, nil, Metadata{}, err
 	}
 	if len(argv) < 3 || filepath.Base(argv[0]) != "connector-ctl" || argv[1] != "vswitch" || argv[2] != "open-port" {
-		return Acquire(ctx, argv, timeout)
+		return acquire(ctx, argv, timeout, ethernet)
 	}
 	return retryBusy(ctx, timeout, func(ctx context.Context, remaining time.Duration) (*os.File, *os.File, Metadata, error) {
-		return Acquire(ctx, argv, remaining)
+		return acquire(ctx, argv, remaining, ethernet)
 	})
 }
 
@@ -139,6 +155,26 @@ func helperTapBusy(stderr string) bool {
 // when the provider's tap is netns-isolated, netns (nil otherwise — used to
 // launch CH inside the tap's network namespace, https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#optional-netns-descriptor). Close both after the run.
 func Acquire(ctx context.Context, argv []string, timeout time.Duration) (tap *os.File, netns *os.File, meta Metadata, err error) {
+	return acquire(ctx, argv, timeout, false)
+}
+
+func helperEnv(ethernet bool) []string {
+	env := []string{"TAPFD_SOCKET=fd=3"}
+	for _, v := range os.Environ() {
+		key, _, _ := strings.Cut(v, "=")
+		switch key {
+		case "TAPFD_SOCKET", "TAPFD_WANT_NETNS", "TAPFD_FRAMING":
+		default:
+			env = append(env, v)
+		}
+	}
+	if ethernet {
+		return append(env, "TAPFD_FRAMING=ethernet")
+	}
+	return append(env, "TAPFD_WANT_NETNS=1")
+}
+
+func acquire(ctx context.Context, argv []string, timeout time.Duration, ethernet bool) (tap *os.File, netns *os.File, meta Metadata, err error) {
 	if len(argv) == 0 {
 		return nil, nil, Metadata{}, errors.New("tapfd: empty exec argv")
 	}
@@ -176,7 +212,10 @@ func Acquire(ctx context.Context, argv []string, timeout time.Duration) (tap *os
 	// it because we point TAPFD_SOCKET at it (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#advertising-the-socket-tapfd_socket).
 	// TAPFD_WANT_NETNS=1 requests the tap's netns fd (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#requesting-a-netns-descriptor-tapfd_want_netns) so we can launch
 	// CH inside it; a provider whose tap isn't netns-isolated simply omits it.
-	cmd.Env = append(os.Environ(), "TAPFD_SOCKET=fd=3", "TAPFD_WANT_NETNS=1")
+	cmd.Env = helperEnv(ethernet)
+	// A failed helper can leave stderr open in a child. Bound pipe draining
+	// after the process exits or the handoff deadline expires.
+	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.ExtraFiles = []*os.File{helperFile}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -191,7 +230,7 @@ func Acquire(ctx context.Context, argv []string, timeout time.Duration) (tap *os
 	_ = uconn.SetDeadline(deadline)
 	stopCancel := context.AfterFunc(cctx, func() { _ = uconn.SetDeadline(time.Now()) })
 	defer stopCancel()
-	tapFiles, netnsFile, meta, rerr := RecvFd(uconn)
+	tapFiles, netnsFile, meta, rerr := recvFd(uconn, ethernet)
 	werr := cmd.Wait() // helper sends one message then exits (https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#helper-responsibilities-provider-side)
 
 	if rerr != nil {
@@ -225,13 +264,35 @@ func Acquire(ctx context.Context, argv []string, timeout time.Duration) (tap *os
 // tap fd + metadata + an optional netns fd, and returns without spawning a
 // helper process. The provider request always includes want_netns=1.
 func AcquireSocket(ctx context.Context, socketPath, requestFields string, timeout time.Duration) (tap *os.File, netns *os.File, meta Metadata, err error) {
+	return acquireSocket(ctx, socketPath, requestFields, timeout, false)
+}
+
+func openRequest(fields string, ethernet bool) ([]byte, error) {
+	for _, field := range strings.Fields(fields) {
+		key, _, _ := strings.Cut(field, "=")
+		switch strings.ToLower(key) {
+		case "framing", "tapfd_framing":
+			return nil, errors.New("framing is selected by the executor")
+		case "want_netns", "tapfd_want_netns":
+			if ethernet {
+				return nil, errors.New("ethernet does not request a network namespace")
+			}
+		}
+	}
+	if ethernet {
+		fields = "framing=ethernet " + fields
+	}
+	return vsw.BuildOpenRequest(fields, !ethernet)
+}
+
+func acquireSocket(ctx context.Context, socketPath, requestFields string, timeout time.Duration, ethernet bool) (tap *os.File, netns *os.File, meta Metadata, err error) {
 	if socketPath == "" {
 		return nil, nil, Metadata{}, errors.New("tapfd: empty socket path")
 	}
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	req, err := vsw.BuildOpenRequest(requestFields, true)
+	req, err := openRequest(requestFields, ethernet)
 	if err != nil {
 		return nil, nil, Metadata{}, fmt.Errorf("tapfd: build request: %w", err)
 	}
@@ -256,7 +317,7 @@ func AcquireSocket(ctx context.Context, socketPath, requestFields string, timeou
 	if _, err := uconn.Write(req); err != nil {
 		return nil, nil, Metadata{}, fmt.Errorf("tapfd: write request to %s: %w", socketPath, err)
 	}
-	tapFiles, netnsFile, meta, rerr := RecvFd(uconn)
+	tapFiles, netnsFile, meta, rerr := recvFd(uconn, ethernet)
 	if rerr != nil {
 		closeAll(tapFiles)
 		closeFile(netnsFile)
@@ -273,18 +334,10 @@ func AcquireSocket(ctx context.Context, socketPath, requestFields string, timeou
 	return tapFiles[0], netnsFile, meta, nil
 }
 
-// RecvFd performs the https://github.com/kuasar-sandbox/connector/blob/main/docs/tapfd.md#receiver-algorithm-reference receive by delegating to the canonical
-// connector tapfd library (recvmsg, SCM_RIGHTS fd collection, payload
-// parse, fd-count cross-check, and the positional tap/netns split), then
-// projects the resulting PortMetadata onto the MAC/IP subset sandbox-ctl acts
-// on. netnsFile is nil when the provider attached none. Any error closes all
-// received fds.
-func RecvFd(conn *net.UnixConn) (tapFiles []*os.File, netnsFile *os.File, meta Metadata, err error) {
-	taps, netnsF, pm, rerr := vsw.RecvFdsWithNetns(conn)
-	if rerr != nil {
-		return nil, nil, Metadata{}, rerr
-	}
-	return taps, netnsF, Metadata{MAC: pm.MAC, IP: pm.InnerIP}, nil
+// RecvFd receives a virtio queue set and optional trailing netns descriptor.
+// On success ownership passes to the caller.
+func RecvFd(conn *net.UnixConn) ([]*os.File, *os.File, Metadata, error) {
+	return recvFd(conn, false)
 }
 
 func closeAll(files []*os.File) {
