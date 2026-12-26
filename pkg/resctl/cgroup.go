@@ -66,6 +66,7 @@ type CgroupController struct {
 	Path   string
 	active bool
 	target *os.File
+	owned  bool // true only for a dedicated leaf created by SetupGVisorCgroup
 }
 
 // SetupCgroup opens an existing cgroup and writes its resource limits without
@@ -195,6 +196,11 @@ func writeCgFile(dir, name, value string) error {
 func (c *CgroupController) Cleanup() error {
 	if c == nil || c.target == nil {
 		return nil
+	}
+	if c.owned {
+		if err := c.removeOwnedGroup(); err != nil {
+			return err // retain the descriptor so cleanup can be retried
+		}
 	}
 	err := c.target.Close()
 	c.target = nil

@@ -122,6 +122,7 @@ type MemoryController struct {
 	cfg         *config.SandboxConfig
 	cgroupPath  string
 	balloon     *BalloonController
+	gvisor      *gvisorMemory
 	reservation reservationAdapter
 	capacity    uint64
 	headroom    uint64
@@ -417,6 +418,9 @@ func (m *MemoryController) loop(ctx context.Context) {
 }
 
 func (m *MemoryController) retryLocked(ctx context.Context) error {
+	if m.gvisor != nil {
+		return m.reconcileGVisor(ctx, nil, false)
+	}
 	if m.normalizationPending {
 		return m.advanceNormalizationLocked(ctx)
 	}
@@ -453,6 +457,9 @@ func (m *MemoryController) advanceNormalizationLocked(ctx context.Context) error
 }
 
 func (m *MemoryController) processReportLocked(ctx context.Context, report proto.MemReport) error {
+	if m.gvisor != nil {
+		return m.reconcileGVisor(ctx, &report, false)
+	}
 	previousStall := m.balloonStall
 	m.balloonStall = nil
 	if m.normalizationPending {
@@ -686,6 +693,9 @@ func (m *MemoryController) retryStalledBalloonLocked(ctx context.Context, report
 }
 
 func (m *MemoryController) processPressureLocked(ctx context.Context, pressure pressureGrow) error {
+	if m.gvisor != nil {
+		return m.reconcileGVisor(ctx, nil, true)
+	}
 	m.balloonStall = nil
 	// Any new pressure signal invalidates an in-progress low-demand confirmation.
 	// The floor itself is changed only after an actually accepted Budget grow.
@@ -1174,6 +1184,9 @@ func (m *MemoryController) BeginSnapshot(ctx context.Context) (func(), error) {
 func (m *MemoryController) CaptureState(ctx context.Context) (MemoryControllerState, error) {
 	if m == nil {
 		return MemoryControllerState{}, nil
+	}
+	if m.gvisor != nil {
+		return m.captureGVisor()
 	}
 	state, err := m.observeBalloon(ctx)
 	if err != nil {

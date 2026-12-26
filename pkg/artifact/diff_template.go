@@ -17,6 +17,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -90,6 +91,9 @@ func (s *ProcessStorage) openDiffTemplate(ctx context.Context, raw string, dir s
 func (s *ProcessStorage) openDiffTemplateRef(ctx context.Context, ref config.DiffTemplateRef, path string, openFile templateFileOpener) (diffstore.TemplateSource, error) {
 	switch ref.Kind {
 	case config.DiffTemplateMkfs:
+		if diskpolicy.Opaque(ctx) {
+			return nil, readerr.Mark(errors.New("gvisor: host mkfs is disabled; use a preformatted writable source"), false)
+		}
 		source, err := emptyext4.New(ref.Size)
 		if err != nil {
 			return nil, readerr.Mark(err, false)

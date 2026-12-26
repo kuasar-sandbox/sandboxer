@@ -16,6 +16,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
@@ -35,6 +36,8 @@ type checkpointResourceHooks interface {
 }
 
 type checkpointMemorySave struct {
+	sentry                                       *sentryProcess
+	sentryCapture                                *gvisorstate.Capture
 	group                                        *frozenCheckpointGroup
 	hooks                                        checkpointResourceHooks
 	parents, external                            []string
@@ -128,20 +131,23 @@ func prepareCheckpointMemorySave(ctx context.Context, req ctl.Request, opts RunO
 	if err != nil {
 		return nil, err
 	}
-	fd, err := memorycheckpoint.ReadOnlyMemfd(mfd.FD())
-	if err != nil {
-		return nil, err
+	var fd *os.File
+	if opts.sentry == nil {
+		fd, err = memorycheckpoint.ReadOnlyMemfd(mfd.FD())
+		if err != nil {
+			return nil, err
+		}
 	}
 	hooks := opts.runtime.hooks
 	revision, err := hooks.FreezeBudget(ctx)
 	if err != nil {
-		fd.Close()
+		_ = closeFrozenSource(fd)
 		return nil, err
 	}
 	preparation, err := memorycheckpoint.LockPreparation(opts.checkpointDir, req.CheckpointID)
 	if err != nil {
 		hooks.AbortBudgetFreeze()
-		fd.Close()
+		_ = closeFrozenSource(fd)
 		return nil, err
 	}
 	save := &checkpointMemorySave{preparation: preparation, file: fd, hooks: hooks, parents: parents, external: external, memoryID: mid, holderID: hid, checkpointID: req.CheckpointID, executable: executable, revision: revision, cleanupDone: make(chan struct{}), ownershipDone: make(chan struct{}), logf: opts.memoryLogf}
@@ -578,6 +584,27 @@ func frozenRetirement(r *Runtime, process processSignaler, lock *os.File, releas
 		retire := r.retireFrozenRuntime
 		save := r.memorySave
 		r.mu.Unlock()
+		if save != nil && save.sentryCapture != nil {
+			defer release()
+			if lock != nil {
+				defer lock.Close()
+			}
+			c := save.sentryCapture
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			// The group has committed and owns a read-only source. Never abort
+			// once this point is reached, even if the retire reply was lost.
+			decideErr := c.Retire(ctx)
+			destroyErr := save.sentry.destroy()
+			if destroyErr != nil && process != nil {
+				_ = process.Signal(syscall.SIGKILL)
+			}
+			<-exited
+			sealErr := c.Seal()
+			<-r.exitDone
+			return errors.Join(decideErr, destroyErr, sealErr, r.exit.Err)
+		}
 		ok := resetTaps == nil || resetTaps()
 		// A successful reset is only an execution fence, not RAM release.
 		// New proof and both negotiated capabilities are prerequisites.

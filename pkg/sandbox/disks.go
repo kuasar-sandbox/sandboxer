@@ -13,6 +13,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -76,8 +77,18 @@ func OpenRootImageBlockReaderWithOpener(ctx context.Context, uri string, fetcher
 		return nil, 0, errors.Join(errors.New("root container image is too large"), closeErr)
 	}
 	size = int64(image.Payload.Size())
-	return diffstore.NewStreamReader(ctx, image.Payload, size), size, nil
+	reader := diffstore.NewStreamReader(ctx, image.Payload, size)
+	if diskpolicy.Opaque(ctx) && image.ImageConfig == nil {
+		// The envelope already established the absence of defaults. Do
+		// not let LoadImageConfigFrom probe a second time inside the disk.
+		return noImageDefaults{reader}, size, nil
+	}
+	return reader, size, nil
 }
+
+type noImageDefaults struct{ *diffstore.StreamReader }
+
+func (noImageDefaults) ImageConfigBytes() []byte { return []byte("{}") }
 
 // OpenDiskStream resolves a file:// or manifest:// disk URI into a fetch.Stream
 // and its size. Exported so callers outside this package (notably

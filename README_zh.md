@@ -52,6 +52,7 @@ Snapshot 复用由显式 parent/child 引用表示。从同一 template 创建�
 | [块存储](docs/block-storage_zh.md) | 集成 Disk、操作磁盘 checkpoint 和诊断块 I/O | Vhost 传输、不可变 lower、cache、DIFF v3/v4 与回收 |
 | [资源](docs/resources_zh.md) | 配置资源策略并读取 Usage | Capacity/Budget、cgroup、balloon、资源协议与累计计量 |
 | [Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi_zh.md) | 准备工作负载或修改 Host/Guest 集成 | sandbox-init 阶段、进程、文件系统、vsock、MUX 与原始观测 |
+| [gVisor](docs/gvisor_zh.md) | 在无 KVM 的 Linux amd64 主机上运行 | 执行器选择、配套构建、本地 checkpoint 和限制 |
 | [VMM](docs/vmm_zh.md) | 构建匹配 monitor 或维护补丁 | Cloud Hypervisor/KVM 集成、设备模型、交接与补丁契约 |
 
 常见任务可直接进入对应操作：

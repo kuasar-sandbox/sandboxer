@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
@@ -19,6 +20,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
+	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
 )
 
 func memoryBaseID(baseline []string) string {
@@ -122,13 +124,54 @@ func waitMemoryDirectory(ctx context.Context, path string) (*diffstore.Directory
 	}
 }
 
+// The frozen object identifies S but does not duplicate its executor. Bind the
+// child to the canonical metadata of that exact carrier before consuming any
+// parent. Opening the execution graph here would recurse into this save.
+func versionFrame(ctx context.Context, f memorycheckpoint.FrozenObject, top sparse.Source, open func(context.Context, string) (fetch.Stream, error)) (_ *memoryOpenFrame, retErr error) {
+	stream, err := open(ctx, f.SnapshotRef)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { retErr = errors.Join(retErr, stream.Close()) }()
+	raw, d, err := snapshotfile.ReadConfigAndDescriptor(ctx, stream)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := canonicalMemoryConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil || d.Version != memorycheckpoint.ObjectVersion || d.MemoryID != f.Descriptor.MemoryID ||
+		cfg.SandboxRef != f.SandboxRef || !slices.Equal(cfg.FromRefs, f.Baseline) {
+		return nil, fmt.Errorf("memory version snapshot binding: %w", holder.ErrConflict)
+	}
+	frame := &memoryOpenFrame{descriptor: &f.Descriptor, config: cfg, top: top, candidates: top}
+	if cfg.EffectiveExecutor() == snapshot.ExecutorGVisor {
+		data, err := snapshotfile.ReadExecutorConfig(ctx, stream)
+		if err != nil {
+			return nil, err
+		}
+		frame.sentry, err = memoryBinding(data, f.Descriptor.Size)
+		if err != nil {
+			return nil, fmt.Errorf("memory version gvisor binding: %w", err)
+		}
+	}
+	return frame, nil
+}
+
 // memoryHistory uses the established legacy candidate-selection rules once.
 // The resulting source contains values, not merely this round's dirty bitmap.
 func (s *ProcessStorage) memoryHistory(ctx context.Context, directory string, f memorycheckpoint.FrozenObject, top sparse.Source, open func(context.Context, string) (fetch.Stream, error)) (sparse.Source, []io.Closer, *holder.Record, error) {
-	frame := &memoryOpenFrame{descriptor: &f.Descriptor, config: &snapshot.Config{FromRefs: f.Baseline}, top: top, candidates: top}
+	if len(f.Descriptor.Parents) == 0 {
+		return top, nil, nil, nil
+	}
+	frame, err := versionFrame(ctx, f, top, open)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	var owners []io.Closer
 	var predecessor *holder.Record
-	for i, raw := range f.Descriptor.Parents {
+	for _, raw := range f.Descriptor.Parents {
 		stream, err := open(ctx, raw)
 		if err != nil {
 			return nil, owners, nil, err
@@ -143,9 +186,16 @@ func (s *ProcessStorage) memoryHistory(ctx context.Context, directory string, f 
 			return nil, owners, nil, err
 		}
 		node := &memoryOpenNode{config: cfg, values: root.Memory}
+		if cfg.EffectiveExecutor() == snapshot.ExecutorGVisor {
+			node.sentry, err = memoryBinding(root.ConfigJSON, root.Memory.Size())
+			if err != nil {
+				return nil, owners, nil, fmt.Errorf("memory version gvisor parent binding: %w", err)
+			}
+		}
 		if root.LocalCheckpoint != nil {
 			node.local, node.candidates, node.dirty = true, root.LocalCheckpoint.Dirty, root.LocalCheckpoint.Dirty
-			if len(f.Descriptor.Parents) == 1 && i == 0 {
+			// compose rejects foreign identities. Never wait for their saves.
+			if len(f.Descriptor.Parents) == 1 && cfg.EffectiveExecutor() == frame.config.EffectiveExecutor() && node.sentry == frame.sentry {
 				d := root.LocalCheckpoint.Descriptor
 				parent, record, err := memorycheckpoint.ReadObject(directory, d.MemoryID)
 				if err != nil && !errors.Is(err, os.ErrNotExist) {

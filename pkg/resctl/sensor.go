@@ -379,7 +379,9 @@ func readUintFromCgFile(cgroupPath, name string) uint64 {
 // barrier. It applies in static and dynamic cgroup modes and is independent of
 // the node reservation session's Settled notification.
 func (m *MemoryController) StartSensor(ctx context.Context) {
-	if m == nil || m.cgroupPath == "" {
+	// The Sentry worker polls hierarchical memory.events itself. A second
+	// local PSI producer would count a single high event twice.
+	if m == nil || m.cgroupPath == "" || m.gvisor != nil {
 		return
 	}
 	sensor := NewPressureSensor(m, m.cfg, m.cgroupPath, m.logf)

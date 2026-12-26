@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"io"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
+	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 )
 
@@ -99,7 +99,7 @@ func ReadLocalDescriptor(ctx context.Context, stream fetch.Stream) (*memorycheck
 		return nil, nil
 	}
 	var descriptor *memorycheckpoint.Descriptor
-	_, err = readConfig(ctx, stream, &descriptor)
+	_, err = readConfig(ctx, stream, &descriptor, nil)
 	return descriptor, err
 }
 

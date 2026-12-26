@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
@@ -17,9 +21,6 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/sandboxfile"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshotfile"
-	"path/filepath"
-	"reflect"
-	"strings"
 )
 
 type rewriteUse uint8
@@ -487,7 +488,7 @@ func (p *publicationRewrite) openValue(ctx context.Context, raw string, scope pu
 		return nil, err
 	}
 	if use == rewriteImage {
-		image, err := sandboxfile.OpenEROFSArtifact(ctx, payload)
+		image, err := sandboxfile.OpenImageEnvelope(ctx, payload)
 		if err != nil {
 			return nil, err
 		}

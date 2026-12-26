@@ -42,10 +42,33 @@ func ClaimsSnapshot(ctx context.Context, stream fetch.Stream) (bool, error) {
 // The caller retains stream ownership. Carrier authentication/retries remain
 // those of the same Stream and tailReaderAt used by Open.
 func ReadConfig(ctx context.Context, stream fetch.Stream) ([]byte, error) {
-	return readConfig(ctx, stream, nil)
+	return readConfig(ctx, stream, nil, nil)
 }
 
-func readConfig(ctx context.Context, stream fetch.Stream, descriptor **memorycheckpoint.Descriptor) ([]byte, error) {
+// ReadConfigAndDescriptor checks the same bounded metadata as ReadConfig and
+// returns the local descriptor from that carrier. Portable snapshots return a
+// nil descriptor. The caller retains stream ownership.
+func ReadConfigAndDescriptor(ctx context.Context, stream fetch.Stream) ([]byte, *memorycheckpoint.Descriptor, error) {
+	var descriptor *memorycheckpoint.Descriptor
+	cfg, err := readConfig(ctx, stream, &descriptor, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, descriptor, nil
+}
+
+// ReadExecutorConfig also verifies and returns config.json without reading
+// state.json or the page payload. This is needed only for executors that
+// bind their memory layout to private execution metadata.
+func ReadExecutorConfig(ctx context.Context, stream fetch.Stream) ([]byte, error) {
+	var configJSON []byte
+	if _, err := readConfig(ctx, stream, nil, &configJSON); err != nil {
+		return nil, err
+	}
+	return configJSON, nil
+}
+
+func readConfig(ctx context.Context, stream fetch.Stream, descriptor **memorycheckpoint.Descriptor, configJSON *[]byte) ([]byte, error) {
 	if stream == nil {
 		return nil, errors.New("snapshot config: nil stream")
 	}
@@ -107,7 +130,7 @@ func readConfig(ctx context.Context, stream fetch.Stream, descriptor **memoryche
 				return nil, err
 			}
 		}
-		if name == SnapshotCfgName || name == MemoryCheckpointName {
+		if name == SnapshotCfgName || name == MemoryCheckpointName || (name == ConfigJSONName && configJSON != nil) {
 			body, err := readAt(ctx, stream, local+headerSize, size)
 			if err != nil {
 				return nil, err
@@ -115,9 +138,12 @@ func readConfig(ctx context.Context, stream fetch.Stream, descriptor **memoryche
 			if crc32.ChecksumIEEE(body) != u32(16) {
 				return nil, errors.New("snapshot config: CRC mismatch")
 			}
-			if name == SnapshotCfgName {
+			switch name {
+			case ConfigJSONName:
+				*configJSON = body
+			case SnapshotCfgName:
 				cfg = body
-			} else {
+			case MemoryCheckpointName:
 				local, err := decodeLocalDescriptor(body)
 				if err != nil {
 					return nil, err

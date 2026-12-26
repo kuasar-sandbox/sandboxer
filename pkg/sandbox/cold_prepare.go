@@ -14,6 +14,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/readerr"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -165,6 +166,9 @@ func preflightColdArtifacts(
 	opener FileStreamOpener,
 	storage *artifact.ProcessStorage, checkpointPlans ...*CheckpointDiskPlan,
 ) (*coldPreparation, error) {
+	if err := checkOpaqueShape(ctx, cfg); err != nil {
+		return nil, err
+	}
 	var plan *CheckpointDiskPlan
 	if len(checkpointPlans) > 0 {
 		plan = checkpointPlans[0]
@@ -350,6 +354,9 @@ func preflightExt4WithBase(ctx context.Context, base diffstore.BlockReader, root
 func validateExt4BlockReader(ctx context.Context, reader diffstore.BlockReader) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if diskpolicy.Opaque(ctx) {
+		return diffstore.ValidateWritableSize(reader.Size())
 	}
 	if reader.Size() < ext4SuperblockMagicOffset+2 {
 		return errors.New("effective writable disk is too small for an ext4 superblock")

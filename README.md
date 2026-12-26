@@ -58,6 +58,7 @@ needed to understand one state owner or boundary.
 | [Block storage](docs/block-storage.md) | Integrate Disk, operate disk checkpoints and diagnose block I/O | Vhost transport, immutable lowers, cache, DIFF v3/v4 and reclamation |
 | [Resources](docs/resources.md) | Set resource policy and read usage | Capacity/Budget, cgroups, balloon, resource protocol and cumulative accounting |
 | [Guest ABI](https://github.com/kuasar-sandbox/guest-runtime/blob/main/docs/guest-abi.md) | Prepare workloads or change host/Guest integration | sandbox-init phases, processes, filesystem, vsock, MUX and raw observations |
+| [gVisor](docs/gvisor.md) | Run without KVM on Linux amd64 | Executor selection, compatible builds, local checkpoint and limits |
 | [VMM](docs/vmm.md) | Build a compatible monitor or maintain patches | Cloud Hypervisor/KVM integration, device model, handoffs and patch contracts |
 
 For common tasks, go directly to the relevant operation:
