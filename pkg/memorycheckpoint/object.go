@@ -74,7 +74,7 @@ func CommitVersionedManagedObject(directory, owner string, d Descriptor, file *o
 }
 
 func commitManagedObject(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, versioned bool, baseline []string, capture ...CaptureIdentity) error {
-	r, err := prepareManagedRecord(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, versioned, baseline, capture...)
+	r, err := prepareManagedRecord(requireSealedGeometry, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, versioned, baseline, capture...)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,15 @@ func commitManagedObject(directory, owner string, d Descriptor, file *os.File, s
 	}
 	return store.Create(r)
 }
-func prepareManagedRecord(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, versioned bool, baseline []string, capture ...CaptureIdentity) (holder.Record, error) {
+
+type geometryPolicy uint8
+
+const (
+	requireSealedGeometry geometryPolicy = iota
+	sealAfterCommit
+)
+
+func prepareManagedRecord(policy geometryPolicy, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, versioned bool, baseline []string, capture ...CaptureIdentity) (holder.Record, error) {
 	if d.Version != Version || d.Validate() != nil || file == nil {
 		return holder.Record{}, errors.New("memory checkpoint: invalid object commit")
 	}
@@ -108,7 +116,7 @@ func prepareManagedRecord(directory, owner string, d Descriptor, file *os.File, 
 	if err = f.Validate(); err != nil {
 		return holder.Record{}, err
 	}
-	if err = ValidateInherited(file, f); err != nil {
+	if err = validateInherited(file, f, policy); err != nil {
 		return holder.Record{}, err
 	}
 	description, err := json.Marshal(f)
@@ -166,6 +174,10 @@ func ResolveDescriptor(directory string, d Descriptor) (Descriptor, error) {
 // ValidateInherited only inspects this process's explicitly inherited FD. It
 // never reopens a descriptor from another process or accepts a writable handle.
 func ValidateInherited(file *os.File, f FrozenObject) error {
+	return validateInherited(file, f, requireSealedGeometry)
+}
+
+func validateInherited(file *os.File, f FrozenObject, policy geometryPolicy) error {
 	if file == nil || f.Validate() != nil {
 		return holder.ErrConflict
 	}
@@ -174,8 +186,17 @@ func ValidateInherited(file *os.File, f FrozenObject) error {
 		return errors.New("memory checkpoint: inherited source must be read-only")
 	}
 	seals, err := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0)
-	if err != nil || seals&(unix.F_SEAL_GROW|unix.F_SEAL_SHRINK) != (unix.F_SEAL_GROW|unix.F_SEAL_SHRINK) {
-		return errors.New("memory checkpoint: source geometry is not sealed")
+	const geometry = unix.F_SEAL_GROW | unix.F_SEAL_SHRINK
+	if err != nil {
+		return fmt.Errorf("memory checkpoint: inspect source seals: %w", err)
+	}
+	if seals&geometry != geometry {
+		if policy != sealAfterCommit {
+			return errors.New("memory checkpoint: source geometry is not sealed")
+		}
+		if seals&unix.F_SEAL_SEAL != 0 {
+			return errors.New("memory checkpoint: source geometry cannot be sealed")
+		}
 	}
 	name, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
 	if err != nil || !strings.HasPrefix(name, "/memfd:") {
@@ -291,5 +312,13 @@ func OpenObject(ctx context.Context, d Descriptor, opts OpenOptions) (*ObjectBac
 // VersionedRecord prepares immutable member evidence without committing it. A
 // whole checkpoint commits its manifest before installing this projection.
 func VersionedRecord(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, baseline []string, capture CaptureIdentity) (holder.Record, error) {
-	return prepareManagedRecord(directory, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, true, baseline, capture)
+	return prepareManagedRecord(requireSealedGeometry, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, true, baseline, capture)
+}
+
+// PreparedVersionedRecord records a paused Sentry's growable MemoryFile in a
+// proposed group manifest. The producer must keep the source frozen until
+// abort or commit, and seal its geometry after commit before handing it off.
+// The Holder always verifies the seals independently via ValidateInherited.
+func PreparedVersionedRecord(directory, owner string, d Descriptor, file *os.File, snapshotRef, sandboxRef, sourceCID, controller string, baseline []string, capture CaptureIdentity) (holder.Record, error) {
+	return prepareManagedRecord(sealAfterCommit, owner, d, file, snapshotRef, sandboxRef, sourceCID, controller, true, baseline, capture)
 }

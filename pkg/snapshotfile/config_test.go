@@ -75,6 +75,38 @@ func TestReadConfigRejectsMalformedHeaderAndCRC(t *testing.T) {
 	}
 }
 
+func TestReadExecutorConfigChecksCRCAndSkipsStateAndPages(t *testing.T) {
+	config := []byte(`{"build":"test"}`)
+	state := append([]byte("{}"), bytes.Repeat([]byte(" "), 1<<20)...)
+	tail, err := BuildZIP(config, state, []byte("version: 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pages = 4096
+	raw := append(make([]byte, pages), tail...)
+	start := pages + localHeaderSize + len(ConfigJSONName)
+	stateStart := start + len(config) + localHeaderSize + len(StateJSONName)
+	src, err := sparse.NewSource(bytes.NewReader(raw), uint64(len(raw)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, span := range [][2]int{{0, pages}, {stateStart, stateStart + len(state)}} {
+		stream := &configReadStream{Source: src, forbiddenStart: uint64(span[0]), forbiddenEnd: uint64(span[1])}
+		got, err := ReadExecutorConfig(t.Context(), stream)
+		if err != nil || !bytes.Equal(got, config) || stream.readBytes > 1024 {
+			t.Fatalf("config=%q, read=%d, err=%v", got, stream.readBytes, err)
+		}
+	}
+	raw[start] ^= 1
+	stream := &configReadStream{Source: src}
+	if _, err := ReadExecutorConfig(t.Context(), stream); err == nil {
+		t.Fatal("accepted corrupt execution metadata")
+	}
+	if _, err := ReadConfig(t.Context(), stream); err != nil {
+		t.Fatalf("ordinary metadata inspection read config.json: %v", err)
+	}
+}
+
 // Measure bounded metadata reads across very different execution-tail sizes.
 // Setup is excluded; no guest runs or freeze intervals are measured here.
 func BenchmarkReadConfigMetadata(b *testing.B) {

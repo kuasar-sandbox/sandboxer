@@ -24,8 +24,9 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/ingest"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
-
 	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/internal/runidentity"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
@@ -54,6 +55,8 @@ type RuntimeDiskSpec struct {
 
 // RuntimeSpec fixes the base VM shape. It contains no workload or credentials.
 type RuntimeSpec struct {
+	// Executor is kvm, gvisor or auto. The SDK zero value requires KVM.
+	Executor         string
 	HolderExecutable string // executable used by detached holder launchers
 	RunID            string // exact execution generation; empty generates a fresh identity
 	EnableCheckpoint bool
@@ -356,6 +359,15 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		return nil, err
 	}
 	spec.CheckpointMode = mode
+	spec.Executor, err = executor.Cold(spec.Executor)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Executor == executor.GVisor {
+		if err := validateSentryRuntime(spec); err != nil {
+			return nil, err
+		}
+	}
 	if err := ValidateCheckpointCapacity(spec.config(), spec.EnableCheckpoint); err != nil {
 		return nil, err
 	}
@@ -391,7 +403,17 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 	if err != nil {
 		return nil, err
 	}
-	prepared, err = resolvePreparedHostIdentity(cfg, prepared)
+	if spec.Executor == executor.GVisor && prepared != nil && prepared.sourceProof != nil {
+		old := prepared
+		checked, e := prepareSentryHost(cfg, old.sourceProof.boot.KernelRef, old.sourceProof.boot.RuntimeRef)
+		if e != nil {
+			return nil, e
+		}
+		checked.sourceProof = old.sourceProof
+		prepared = &checked
+	} else {
+		prepared, err = resolvePreparedHostIdentity(cfg, prepared)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -499,7 +521,7 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		return nil, err
 	}
 	chSock := filepath.Join(runDir, "ch.sock")
-	if allocBytes < capBytes || initial < capBytes {
+	if spec.Executor != executor.GVisor && (allocBytes < capBytes || initial < capBytes) {
 		r.balloon = resctl.NewBalloonController(chSock, capBytes, cfg.CHApiDeadline(), r.logf)
 	}
 	// Each runtime admits a new CID; older holders keep their own accounts.
@@ -524,13 +546,23 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 		return nil, err
 	}
 	cgCfg.MemoryHighBytes = 0
-	cg, err := resctl.SetupCgroup(cgCfg)
+	var cg *resctl.CgroupController
+	if spec.Executor == executor.GVisor {
+		cg, err = resctl.SetupGVisorCgroup(cfg)
+	} else {
+		cg, err = resctl.SetupCgroup(cgCfg)
+	}
 	if err != nil {
 		return nil, err
 	}
 	r.cgroup = cg
 	hooks.SetLocalCgroupPath(cg.LocalPath())
-	mc, err := resctl.NewMemoryController(resctl.MemoryControllerOptions{Config: cfg, CgroupPath: cg.LocalPath(), Balloon: r.balloon, Reservation: hooks, InitialBudget: initial, Logf: r.logf})
+	var mc *resctl.MemoryController
+	if spec.Executor == executor.GVisor {
+		mc, err = resctl.NewGVisorMemoryController(resctl.MemoryControllerOptions{Config: cfg, CgroupPath: cg.LocalPath(), InitialBudget: capBytes, Logf: r.logf})
+	} else {
+		mc, err = resctl.NewMemoryController(resctl.MemoryControllerOptions{Config: cfg, CgroupPath: cg.LocalPath(), Balloon: r.balloon, Reservation: hooks, InitialBudget: initial, Logf: r.logf})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +582,7 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 	}
 	netMAC, _ := cfg.Network.Effective(metaMAC, "")
 	baseReady := make(chan struct{})
-	params := VMParams{Ctx: engineCtx, SandboxID: sid, BaseDir: r.baseDir, RunDir: runDir,
+	params := VMParams{Executor: spec.Executor, Ctx: engineCtx, SandboxID: sid, BaseDir: r.baseDir, RunDir: runDir,
 		DiskIO:  NewDiskIOController(diskLimits),
 		Balloon: r.balloon, Hooks: hooks, Memory: mc, Cgroup: cg, CapBytes: int64(capBytes), UffdSource: uffd.ZeroSource{},
 		StdioMode: stdio.Mode{Console: spec.Console}, TapFile: r.tapFile, NetnsFile: r.netnsFile, NetMAC: netMAC,
@@ -579,10 +611,20 @@ func startRuntime(ctx context.Context, spec RuntimeSpec, prepared *preparedHostI
 			return cmd, cleanup, nil
 		},
 		PostSpawn: func(pc PostSpawnCtx) error {
+			ready := pc.Ctx
+			if spec.Executor == executor.GVisor {
+				// An older Runtime Bundle may never establish the private relay.
+				var cancel context.CancelFunc
+				ready, cancel = context.WithTimeout(ready, 30*time.Second)
+				defer cancel()
+			}
 			select {
 			case <-pc.Launch.RuntimeReady():
-			case <-pc.Ctx.Done():
-				return pc.Ctx.Err()
+			case <-ready.Done():
+				if spec.Executor == executor.GVisor {
+					return fmt.Errorf("gvisor: waiting for sandbox-init, check boot.runtime compatibility: %w", ready.Err())
+				}
+				return ready.Err()
 			}
 			pc.Pinger.Start(pc.Ctx)
 			if hooks.Enabled() {
@@ -646,6 +688,9 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.spec.Executor == executor.GVisor {
+		ctx = diskpolicy.WithOpaque(ctx)
+	}
 	if spec.Storage != nil && spec.Credentials != nil {
 		return errors.New("launch: Storage and Credentials are mutually exclusive")
 	}
@@ -667,6 +712,11 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	}
 	if spec.SourceBinding == nil && spec.PortableConfig == nil {
 		if err := config.ValidateMountPaths(cfg.Mounts); err != nil {
+			return err
+		}
+	}
+	if r.spec.Executor == executor.GVisor {
+		if err := ValidateSentryLaunch(cfg, spec.Forwards); err != nil {
 			return err
 		}
 	}
@@ -1000,6 +1050,9 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	r.cacheStop = stopCache
 	// Retained readers must survive successful Launch's operation context.
 	readCtx, cancelReads := context.WithCancel(VMLifecycleContext(r.lifeCtx))
+	if r.spec.Executor == executor.GVisor {
+		readCtx = diskpolicy.WithOpaque(readCtx)
+	}
 	stopReadCancel := context.AfterFunc(ctx, cancelReads)
 	launched := false
 	defer func() {
@@ -1112,7 +1165,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if err != nil {
 			return DiskBackend{}, err
 		}
-		if reusedPreparation {
+		if reusedPreparation && r.spec.Executor != executor.GVisor {
 			// Reuse metadata, never a prior pathname's filesystem verdict. This
 			// is the actual combined view that will be bound to the runtime.
 			if err := validateExt4BlockReader(ctx, cow); err != nil {
@@ -1181,6 +1234,10 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	_, netSpec := cfg.Network.Effective("", r.metaIP)
 	ls.InitialLaunchToken = r.initialLaunchToken
 	ls.Ext4Discard = discardMode
+	if r.spec.Executor == executor.GVisor {
+		ls.Ext4Discard = ""
+		netSpec = nil
+	}
 	ls.Network = netSpec
 	ls.Mounts = effectiveMounts(cfg.Mounts, imageCfg.Volumes, cfg.Boot.Disks)
 	projections := make([]config.MountConfig, len(ls.Mounts))
@@ -1210,6 +1267,11 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	resolveDiskMounts(ls.Mounts, cfg.Boot.Disks, cfg.SingleDisk())
 	if _, err := config.WritePortableSandboxConfig(r.runDir, portable); err != nil {
 		return fail(err)
+	}
+	if r.spec.Executor == executor.GVisor {
+		if err := r.diskSnapshot.sentry.bind(ctx, logical, NewDiskIOController(diskLimits)); err != nil {
+			return fail(err)
+		}
 	}
 	r.mu.Lock()
 	if r.state != runtimeLaunching || ctx.Err() != nil {
@@ -1576,7 +1638,9 @@ func (r *Runtime) cleanupResources() (retErr error) {
 			r.hooks.Release("runtime physical cleanup")
 		}
 		if r.cgroup != nil {
-			_ = r.cgroup.Cleanup()
+			if err := r.cgroup.Cleanup(); err != nil && r.logf != nil {
+				r.logf("cgroup cleanup: %v", err)
+			}
 		}
 		return nil
 	}

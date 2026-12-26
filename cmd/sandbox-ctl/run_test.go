@@ -176,3 +176,14 @@ func writeRunRestoreSnapshot(t *testing.T) string {
 	}
 	return path
 }
+
+func TestRunCmdRejectsUnknownExecutor(t *testing.T) {
+	for _, value := range []string{"", "KVM", "runsc", "gvisor,kvm"} {
+		rc, stderr := captureStderr(t, func() int {
+			return runCmd([]string{"--executor=" + value, "--config", "missing.yaml"})
+		})
+		if rc != 2 || !strings.Contains(stderr, "invalid --executor") {
+			t.Fatalf("executor=%q rc=%d stderr=%q", value, rc, stderr)
+		}
+	}
+}

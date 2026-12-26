@@ -225,7 +225,7 @@ func validateLiveLocalMetadata(ctx context.Context, metadata live.Metadata, sour
 			return err
 		}
 	case "image":
-		image, err := sandboxfile.OpenEROFSArtifact(ctx, borrowSource(source))
+		image, err := sandboxfile.OpenImageEnvelope(ctx, borrowSource(source))
 		if err != nil {
 			return err
 		}

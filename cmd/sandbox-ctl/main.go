@@ -118,6 +118,7 @@ Usage:
   sandbox-ctl shutdown --sandbox-id <sid> --run-id <run-id>
                         [--path-id <leaf>] [--run-root <dir>] [--timeout <duration>]
   sandbox-ctl run       [--config host.yaml[:instance.yaml]] [--manifest-config <path>]
+                        [--executor auto|kvm|gvisor]
                         [--sandbox-id <sid>] [--path-id <leaf>] [--ch-binary <path>]
                         [--run-root <dir>] [--base-root <dir>] [--enable-checkpoint]
                         [--retain-instance <instance-id> --run-id <run-id>]
@@ -195,15 +196,19 @@ a manifest.key set in the file). Both accept a 64-character hex key or a
 Secret plugin reference such as @kms/tenant/manifest-v1. Configure plugins
 with KUASAR_SECRET_PLUGINS; see docs/artifacts.md#secret-plugins.
 
-run starts one sandbox VM and blocks until the guest exits. Plain --config is
+run starts one sandbox and blocks until it exits. --executor defaults to auto.
+Cold auto selects kvm when usable and gvisor when KVM is unavailable. Restore
+auto follows snapshot.cfg (absent executor means kvm). An explicit mismatch
+fails. Use --executor kvm to require hardware isolation. See docs/gvisor.md
+for the experimental Linux/amd64 executor and its restrictions. Plain --config is
 an explicit cold start. --from opens a Sandbox E and follows the same cold-start
 path after applying allowed host/instance overrides. --restore opens a memory
-Snapshot S, follows its sandbox_ref to E, and restores VMM/memory execution
+Snapshot S, follows its sandbox_ref to E, and restores the executor and memory
 state. --replace-boot makes --from use E only for non-boot defaults and takes
 the complete boot definition from --config; it never applies to --restore.
 --from and --restore are mutually exclusive. --ready-fd writes the one-shot startup wire
 "control_ready\nready\n" to an inherited fd and closes that fd after
-ready; run itself continues to own the VM and remains blocked. SandboxID is the
+ready; run itself continues to own the sandbox and remains blocked. SandboxID is the
 logical identity. PathID is the run-root/base-root directory leaf and defaults
 to SandboxID; it must be one safe path component.
 

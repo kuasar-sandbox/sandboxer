@@ -2,6 +2,8 @@
 
 # Runtime: start, control, capture and restore
 
+The CLI defaults to `--executor auto`. Pin `--executor kvm` when hardware isolation is required. See [running without KVM](gvisor.md) for the experimental gVisor path. The VM-specific operations below apply to KVM.
+
 `pkg/runtime` is the public Go entry point for owning one MicroVM; `sandbox-ctl`
 adapts the same operations to a host CLI. This page follows that object's life:
 prepare inputs, create a base runtime, launch a workload, execute or capture it,

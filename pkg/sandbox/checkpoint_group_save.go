@@ -163,7 +163,11 @@ func (s *checkpointMemorySave) frozenCheckpoint(opts RunOptions) *snapshot.Froze
 						return err
 					}
 				}
-				record, err := memorycheckpoint.VersionedRecord(s.directory, g.manifest.ID, s.descriptor, s.file, out.SnapshotRef, out.SandboxRef, source, controller, s.external, s.captureIdentity)
+				prepare := memorycheckpoint.VersionedRecord
+				if s.sentryCapture != nil {
+					prepare = memorycheckpoint.PreparedVersionedRecord
+				}
+				record, err := prepare(s.directory, g.manifest.ID, s.descriptor, s.file, out.SnapshotRef, out.SandboxRef, source, controller, s.external, s.captureIdentity)
 				if err != nil {
 					return err
 				}
@@ -240,6 +244,13 @@ func (s *checkpointMemorySave) holderInputs(args []string) ([]string, []*os.File
 	}
 	if err := checkpoint.Commit(s.directory, s.group.manifest); err != nil {
 		return nil, nil, err
+	}
+	// Geometry seals cannot be undone. Keep the MemoryFile growable for
+	// abort until the group decision is durable, including on retry.
+	if s.sentryCapture != nil {
+		if err := s.sentryCapture.SealGeometry(); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := s.group.manifest.EnsureMembers(s.directory); err != nil {
 		return nil, nil, err

@@ -2,6 +2,8 @@
 
 # Runtime：启动、控制、捕获与恢复
 
+CLI 缺省使用 `--executor auto`。要求硬件隔离时指定 `--executor kvm`。实验性 gVisor 的适用范围见[无 KVM 运行指南](gvisor_zh.md)。下文涉及虚拟机的特有操作适用于 KVM。
+
 `pkg/runtime` 是持有单个 MicroVM 的公开 Go 入口；`sandbox-ctl` 将相同操作适配为 Host CLI。
 本页按 Runtime 对象的一生组织：准备输入、创建基础 runtime、启动工作负载、执行或捕获、关闭。
 操作与状态前提，以及 Guest、VMM、内存、磁盘和资源控制器之间的协调，均由本页定义。

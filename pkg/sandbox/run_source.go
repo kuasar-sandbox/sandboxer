@@ -14,6 +14,8 @@ import (
 	manifestbundle "github.com/kuasar-sandbox/accelerator/pkg/manifest/bundle"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/sourcebind"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -29,8 +31,9 @@ import (
 // Opening or applying a source does not start a VM or acquire checkpoint writers.
 // A RunSource must not be copied after first use.
 type RunSource struct {
-	mu     sync.Mutex
-	closed bool
+	requireHostRuntime bool // never take the Sentry management image from E
+	mu                 sync.Mutex
+	closed             bool
 
 	root          *sandboxfile.Root
 	storage       *artifact.ProcessStorage
@@ -80,6 +83,9 @@ func (s *RunSource) Apply(host *config.SandboxConfig, presence config.FieldPrese
 	if err != nil {
 		return nil, LaunchSpec{}, err
 	}
+	if s.requireHostRuntime && (host == nil || host.Boot.Runtime == "") {
+		return nil, LaunchSpec{}, fmt.Errorf("gvisor requires a trusted host boot.runtime binding")
+	}
 	if !options.ReplaceBoot {
 		sourcebind.ApplyDefaultBootBindings(host, s.root.Portable, s.relativeDir)
 	}
@@ -115,10 +121,36 @@ func (s *RunSource) Apply(host *config.SandboxConfig, presence config.FieldPrese
 	return cfg, launch, nil
 }
 
+// OpenRunSourceForExecutor resolves the cold executor before inspecting E.
+// Pass the returned selection as DeriveRuntimeOptions.Executor so an auto
+// request probes host support once, even if host capabilities later change.
+// The empty request retains the SDK's KVM default.
+func OpenRunSourceForExecutor(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations config.RefLocations, requested string) (*RunSource, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	selected, err := executor.Cold(requested)
+	if err != nil {
+		return nil, "", err
+	}
+	if selected == executor.GVisor {
+		ctx = diskpolicy.WithOpaque(ctx)
+	}
+	source, err := OpenRunSource(ctx, raw, storage, locations)
+	if err != nil {
+		return nil, "", err
+	}
+	return source, selected, nil
+}
+
 // OpenRunSource opens a local path, file:// ref or manifest:// ref as a Sandbox
 // source. Tarstreams, encrypted tarstreams, Manifest Bundles and checkpoint
 // sources use the same carrier and read-recovery rules as the CLI. storage is
 // borrowed and required; locations is copied for later Apply results.
+// For gvisor or auto, call OpenRunSourceForExecutor instead.
 func OpenRunSource(ctx context.Context, raw string, storage *artifact.ProcessStorage, locations config.RefLocations) (*RunSource, error) {
 	if storage == nil {
 		return nil, errors.New("process artifact storage is required")
@@ -134,7 +166,7 @@ func OpenRunSource(ctx context.Context, raw string, storage *artifact.ProcessSto
 	if err != nil {
 		return nil, err
 	}
-	source := &RunSource{storage: storage, locations: locations, fetcher: storage.Fetcher()}
+	source := &RunSource{requireHostRuntime: diskpolicy.Opaque(ctx), storage: storage, locations: locations, fetcher: storage.Fetcher()}
 	var stream fetch.Stream
 	switch ref.Scheme {
 	case manifest.RefSchemeLive:

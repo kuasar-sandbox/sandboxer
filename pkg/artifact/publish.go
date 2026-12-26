@@ -713,7 +713,7 @@ func (p *Publisher) publishDisk(ctx context.Context, raw string, scope publishSc
 	}
 	role := RoleOverlay
 	if use == rewriteImage {
-		image, imageErr := sandboxfile.OpenEROFSArtifact(ctx, payload)
+		image, imageErr := sandboxfile.OpenImageEnvelope(ctx, payload)
 		if imageErr != nil {
 			return "", imageErr
 		}

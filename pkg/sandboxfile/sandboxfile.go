@@ -27,6 +27,7 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/tailzip"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 )
@@ -112,6 +113,9 @@ func Open(ctx context.Context, stream fetch.Stream) (*Root, error) {
 	runtimeBytes := archive.bodies[config.SandboxRuntimeConfigName]
 	imageConfig, hasImage := archive.bodies[ImageConfigName]
 	if hasImage {
+		if diskpolicy.Opaque(ctx) {
+			return fail(errors.New("gvisor: direct EROFS sandbox requires a host filesystem probe; use an external image and a preformatted writable layer"))
+		}
 		erofsSize, err := image.ReadEROFSSize(&streamReaderAt{ctx: ctx, stream: stream})
 		if err != nil {
 			return fail(fmt.Errorf("sandbox EROFS payload: %w", err))
@@ -125,6 +129,7 @@ func Open(ctx context.Context, stream fetch.Stream) (*Root, error) {
 	full := newSection(owner, stream.Size())
 	payload := &payloadStream{
 		sectionStream: newSection(owner, archive.base),
+		writable:      !hasImage,
 		imageConfig:   append([]byte(nil), imageConfig...),
 	}
 	return &Root{
@@ -261,12 +266,18 @@ func OpenFlattenedEROFS(ctx context.Context, stream fetch.Stream) (*FlattenedIma
 	if err != nil {
 		return fail(err)
 	}
-	erofsSize, err := image.ReadEROFSSize(&streamReaderAt{ctx: ctx, stream: stream})
-	if err != nil {
-		return fail(fmt.Errorf("flattened EROFS payload: %w", err))
-	}
-	if erofsSize != base {
-		return fail(fmt.Errorf("flattened EROFS payload size %d does not equal ZIP archive base %d", erofsSize, base))
+	if diskpolicy.Opaque(ctx) {
+		if err := checkImageExtent(base); err != nil {
+			return fail(err)
+		}
+	} else {
+		erofsSize, err := image.ReadEROFSSize(&streamReaderAt{ctx: ctx, stream: stream})
+		if err != nil {
+			return fail(fmt.Errorf("flattened EROFS payload: %w", err))
+		}
+		if erofsSize != base {
+			return fail(fmt.Errorf("flattened EROFS payload size %d does not equal ZIP archive base %d", erofsSize, base))
+		}
 	}
 	owner := &streamOwner{stream: stream}
 	return &FlattenedImage{
@@ -279,6 +290,21 @@ func OpenFlattenedEROFS(ctx context.Context, stream fetch.Stream) (*FlattenedIma
 	}, nil
 }
 
+// OpenImageEnvelope opens a root image for copying or rewriting references.
+// Standalone tools do not know which executor will use the result. Preserve
+// image defaults and use only the declared carrier length or validated ZIP
+// boundary, even when invoked on a host with KVM.
+func OpenImageEnvelope(ctx context.Context, stream fetch.Stream) (*FlattenedImage, error) {
+	return OpenEROFSArtifact(diskpolicy.WithOpaque(ctx), stream)
+}
+
+func checkImageExtent(size uint64) error {
+	if size == 0 || size > math.MaxInt64 || size%4096 != 0 {
+		return fmt.Errorf("image: invalid external block range of %d bytes", size)
+	}
+	return nil
+}
+
 // OpenEROFSArtifact accepts either a bare EROFS payload or the project's
 // flattened EROFS + ZIP(config.json) container-image form. It is used only for
 // an explicitly typed root-image dependency. Arbitrary disk layers never take
@@ -287,12 +313,34 @@ func OpenEROFSArtifact(ctx context.Context, stream fetch.Stream) (*FlattenedImag
 	if stream == nil {
 		return nil, errors.New("EROFS artifact: nil logical stream")
 	}
-	erofsSize, err := image.ReadEROFSSize(&streamReaderAt{ctx: ctx, stream: stream})
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("EROFS artifact payload: %w", err), stream.Close())
-	}
-	if erofsSize != stream.Size() {
-		return OpenFlattenedEROFS(ctx, stream)
+	erofsSize := stream.Size()
+	if diskpolicy.Opaque(ctx) {
+		// A narrowed stream already has an authenticated extent. Never
+		// rediscover a trailer inside its payload.
+		if payload, narrowed := stream.(*payloadStream); narrowed {
+			if payload.writable {
+				return nil, errors.Join(errors.New("EROFS image required, got a writable sandbox layer"), stream.Close())
+			}
+		} else {
+			_, found, err := tailzip.Names(ctx, tailReaderAt{ctx: ctx, stream: stream}, stream.Size(), 1, 128<<10)
+			if err != nil {
+				return nil, errors.Join(fmt.Errorf("image ZIP metadata: %w", err), stream.Close())
+			}
+			if found {
+				return OpenFlattenedEROFS(ctx, stream)
+			}
+		}
+		if err := checkImageExtent(erofsSize); err != nil {
+			return nil, errors.Join(err, stream.Close())
+		}
+	} else {
+		size, err := image.ReadEROFSSize(&streamReaderAt{ctx: ctx, stream: stream})
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("EROFS artifact payload: %w", err), stream.Close())
+		}
+		if size != erofsSize {
+			return OpenFlattenedEROFS(ctx, stream)
+		}
 	}
 	owner := &streamOwner{stream: stream}
 	var imageConfig []byte
@@ -381,6 +429,9 @@ func BuildSourceContext(ctx context.Context, payload sparse.Source, imageConfig,
 		}
 		if portable.Boot.Root.Base != "self" || portable.Boot.Root.Overlay == nil || portable.Boot.Root.Overlay.Base != "" {
 			return nil, errors.New("sandbox build EROFS layout requires boot.root.base=self and an empty overlay graph")
+		}
+		if diskpolicy.Opaque(ctx) {
+			return nil, errors.New("gvisor: direct EROFS sandbox creation is unsupported")
 		}
 		preparedPayload, erofsSize, err := prepareEROFSBuildPayload(ctx, payload)
 		if err != nil {
@@ -520,7 +571,11 @@ func parseFlattenedImageArchive(ctx context.Context, stream fetch.Stream) (uint6
 	// ZIP's internal ReadFull/ReadAll calls can discard a full read's error.
 	// Keep the source cause for this parse, including successful ZIP results.
 	source := &streamReaderAt{ctx: ctx, stream: stream}
-	reader, _, err := tailzip.Open(source, int64(stream.Size()), tailzip.Options{MaxEntries: 1, KnownEntries: []string{ImageConfigName}, RequireStored: true, MaxSize: MaxImageConfigBytes + 1024})
+	// Limit ZIP signature searching to the extent identified by the fixed
+	// footer. A small flattened image must not cause an unsolicited read
+	// of its first filesystem block.
+	archiveSize := int64(stream.Size() - base)
+	reader, _, err := tailzip.Open(io.NewSectionReader(source, int64(base), archiveSize), archiveSize, tailzip.Options{MaxEntries: 1, KnownEntries: []string{ImageConfigName}, RequireStored: true, MaxSize: MaxImageConfigBytes + 1024})
 	if source.err != nil {
 		return 0, nil, source.err
 	}
@@ -810,6 +865,7 @@ func newSection(owner *streamOwner, length uint64) *sectionStream {
 type payloadStream struct {
 	*sectionStream
 	imageConfig []byte
+	writable    bool // E with an embedded writable generation cannot serve as a root image
 }
 
 func (s *payloadStream) ImageConfigBytes() []byte {

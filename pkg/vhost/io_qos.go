@@ -279,3 +279,9 @@ func (s *Server) admitIO(q *virtq, write bool, size uint64) error {
 		return nil
 	})
 }
+
+// Admit charges one logical request from a non-virtqueue frontend. Read and
+// write traffic use the same aggregate and per-disk policy as virtio-blk.
+func (d *DiskIOBudget) Admit(ctx context.Context, write bool, size uint64) error {
+	return d.wait(ctx, write, size, nil, nil, nil)
+}

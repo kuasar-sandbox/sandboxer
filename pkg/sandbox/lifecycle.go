@@ -23,6 +23,8 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/store"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/runtimebundle"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
@@ -31,6 +33,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -45,6 +48,8 @@ import (
 
 // RunOptions controls a single sandbox-ctl run invocation.
 type RunOptions struct {
+	sentry              *sentryProcess
+	Executor            string
 	throttle            *throttleDrain
 	HolderExecutable    string // installed sandbox-ctl; resolved before a frozen capture
 	RunID               string // exact execution identity, independent of retained disks
@@ -164,6 +169,19 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	}
 	if opts.Cfg == nil {
 		return -1, fmt.Errorf("RunOptions.Cfg is nil")
+	}
+	opts.Executor, err = executor.Cold(opts.Executor)
+	if err != nil {
+		return -1, err
+	}
+	if opts.Executor == executor.GVisor {
+		ctx = diskpolicy.WithOpaque(ctx)
+		if err := ValidateSentryLaunch(opts.Cfg, opts.Forwards); err != nil {
+			return -1, err
+		}
+		if len(opts.LiveFrom) > 0 || opts.CurrentRun != nil {
+			return -1, errors.New("gvisor does not support Live or current disk retention")
+		}
 	}
 	if opts.Storage != nil {
 		opts.ManifestCfg = opts.Storage.ManifestConfig()
@@ -323,7 +341,12 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	}
 	// Resolve the target components once before VM startup. Source cold keeps
 	// its disk/workload baseline; Launch derives C0 with these host identities.
-	hostIdentity, err := prepareColdHostIdentity(opts.Cfg)
+	var hostIdentity preparedHostIdentity
+	if opts.Executor == executor.GVisor && legacyPortableBoot {
+		hostIdentity, err = prepareSentryHost(opts.Cfg, c0.Boot.Kernel, c0.Boot.Runtime)
+	} else {
+		hostIdentity, err = prepareColdHostIdentity(opts.Cfg)
+	}
 	if err != nil {
 		return -1, err
 	}
@@ -374,6 +397,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	}
 	shape.SandboxID = opts.SandboxID
 	shape.PathID = opts.PathID
+	shape.Executor = opts.Executor
 	shape.CHBinary = opts.CHBinary
 	shape.RuntimeRoot = opts.RuntimeRoot
 	shape.BaseRoot = opts.BaseRoot
@@ -703,9 +727,10 @@ type processSignaler interface {
 }
 
 type chShutdownOptions struct {
-	throttle *throttleDrain
-	deadline func() time.Time
-	frozen   func() bool
+	requestStop func(context.Context) error
+	throttle    *throttleDrain
+	deadline    func() time.Time
+	frozen      func() bool
 }
 
 // waitForCHWithSignalEscalation blocks until doneCh fires, driving CH
@@ -776,9 +801,13 @@ func waitForCHWithSignalEscalation(
 			result := make(chan error, 1)
 			apiResult = result
 			go func() {
+				if control.requestStop != nil {
+					result <- control.requestStop(shutdownCtx)
+					return
+				}
 				result <- (chapi.Client{Sock: chSock, RespDeadline: chRespDeadline}).ShutdownVMMContext(shutdownCtx)
 			}()
-			logf("received %v, requesting vmm.shutdown within the original shutdown deadline", sig)
+			logf("received %v, requesting executor shutdown within the original shutdown deadline", sig)
 			return
 		}
 		logf("received %v, forwarding SIGTERM to CH within the original shutdown deadline", sig)
@@ -884,7 +913,7 @@ func waitForCHWithSignalEscalation(
 				if isFrozen() {
 					_ = proc.Signal(syscall.SIGKILL)
 				} else {
-					logf("vmm.shutdown API failed (%v), forwarding SIGTERM within the original deadline", err)
+					logf("executor shutdown failed (%v), forwarding SIGTERM within the original deadline", err)
 					_ = proc.Signal(syscall.SIGTERM)
 				}
 			}
@@ -1050,6 +1079,7 @@ func (q *allQuiescer) Resume() {
 // that owns the bundle holds references; the snapshot path consumes
 // them when a request arrives.
 type SnapshotHandler struct {
+	sentry                   *sentryProcess
 	throttle                 *throttleDrain
 	runtime                  *Runtime
 	CurrentRun               *artifact.CurrentRun
@@ -1209,6 +1239,9 @@ func (h *SnapshotHandler) snapshotAdmission(backendCtx context.Context) func(con
 // Validate the capability and exact host permit before capture admission.
 // Older holders remain independently charged and do not gate this generation.
 func (h *SnapshotHandler) validateCaptureRetention(ctx context.Context, req ctl.Request) error {
+	if h.sentry != nil && (req.CheckpointID == "" || req.ResumeAfter || req.Type == ctl.TypeExportRequest || req.Mode == ctl.SnapshotModeBundle) {
+		return errors.New("gvisor requires a local checkpoint with memory and source retirement")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1250,6 +1283,7 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 		h.capture.finishCapture(attempt, req.ResumeAfter, resp, err)
 	}()
 	opts := RunOptions{
+		sentry:         h.sentry,
 		captureAttempt: &attempt,
 		runtime:        h.runtime, CurrentRun: h.CurrentRun, checkpointStorage: h.Storage, Storage: h.Storage,
 		usageSampler: h.usageSampler, checkpointDir: h.CheckpointDir, EnableCheckpoint: h.EnableCheckpoint, CheckpointMode: h.CheckpointMode,
@@ -1283,6 +1317,9 @@ func (h *SnapshotHandler) handleExport(req ctl.Request, cgroupPath string, chExi
 	return h.handleExportContext(h.Context, req, cgroupPath, chExited)
 }
 func (h *SnapshotHandler) handleExportContext(ctx context.Context, req ctl.Request, cgroupPath string, chExited <-chan struct{}) (resp ctl.Response, err error) {
+	if h.sentry != nil {
+		return resp, errors.New("gvisor: export is unavailable")
+	}
 	if req.Type == "" {
 		req.Type = ctl.TypeExportRequest
 	}
@@ -1804,7 +1841,7 @@ func handleSnapshotRequest(
 	if err := opts.PortableConfig.Validate(); err != nil {
 		return ctl.Response{}, fmt.Errorf("snapshot: immutable C0: %w", err)
 	}
-	if mfd == nil || mfd.Size() == 0 {
+	if opts.sentry == nil && (mfd == nil || mfd.Size() == 0) {
 		return ctl.Response{}, errors.New("snapshot: memory backing is unavailable")
 	}
 	if strings.TrimSpace(chSock) == "" {
@@ -2037,6 +2074,10 @@ func handleSnapshotRequest(
 		if recoveryErr == nil {
 			return nil
 		}
+		if opts.sentry != nil {
+			recoveryTerminated = true
+			return &terminalCaptureError{err: errors.Join(recoveryErr, opts.sentry.destroy())}
+		}
 		shutdownErr, terminal := terminateAfterCaptureRecoveryFailure(
 			chSock, chProcess, chExited, opts.Cfg.CHApiDeadline(), logf)
 		recoveryTerminated = terminal
@@ -2147,11 +2188,13 @@ func handleSnapshotRequest(
 	// pair at the freeze boundary. BeginSnapshot still holds the balloon mutation
 	// gate, and a successful guest quiesce has already stopped the application;
 	// the following snapshot.Take is the first operation allowed to pause CH.
+	var sentryBudget uint64
 	if memoryController != nil {
 		freeze, captureErr := memoryController.CaptureState(ctx)
 		if captureErr != nil {
 			logf("snapshot: freeze memory observation unavailable: %v", captureErr)
 		} else {
+			sentryBudget = freeze.TargetBudget
 			logf("snapshot: freeze memory MemAvailable=%d Cached=%d BalloonTarget=%d BalloonCurrent=%d TargetBudget=%d CurrentBudget=%d ObservedBudget=%d Reservation=%d report=%d/%d",
 				freeze.GuestMemAvailable, freeze.GuestCached, freeze.BalloonTarget,
 				freeze.BalloonCurrent, freeze.TargetBudget, freeze.CurrentBudget,
@@ -2168,15 +2211,14 @@ func handleSnapshotRequest(
 	// (replace the next-newest layer, not stack) for either local carrier;
 	// E/C1 drops that direct parent to match. Cold/manifest parents stack.
 	src := snapshot.Sources{
-		CaptureMemory:         opts.captureMemory,
-		MemoryWorkingSet:      !mergeRef,
-		CheckpointID:          req.CheckpointID,
-		Context:               ctx,
-		SandboxID:             sandboxID,
-		APISock:               chSock,
-		MemoryLayout:          opts.memoryLayout,
-		MemfdFD:               mfd.FD(),
-		MemfdSize:             int64(mfd.Size()),
+		CaptureMemory:    opts.captureMemory,
+		MemoryWorkingSet: !mergeRef,
+		CheckpointID:     req.CheckpointID,
+		Context:          ctx,
+		SandboxID:        sandboxID,
+		APISock:          chSock,
+		MemoryLayout:     opts.memoryLayout,
+
 		Diffs:                 diffs,
 		PortableConfig:        captureC0,
 		MemoryFromRefs:        captureMemoryRefs,
@@ -2190,6 +2232,26 @@ func handleSnapshotRequest(
 		MemoryMergeBaseOpener: memoryMergeBaseOpener,
 		MemoryFallbackBase:    history.fullMemory,
 		MemoryProofCandidates: history.proofCandidates,
+	}
+	var prepared *gvisorstate.Capture
+	if s := opts.sentry; s != nil {
+		capacity, capErr := cfg.CapacityMemoryBytes()
+		if capErr != nil || sentryBudget == 0 || save == nil || save.group == nil {
+			return resp, errors.Join(errors.New("gvisor: missing capture budget or group"), capErr, failRecovery(reattachRunningGuest("capture precondition")))
+		}
+		prepared, err = s.prepareCapture(ctx, save, &src, sentryBudget, cfg.Resources.Capacity.CPU, capacity)
+		if err != nil {
+			if errors.Is(err, gvisorstate.ErrIndeterminate) {
+				return resp, failRecovery(err)
+			}
+			if abortErr := s.abortCapture(prepared); abortErr != nil {
+				return resp, failRecovery(errors.Join(err, abortErr))
+			}
+			return resp, errors.Join(err, failRecovery(reattachRunningGuest("prepare capture")))
+		}
+	} else {
+		src.MemfdFD = mfd.FD()
+		src.MemfdSize = int64(mfd.Size())
 	}
 	src.ParentSandboxRef = captureParentSandboxRef
 	if !mergeMemory {
@@ -2209,6 +2271,11 @@ func handleSnapshotRequest(
 		return ctl.Response{BeforeWrite: frozenRetirement(opts.runtime, chProcess, memoryHighLock, releaseMemoryBarrier, chExited, logf)}, &terminalCaptureError{err: err}
 	}
 	if err != nil {
+		if prepared != nil {
+			if abortErr := opts.sentry.abortCapture(prepared); abortErr != nil {
+				return resp, failRecovery(errors.Join(err, abortErr))
+			}
+		}
 		// SendQuiesce closes the old MUX and freezes the application. Take
 		// restores the VM/backend state on failure; reattach completes the
 		// guest-side recovery and thaws the application before we return.
@@ -3074,7 +3141,7 @@ func prepareSnapshotDependencyStream(ctx context.Context, stream fetch.Stream, r
 			return payload, sandboxLayer, nil
 		}
 		originalSize := payload.Size()
-		image, err := sandboxfile.OpenEROFSArtifact(ctx, payload)
+		image, err := sandboxfile.OpenImageEnvelope(ctx, payload)
 		if err != nil {
 			return nil, false, err
 		}

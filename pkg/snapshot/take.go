@@ -38,6 +38,9 @@ type Quiescer interface {
 
 // Sources gathers the inputs Take needs.
 type Sources struct {
+	// Prepared supplies executor state captured with the disk writer still
+	// available. The caller owns abort and retirement for this frozen instance.
+	Prepared         *PreparedExecution
 	FrozenCheckpoint *FrozenCheckpointCapture
 	FrozenMemory     *FrozenMemoryCapture
 	MemoryLayout     MemoryLayout // standalone callers with an existing stable layout
@@ -172,7 +175,10 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	if s.SandboxID == "" {
 		return nil, fmt.Errorf("snapshot: empty SandboxID")
 	}
-	if s.APISock == "" {
+	if s.Prepared != nil && (s.FrozenMemory == nil || s.FrozenCheckpoint == nil || resumeAfter || len(s.Prepared.Config) == 0 || len(s.Prepared.State) == 0) {
+		return nil, errors.New("snapshot: prepared execution requires complete state and frozen checkpoint handoff")
+	}
+	if s.APISock == "" && s.Prepared == nil {
 		return nil, fmt.Errorf("snapshot: empty CH API socket")
 	}
 	if s.StagingDir == "" {
@@ -254,17 +260,22 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 
 	// T2a: pause CH.
 	pauseStart := time.Now()
-	if err := ch.Pause(); err != nil {
-		return nil, fmt.Errorf("CH pause: %w", err)
+	if s.Prepared == nil {
+		if err := ch.Pause(); err != nil {
+			return nil, fmt.Errorf("CH pause: %w", err)
+		}
 	}
 	pausedAt := time.Now()
+	if s.Prepared != nil && !s.Prepared.PauseStart.IsZero() && !s.Prepared.PausedAt.Before(s.Prepared.PauseStart) {
+		pauseStart, pausedAt = s.Prepared.PauseStart, s.Prepared.PausedAt
+	}
 	resumed := false
 	succeeded := false
 	defer func() {
 		// A failed snapshot always leaves the sandbox running, so undo the CH
 		// pause even on the destroy-on-success path. Successful destroy mode is
 		// handled by the caller via /vmm.shutdown and deliberately stays paused.
-		if !resumed && !frozenCommitted && (!succeeded || resumeAfter) {
+		if s.Prepared == nil && !resumed && !frozenCommitted && (!succeeded || resumeAfter) {
 			_ = ch.Resume()
 		}
 	}()
@@ -306,22 +317,29 @@ func Take(s Sources, sink ArtifactSink, resumeAfter bool) (_ *Outputs, retErr er
 	// T4: CH /vm.snapshot → staging dir. CH writes only config.json + state.json
 	// there (small); the multi-GiB memory + disk never touch the staging tmpfs —
 	// they stream straight to the sink.
-	if err := ch.Snapshot("file://" + s.StagingDir); err != nil {
-		return nil, fmt.Errorf("CH snapshot: %w", err)
-	}
-	configJSON, err := os.ReadFile(filepath.Join(s.StagingDir, "config.json"))
-	if err != nil {
-		return nil, fmt.Errorf("read config.json: %w", err)
-	}
-	stateJSON, err := os.ReadFile(filepath.Join(s.StagingDir, "state.json"))
-	if err != nil {
-		return nil, fmt.Errorf("read state.json: %w", err)
-	}
+	var configJSON, stateJSON []byte
+	var binding string
+	if s.Prepared != nil {
+		binding = ExecutorGVisor
+		configJSON, stateJSON = s.Prepared.Config, s.Prepared.State
+	} else {
+		if err := ch.Snapshot("file://" + s.StagingDir); err != nil {
+			return nil, fmt.Errorf("CH snapshot: %w", err)
+		}
+		configJSON, err = os.ReadFile(filepath.Join(s.StagingDir, "config.json"))
+		if err != nil {
+			return nil, fmt.Errorf("read config.json: %w", err)
+		}
+		stateJSON, err = os.ReadFile(filepath.Join(s.StagingDir, "state.json"))
+		if err != nil {
+			return nil, fmt.Errorf("read state.json: %w", err)
+		}
 
+	}
 	// T5: the memory-only snapshot.cfg points at E and carries only the memory
 	// parent chain.
 	snapshotCfg, err := MarshalConfig(&Config{
-		Version: SnapshotConfigVersion, SandboxRef: out.SandboxRef,
+		Version: SnapshotConfigVersion, Executor: binding, SandboxRef: out.SandboxRef,
 		FromRefs: append([]string(nil), s.MemoryFromRefs...),
 	})
 	if err != nil {
@@ -543,3 +561,9 @@ func absorbOverlayWithOpener(ctx context.Context, sink ArtifactSink, d DiskDiff,
 type memoryBorrow struct{ sparse.Source }
 
 func (memoryBorrow) Close() error { return nil }
+
+// PreparedExecution is a frozen Sentry state pair for the current capture.
+type PreparedExecution struct {
+	Config, State        []byte
+	PauseStart, PausedAt time.Time
+}

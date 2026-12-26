@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
-	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
-	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"io"
 	"log"
 	"net"
@@ -26,11 +23,15 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/ingest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
+	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/chapi"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/mux"
@@ -100,6 +101,8 @@ type PostSpawnCtx struct {
 // callers (sandbox.Run / restore.Run) keep their own thin front-half
 // (config resolution, cgroup, controller admit) and converge here.
 type VMParams struct {
+	SentryImages     *gvisorstate.Images
+	Executor         string
 	RunID            string // new Host execution identity, never restored from Guest memory
 	DiskStorage      *artifact.ProcessStorage
 	DiskCache        *diffstore.Cache
@@ -412,124 +415,138 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		return nil
 	}
 
-	// Memory setup. sandbox-ctl owns the memfd; CH inherits it via
-	// cmd.ExtraFiles[0]=memfd. The uffd is created in CH's process and
-	// handed back via SCM_RIGHTS in the va_report message.
-	memfd, err := memory.Create("sandbox-"+p.SandboxID+"-ram", p.CapBytes)
-	if err != nil {
-		return -1, fmt.Errorf("memfd create: %w", err)
-	}
-	var backendGuard *uffd.BackendMemoryGuard
-	defer func() {
-		// Later defers have drained all consumers and the CH UFFD handler.
-		// R owns this mapping cleanup independently of the detached holder.
-		if r := p.owner; r != nil {
-			r.mu.Lock()
-			save := r.memorySave
-			if save != nil && save.committed.Load() {
-				save.physicalCleanup = func() error {
-					started := time.Now()
-					if err := memfd.Close(); err != nil {
-						return err
-					}
-					if err := backendGuard.Close(); err != nil {
-						logf("checkpoint: retired backend guard close: %v", err)
-					}
-					logf("checkpoint: retired backend mapping cleanup duration=%s", time.Since(started))
-					return nil
-				}
-				r.mu.Unlock()
-				return
-			}
-			r.mu.Unlock()
+	var sentry *sentryProcess
+	var err error
+	if p.Executor == executor.GVisor {
+		sentry, err = newSentryProcess(backendCtx, p)
+		if err != nil {
+			return -1, err
 		}
-		// Ordinary exit, aborted capture and startup failure stay synchronous.
-		retErr = errors.Join(retErr, memfd.Close())
-		retErr = errors.Join(retErr, backendGuard.Close())
-	}()
-	backendGuard, err = uffd.NewBackendMemoryGuard(memfd.FD(), memfd.Addr(), memfd.Size())
-	if err != nil {
-		return -1, fmt.Errorf("protect backend memory: %w", err)
+		defer func() { retErr = errors.Join(retErr, sentry.close()) }()
 	}
-	dirty, err := memory.NewDirty(uint64(memfd.Size()))
-	if err != nil {
-		return -1, err
-	}
-
-	// AddressMap is shared between the va_report server (registers
-	// ProcessCH on receive) and the uffd Handler (Locate on each fault).
-	addrMap := uffd.NewAddressMap(uint64(memfd.Size()))
-	if err := addrMap.RegisterVMA(uffd.ProcessBackend, uint64(memfd.Addr()), uint64(memfd.Size()), 0); err != nil {
-		return -1, fmt.Errorf("addrmap register backend: %w", err)
-	}
-
-	// uffdHandler is constructed inside the va_report OnReady callback
-	// once we have CH's uffd fd. Held here so the deferred Close can
-	// reach it after ctx cancellation.
+	var memfd *memory.Memfd
+	var dirty *memory.Dirty
 	var uffdHandler *uffd.Handler
 	var uffdHandlerMu sync.Mutex
 	uffdReady := make(chan struct{})
-	defer func() {
-		uffdHandlerMu.Lock()
-		h := uffdHandler
-		uffdHandlerMu.Unlock()
-		if h != nil {
-			_ = h.Close()
-		}
-	}()
-
 	var vaReportSrv *uffd.VAReportServer
-	vaReportSrv = &uffd.VAReportServer{
-		Path:              uffdSockPath,
-		AddrMap:           addrMap,
-		Logf:              logf,
-		HandshakeDeadline: p.VAReportDeadline,
-		OnReady: func(uffdFD int, vaStart, size, memfdOffset uint64) error {
-			numWorkers := 0
-			if p.SnapCfg != nil && p.SnapCfg.Resources.Capacity.CPU > 0 {
-				numWorkers = int(p.SnapCfg.Resources.Capacity.CPU)
+	if sentry == nil {
+		// Memory setup. sandbox-ctl owns the memfd; CH inherits it via
+		// cmd.ExtraFiles[0]=memfd. The uffd is created in CH's process and
+		// handed back via SCM_RIGHTS in the va_report message.
+		memfd, err = memory.Create("sandbox-"+p.SandboxID+"-ram", p.CapBytes)
+		if err != nil {
+			return -1, fmt.Errorf("memfd create: %w", err)
+		}
+		var backendGuard *uffd.BackendMemoryGuard
+		defer func() {
+			// Later defers have drained all consumers and the CH UFFD handler.
+			// R owns this mapping cleanup independently of the detached holder.
+			if r := p.owner; r != nil {
+				r.mu.Lock()
+				save := r.memorySave
+				if save != nil && save.committed.Load() {
+					save.physicalCleanup = func() error {
+						started := time.Now()
+						if err := memfd.Close(); err != nil {
+							return err
+						}
+						if err := backendGuard.Close(); err != nil {
+							logf("checkpoint: retired backend guard close: %v", err)
+						}
+						logf("checkpoint: retired backend mapping cleanup duration=%s", time.Since(started))
+						return nil
+					}
+					r.mu.Unlock()
+					return
+				}
+				r.mu.Unlock()
 			}
-			h, err := uffd.NewWithBackendUffd(uffdFD, addrMap, uffd.Config{
-				MemfdFD:    memfd.FD(),
-				Dirty:      dirty,
-				BackendVA:  memfd.Addr(),
-				Size:       memfd.Size(),
-				Source:     p.UffdSource,
-				Context:    backendCtx,
-				ReadFatal:  reportReadFatal,
-				NumWorkers: numWorkers,
-				Logf:       logf,
-			})
-			if err != nil {
-				return err
-			}
-			h.Start()
-			vaReportSrv.OnAdopted = h.PageTraceAdoptionObserver()
-			uffdHandlerMu.Lock()
-			uffdHandler = h
-			close(uffdReady)
-			uffdHandlerMu.Unlock()
-			logf("uffd handler: adopted CH uffd region #0 fd=%d size=%d", uffdFD, size)
-			return nil
-		},
-		OnRegister: func(uffdFD int, vaStart, size, memfdOffset uint64) error {
+			// Ordinary exit, aborted capture and startup failure stay synchronous.
+			retErr = errors.Join(retErr, memfd.Close())
+			retErr = errors.Join(retErr, backendGuard.Close())
+		}()
+		backendGuard, err = uffd.NewBackendMemoryGuard(memfd.FD(), memfd.Addr(), memfd.Size())
+		if err != nil {
+			return -1, fmt.Errorf("protect backend memory: %w", err)
+		}
+		dirty, err = memory.NewDirty(uint64(memfd.Size()))
+		if err != nil {
+			return -1, err
+		}
+
+		// AddressMap is shared between the va_report server (registers
+		// ProcessCH on receive) and the uffd Handler (Locate on each fault).
+		addrMap := uffd.NewAddressMap(uint64(memfd.Size()))
+		if err := addrMap.RegisterVMA(uffd.ProcessBackend, uint64(memfd.Addr()), uint64(memfd.Size()), 0); err != nil {
+			return -1, fmt.Errorf("addrmap register backend: %w", err)
+		}
+
+		// uffdHandler is constructed inside the va_report OnReady callback
+		// once we have CH's uffd fd. Held here so the deferred Close can
+		// reach it after ctx cancellation.
+
+		defer func() {
 			uffdHandlerMu.Lock()
 			h := uffdHandler
 			uffdHandlerMu.Unlock()
-			if h == nil {
-				return fmt.Errorf("OnRegister called before OnReady (no handler yet)")
+			if h != nil {
+				_ = h.Close()
 			}
-			if err := h.AddUffd(uffdFD, vaStart, size, memfdOffset); err != nil {
-				return err
-			}
-			logf("uffd handler: attached additional region fd=%d size=%d", uffdFD, size)
-			return nil
-		},
+		}()
+
+		vaReportSrv = &uffd.VAReportServer{
+			Path:              uffdSockPath,
+			AddrMap:           addrMap,
+			Logf:              logf,
+			HandshakeDeadline: p.VAReportDeadline,
+			OnReady: func(uffdFD int, vaStart, size, memfdOffset uint64) error {
+				numWorkers := 0
+				if p.SnapCfg != nil && p.SnapCfg.Resources.Capacity.CPU > 0 {
+					numWorkers = int(p.SnapCfg.Resources.Capacity.CPU)
+				}
+				h, err := uffd.NewWithBackendUffd(uffdFD, addrMap, uffd.Config{
+					MemfdFD:    memfd.FD(),
+					Dirty:      dirty,
+					BackendVA:  memfd.Addr(),
+					Size:       memfd.Size(),
+					Source:     p.UffdSource,
+					Context:    backendCtx,
+					ReadFatal:  reportReadFatal,
+					NumWorkers: numWorkers,
+					Logf:       logf,
+				})
+				if err != nil {
+					return err
+				}
+				h.Start()
+				vaReportSrv.OnAdopted = h.PageTraceAdoptionObserver()
+				uffdHandlerMu.Lock()
+				uffdHandler = h
+				close(uffdReady)
+				uffdHandlerMu.Unlock()
+				logf("uffd handler: adopted CH uffd region #0 fd=%d size=%d", uffdFD, size)
+				return nil
+			},
+			OnRegister: func(uffdFD int, vaStart, size, memfdOffset uint64) error {
+				uffdHandlerMu.Lock()
+				h := uffdHandler
+				uffdHandlerMu.Unlock()
+				if h == nil {
+					return fmt.Errorf("OnRegister called before OnReady (no handler yet)")
+				}
+				if err := h.AddUffd(uffdFD, vaStart, size, memfdOffset); err != nil {
+					return err
+				}
+				logf("uffd handler: attached additional region fd=%d size=%d", uffdFD, size)
+				return nil
+			},
+		}
+		if err := vaReportSrv.Listen(); err != nil {
+			return -1, fmt.Errorf("va_report listen: %w", err)
+		}
+		defer vaReportSrv.Stop()
 	}
-	if err := vaReportSrv.Listen(); err != nil {
-		return -1, fmt.Errorf("va_report listen: %w", err)
-	}
-	defer vaReportSrv.Stop()
 
 	// vhost-blk backends. Each logical disk (root + data disks) expands to its
 	// vhost device(s) in CH --disk order: overlay → ro erofs base (blkN) then
@@ -578,7 +595,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// Early errors must cancel readiness/source waits before draining queues,
 	// and drain all backends before deferred handler/memfd destruction.
 	defer func() { cancelBackends(); stopServers() }()
-	if p.owner != nil && p.owner.deviceSet != nil {
+	if sentry == nil && p.owner != nil && p.owner.deviceSet != nil {
 		budgets := deviceIOBudgets(p.DiskIO, p.owner.spec.Disks)
 		for i, b := range p.owner.deviceSet.DeviceBackends() {
 			if err := addServer(filepath.Join(runDir, fmt.Sprintf("blk%d.sock", i)), b, fmt.Sprintf("blk%d", i), "unbound", b.ReadOnly(), budgets[i]); err != nil {
@@ -592,7 +609,18 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	if err != nil {
 		return -1, err
 	}
-	if restoreSet != nil {
+	if restoreSet != nil && sentry != nil {
+		if p.SentryImages == nil {
+			return -1, errors.New("missing gvisor execution state")
+		}
+		if err := sentry.open(backendCtx, p.Disks, p.DiskIO); err != nil {
+			return -1, err
+		}
+		for _, d := range p.Disks {
+			snapDisks = append(snapDisks, snapshotDiskRef(d))
+		}
+	}
+	if restoreSet != nil && sentry == nil {
 		devIndex := 0
 		backends := restoreSet.DeviceBackends()
 		budgets := deviceIOBudgets(p.DiskIO, restoredShapes)
@@ -778,8 +806,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// ctl.sock server for snapshot requests. SnapshotHandler is the
 	// shared bundle both Run and restore.Run use.
 	snapDisks = bindCheckpointDisks(snapDisks, p.Disks)
-	dirtyCollector := chapi.NewDirtyMemoryCollector(chapi.Client{Sock: chSock, RespDeadline: p.SnapCfg.CHApiDeadline()}, uint64(memfd.Size()))
+	dirtyCollector := chapi.NewDirtyMemoryCollector(chapi.Client{Sock: chSock, RespDeadline: p.SnapCfg.CHApiDeadline()}, uint64(p.CapBytes))
 	snapHandler := &SnapshotHandler{
+		sentry: sentry,
 		CaptureMemory: func(ctx context.Context) (*memory.CaptureView, error) {
 			report, supported, err := dirtyCollector.Collect(ctx)
 			if err != nil {
@@ -1127,14 +1156,16 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			if err := r.deviceSet.Bind(backends); err != nil {
 				return err
 			}
-			index := 0
-			for _, d := range disks {
-				if d.Overlay {
-					servers[index].Stats().SetOrigin(d.BasePath)
+			if sentry == nil {
+				index := 0
+				for _, d := range disks {
+					if d.Overlay {
+						servers[index].Stats().SetOrigin(d.BasePath)
+						index++
+					}
+					servers[index].Stats().SetOrigin(d.DiffPath)
 					index++
 				}
-				servers[index].Stats().SetOrigin(d.DiffPath)
-				index++
 			}
 			// Publish launch only after every backend and its capture provenance exists.
 			if enabled {
@@ -1185,12 +1216,15 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 
 	var backendWG sync.WaitGroup
 	defer func() { cancelBackends(); backendWG.Wait() }()
-	backendWG.Add(len(servers) + 3) // N vhost servers + launch + vaReport + ctl
+	backendWG.Add(len(servers) + 2) // vhost servers + launch + ctl
 	for _, s := range servers {
 		go func() { defer backendWG.Done(); _ = s.Serve(backendCtx) }()
 	}
 	go func() { defer backendWG.Done(); _ = launch.Serve(backendCtx) }()
-	go func() { defer backendWG.Done(); _ = vaReportSrv.Serve(backendCtx) }()
+	if vaReportSrv != nil {
+		backendWG.Add(1)
+		go func() { defer backendWG.Done(); _ = vaReportSrv.Serve(backendCtx) }()
+	}
 	if p.owner != nil {
 		p.owner.mu.Lock()
 		p.owner.captureResponsesDone = ctlSrv.ResponsesDone()
@@ -1258,16 +1292,30 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	for i, d := range devs {
 		diskArgs[i] = DiskArg{Sock: d.sock, ReadOnly: d.readonly}
 	}
-	cmd, chStdioCleanup, err := p.BuildCmd(CmdEnv{
-		Memfd:     memfd,
-		CHSock:    chSock,
-		Disks:     diskArgs,
-		VsockBase: vsockBase,
-		UffdSock:  uffdSockPath,
-		RunDir:    runDir,
-		TapFDNum:  tapFDNum,
-		NetMAC:    p.NetMAC,
-	})
+	var cmd *exec.Cmd
+	chStdioCleanup := func() {}
+	if sentry != nil {
+		if p.SentryImages == nil {
+			cmd = sentry.command(backendCtx, "run", sentry.id)
+		} else {
+			cmd, err = sentry.restoreCommand(backendCtx)
+			if err != nil {
+				return -1, err
+			}
+		}
+		cmd.Stderr = os.Stderr
+	} else {
+		cmd, chStdioCleanup, err = p.BuildCmd(CmdEnv{
+			Memfd:     memfd,
+			CHSock:    chSock,
+			Disks:     diskArgs,
+			VsockBase: vsockBase,
+			UffdSock:  uffdSockPath,
+			RunDir:    runDir,
+			TapFDNum:  tapFDNum,
+			NetMAC:    p.NetMAC,
+		})
+	}
 	if err != nil {
 		cancelBackends()
 		backendWG.Wait()
@@ -1282,7 +1330,9 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// CH out of sandbox-ctl's controlling-terminal foreground group, so
 	// terminal-generated ^C/^\/^Z don't hit CH directly — sandbox-ctl
 	// owns signal handling (below).
-	cmd.ExtraFiles = []*os.File{memfd.File()}
+	if sentry == nil {
+		cmd.ExtraFiles = []*os.File{memfd.File()}
+	}
 	if p.TapFile != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, p.TapFile) // CH fd 4
 	}
@@ -1315,7 +1365,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	chProcessMu.Lock()
 	// Publish the immutable drain together with CHProcess. Both capture
 	// handlers synchronize with this write before accessing the drain.
-	if cgroupPath != "" {
+	if sentry == nil && cgroupPath != "" {
 		snapHandler.throttle = newThrottleDrain(cmd.Process.Pid, p.SnapCfg.Resources.Control.CgroupFD >= 3)
 	}
 	chProcess = cmd.Process
@@ -1324,7 +1374,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		_ = cmd.Process.Kill()
 	}
 	chPid := cmd.Process.Pid
-	logf("CH started pid=%d", chPid)
+	logf("executor started pid=%d", chPid)
 	if usageSampler != nil {
 		usageSampler.Start(backendCtx, chPid)
 	}
@@ -1398,7 +1448,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		// cleanup latency must not keep the Guest shutdown escalation alive.
 		markCHExited()
 		chStdioCleanup()
-		logf("CH process reaped: %v", waitErr)
+		logf("executor process reaped: %v", waitErr)
 		if p.owner != nil {
 			p.owner.stopForExit()
 		}
@@ -1432,6 +1482,18 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	})
 
+	// runsc can publish its control socket before the restored kernel
+	// accepts tasks. No management relay may exec inside a partial kernel.
+	if sentry != nil {
+		if err = sentry.waitRunning(postSpawnCtx); err == nil {
+			err = sentry.startLinks(backendCtx, vsockBase, launchSock)
+		}
+		if err != nil {
+			_ = cmd.Process.Kill()
+			<-doneCh
+			return -1, err
+		}
+	}
 	if err := p.PostSpawn(PostSpawnCtx{
 		Ctx:          postSpawnCtx,
 		Cmd:          cmd,
@@ -1464,7 +1526,21 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	if p.owner != nil {
 		shutdownDeadline = p.owner.shutdownFinalDeadline
 	}
-	waitErr := waitForCHWithSignalEscalation(doneCh, sigCh, cmd.Process, chPid, chSock, cgroupPath, p.SnapCfg.CHApiDeadline(), chShutdownGrace, logf, chShutdownOptions{throttle: snapHandler.throttle, deadline: shutdownDeadline, frozen: func() bool {
+	var requestStop func(context.Context) error
+	if sentry != nil {
+		requestStop = func(ctx context.Context) error {
+			deadline, _ := ctx.Deadline()
+			reply, err := pinger.Client.RoundTripContext(ctx, &proto.Message{Type: proto.TypeShutdown}, time.Until(deadline))
+			if err != nil {
+				return err
+			}
+			if reply.Type != proto.TypeAck {
+				return fmt.Errorf("gvisor: shutdown rejected: %s", reply.Msg)
+			}
+			return nil
+		}
+	}
+	waitErr := waitForCHWithSignalEscalation(doneCh, sigCh, cmd.Process, chPid, chSock, cgroupPath, p.SnapCfg.CHApiDeadline(), chShutdownGrace, logf, chShutdownOptions{requestStop: requestStop, throttle: snapHandler.throttle, deadline: shutdownDeadline, frozen: func() bool {
 		snapHandler.capture.mu.Lock()
 		capturing := snapHandler.capture.active || snapHandler.capture.terminal
 		snapHandler.capture.mu.Unlock()
@@ -1488,7 +1564,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return -1, fmt.Errorf("CH wait: %w", waitErr)
 		}
 	}
-	logf("CH exited code=%d", exit)
+	logf("executor exited code=%d", exit)
 
 	// Route stats through log.Default().Writer(): when stdio.Bridge ran
 	// in tty mode it CRLF-wrapped that writer (paired with makeRaw), so

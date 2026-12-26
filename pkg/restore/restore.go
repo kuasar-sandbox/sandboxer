@@ -1,7 +1,7 @@
 // Package restore implements the `sandbox-ctl run --restore=` lifecycle. It
 // opens Snapshot S, follows snapshot.cfg.sandbox_ref to Sandbox E for portable
-// workload and disk provenance, prepares memfd + va_report, and starts patched
-// CH from S's config.json/state.json so memory faults can flow.
+// workload and disk provenance, and starts the matching executor over the
+// validated, layered memory and disk sources.
 package restore
 
 import (
@@ -29,6 +29,8 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
 	"github.com/kuasar-sandbox/sandboxer/internal/checkpointmode"
 	"github.com/kuasar-sandbox/sandboxer/internal/chmemory"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/internal/readretry"
 	"github.com/kuasar-sandbox/sandboxer/internal/runidentity"
 	"github.com/kuasar-sandbox/sandboxer/internal/sourcebind"
@@ -37,6 +39,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/live"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
@@ -47,6 +50,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/stdio"
 	"github.com/kuasar-sandbox/sandboxer/pkg/tapfd"
 	"github.com/kuasar-sandbox/sandboxer/pkg/uffd"
+	"github.com/kuasar-sandbox/sandboxer/pkg/util"
 )
 
 // Options is the restore-specific input.
@@ -60,6 +64,9 @@ import (
 // Disk refs in the referenced Sandbox E likewise support manifest:// when
 // Fetcher is set. Parent .sandbox refs are always narrowed to their Payload.
 type Options struct {
+	// Executor constrains restore. An empty value preserves KVM isolation.
+	Executor         string
+	sentry           *gvisorstate.Info
 	LiveFrom         []live.Input
 	LiveFiles        map[int]*os.File
 	LiveRefs         []string // Complete inventory from the same Live publication.
@@ -237,9 +244,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if opts.BaseRoot == "" {
 		opts.BaseRoot = sandbox.DefaultBaseRoot
 	}
-	if opts.CHBinary == "" {
-		opts.CHBinary = "cloud-hypervisor"
-	}
+
 	if len(opts.LiveFrom) > 0 {
 		if opts.storage.LiveOwner() != nil {
 			return -1, errors.New("Live sources already have a receiving owner")
@@ -287,10 +292,44 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if string(canonicalSnapshotConfig) != string(snapshotRoot.SnapshotConfig) {
 		return -1, errors.New("snapshot.cfg is not canonically encoded")
 	}
-	if actual := memoryConfig.EffectiveExecutor(); actual != snapshot.ExecutorKVM {
-		return -1, fmt.Errorf("executor mismatch: requested=kvm snapshot=%s", actual)
+	var sentryBuild string
+	requested := opts.Executor
+	opts.Executor, err = executor.Restore(requested, memoryConfig.EffectiveExecutor())
+	if err != nil {
+		return -1, err
+	}
+	if requested != "" {
+		log.Printf("restore: executor requested=%s selected=%s source=snapshot", requested, opts.Executor)
+	}
+	if opts.Executor == executor.GVisor {
+		ctx = diskpolicy.WithOpaque(ctx)
+		if opts.SnapshotPath == "" || len(opts.LiveFrom) > 0 || len(opts.LiveFiles) > 0 || len(opts.LiveRefs) > 0 || opts.CurrentRun != nil {
+			return -1, errors.New("gvisor restore requires a local snapshot without Live or retained disks")
+		}
+		if opts.HostCfg.Boot.Runtime == "" {
+			return -1, errors.New("gvisor requires a trusted host boot.runtime binding")
+		}
+		_, sentryBuild, err = sandbox.ProbeSentry(ctx)
+		if err != nil {
+			return -1, err
+		}
+	} else if opts.CHBinary == "" {
+		opts.CHBinary = "cloud-hypervisor"
+		if requested != "" {
+			if override := os.Getenv("SANDBOX_CH_PATH"); override != "" {
+				opts.CHBinary = override
+			} else {
+				opts.CHBinary, err = util.LocateBinary(opts.CHBinary)
+				if err != nil {
+					return -1, fmt.Errorf("KVM restore requires cloud-hypervisor: %w", err)
+				}
+			}
+		}
 	}
 	for i, raw := range memoryConfig.FromRefs {
+		if opts.Executor == executor.GVisor && strings.HasPrefix(raw, "live://") {
+			return -1, errors.New("gvisor: Live memory parents are unsupported")
+		}
 		memoryConfig.FromRefs[i], err = opts.storage.ScopeLiveRef(raw)
 		if err != nil {
 			return -1, err
@@ -323,6 +362,23 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		return -1, err
 	}
 	snapCfg := *merged
+	sentry := opts.Executor == executor.GVisor
+	var memorySize uint64
+	if sentry {
+		if err := sandbox.ValidateSentryLaunch(&snapCfg, opts.Forwards); err != nil {
+			return -1, err
+		}
+		if c0.Network.Enabled || snapCfg.Resources.Control.Controller != "" {
+			return -1, errors.New("gvisor restore requires loopback and static resource control")
+		}
+		info, size, err := inspectSentry(&snapCfg, snapshotRoot, sentryBuild)
+		if err != nil {
+			return -1, err
+		}
+		opts.sentry = &info
+		memorySize = size
+	}
+
 	// The running guest kernel is already captured in Snapshot S. Only the
 	// external runtime PMEM backing must be rebound to matching local content.
 	runtimePath, err := ResolveRuntimeBinding(ctx, snapCfg.Boot.Runtime, c0.Boot.Runtime)
@@ -403,50 +459,6 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		logf("manifest snapshot: key=%s bundle_size=%d", opts.SnapshotManifestKey, totalSize)
 	}
 
-	snapshotHasNetwork, err := snapshotConfigHasNetwork(snapshotRoot.ConfigJSON)
-	if err != nil {
-		return -1, err
-	}
-	if snapshotHasNetwork != c0.Network.Enabled {
-		return -1, fmt.Errorf("snapshot CH network topology=%t conflicts with Sandbox network.enabled=%t", snapshotHasNetwork, c0.Network.Enabled)
-	}
-	hostHasNetwork := snapCfg.Network.TAP != "" || snapCfg.Network.TapFD != nil
-	if err := validateRestoreNetworkTopology(c0.Network.Enabled, hostHasNetwork); err != nil {
-		return -1, err
-	}
-
-	// Device sockets and roles in CH --disk order: every overlay expands to a
-	// read-only EROFS base followed by a writable ext4 upper; every single disk
-	// is one writable ext4 device. Both count and per-slot role must match S.
-	diskReadOnly := make([]bool, 0, 1+2*len(snapCfg.Boot.Disks))
-	appendDiskRoles := func(single bool) {
-		if !single {
-			diskReadOnly = append(diskReadOnly, true)
-		}
-		diskReadOnly = append(diskReadOnly, false)
-	}
-	appendDiskRoles(snapCfg.SingleDisk())
-	for i := range snapCfg.Boot.Disks {
-		appendDiskRoles(snapCfg.Boot.Disks[i].Single())
-	}
-	diskSocks := make([]string, len(diskReadOnly))
-	for i := range diskSocks {
-		diskSocks[i] = filepath.Join(runDir, fmt.Sprintf("blk%d.sock", i))
-	}
-
-	// CH snapshot config is the Capacity authority. The referenced Sandbox E
-	// portable config must describe the exact captured CPU topology and memory
-	// byte domain, but it is not used to infer CH's restored shape.
-	if err := validateSnapshotVCPUTopology(snapshotRoot.ConfigJSON, snapCfg.Resources.Capacity.CPU); err != nil {
-		return -1, err
-	}
-	snapCap, err := chmemory.CapacityFromVMConfig(snapshotRoot.ConfigJSON)
-	if err != nil {
-		return -1, fmt.Errorf("snapshot CH capacity: %w", err)
-	}
-	if err := validateMemoryMapping(snapshotRoot.ConfigJSON, snapshotRoot.StateJSON, snapCap); err != nil {
-		return -1, err
-	}
 	declaredCap, err := snapCfg.CapacityMemoryBytes()
 	if err != nil {
 		return -1, fmt.Errorf("referenced Sandbox capacity: %w", err)
@@ -454,48 +466,100 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if err := sandbox.ValidateCheckpointCapacity(&snapCfg, opts.EnableCheckpoint); err != nil {
 		return -1, err
 	}
-	if declaredCap != snapCap {
-		return -1, fmt.Errorf("snapshot Capacity mismatch: CH memory zones=%d Sandbox=%d", snapCap, declaredCap)
-	}
-	if snapshotRoot.Memory.Size() != snapCap {
-		return -1, fmt.Errorf("snapshot memory payload size=%d does not match CH capacity=%d", snapshotRoot.Memory.Size(), snapCap)
-	}
-	if snapCap > uint64(^uint(0)>>1) {
-		return -1, fmt.Errorf("restore Capacity %d exceeds host addressable memory size", snapCap)
-	}
-	balTarget, balCurrent, balOk, err := parseBalloonFromState(snapshotRoot.StateJSON)
-	if err != nil {
-		return -1, fmt.Errorf("parse balloon from state.json: %w", err)
-	}
-	if balOk {
-		if err := resctl.ValidateBalloonSize(snapCap, balTarget); err != nil {
-			return -1, fmt.Errorf("snapshot balloon target: %w", err)
+	var diskReadOnly []bool
+	var diskSocks []string
+	var balTarget, balCurrent, safeTarget uint64
+	var balOk bool
+	snapCap, budgetAtSnapshot := declaredCap, declaredCap
+	if !sentry {
+		snapshotHasNetwork, err := snapshotConfigHasNetwork(snapshotRoot.ConfigJSON)
+		if err != nil {
+			return -1, err
 		}
-		if err := resctl.ValidateBalloonSize(snapCap, balCurrent); err != nil {
-			return -1, fmt.Errorf("snapshot balloon current: %w", err)
+		if snapshotHasNetwork != c0.Network.Enabled {
+			return -1, fmt.Errorf("snapshot CH network topology=%t conflicts with Sandbox network.enabled=%t", snapshotHasNetwork, c0.Network.Enabled)
 		}
-	}
-	settledHeadroom, err := snapCfg.AllocatableMemoryBytes()
-	if err != nil {
-		return -1, fmt.Errorf("restore settled headroom: %w", err)
-	}
-	if err := validateRestoreBalloonControl(snapCap, settledHeadroom, balOk); err != nil {
-		return -1, err
-	}
-	budgetAtSnapshot := deriveBudgetAtSnapshot(snapCap, balTarget, balCurrent, balOk)
-	if err := validateBudgetAtSnapshot(snapCap, budgetAtSnapshot); err != nil {
-		return -1, err
-	}
-	safeTarget := uint64(0)
-	if balOk {
-		safeTarget = min(balTarget, balCurrent)
-	}
+		hostHasNetwork := snapCfg.Network.TAP != "" || snapCfg.Network.TapFD != nil
+		if err := validateRestoreNetworkTopology(c0.Network.Enabled, hostHasNetwork); err != nil {
+			return -1, err
+		}
 
+		// Device sockets and roles in CH --disk order: every overlay expands to a
+		// read-only EROFS base followed by a writable ext4 upper; every single disk
+		// is one writable ext4 device. Both count and per-slot role must match S.
+		diskReadOnly = make([]bool, 0, 1+2*len(snapCfg.Boot.Disks))
+		appendDiskRoles := func(single bool) {
+			if !single {
+				diskReadOnly = append(diskReadOnly, true)
+			}
+			diskReadOnly = append(diskReadOnly, false)
+		}
+		appendDiskRoles(snapCfg.SingleDisk())
+		for i := range snapCfg.Boot.Disks {
+			appendDiskRoles(snapCfg.Boot.Disks[i].Single())
+		}
+		diskSocks = make([]string, len(diskReadOnly))
+		for i := range diskSocks {
+			diskSocks[i] = filepath.Join(runDir, fmt.Sprintf("blk%d.sock", i))
+		}
+
+		// CH snapshot config is the Capacity authority. The referenced Sandbox E
+		// portable config must describe the exact captured CPU topology and memory
+		// byte domain, but it is not used to infer CH's restored shape.
+		if err := validateSnapshotVCPUTopology(snapshotRoot.ConfigJSON, snapCfg.Resources.Capacity.CPU); err != nil {
+			return -1, err
+		}
+		snapCap, err = chmemory.CapacityFromVMConfig(snapshotRoot.ConfigJSON)
+		if err != nil {
+			return -1, fmt.Errorf("snapshot CH capacity: %w", err)
+		}
+		if err := validateMemoryMapping(snapshotRoot.ConfigJSON, snapshotRoot.StateJSON, snapCap); err != nil {
+			return -1, err
+		}
+		if declaredCap != snapCap {
+			return -1, fmt.Errorf("snapshot Capacity mismatch: CH memory zones=%d Sandbox=%d", snapCap, declaredCap)
+		}
+		if snapshotRoot.Memory.Size() != snapCap {
+			return -1, fmt.Errorf("snapshot memory payload size=%d does not match CH capacity=%d", snapshotRoot.Memory.Size(), snapCap)
+		}
+		if snapCap > uint64(^uint(0)>>1) {
+			return -1, fmt.Errorf("restore Capacity %d exceeds host addressable memory size", snapCap)
+		}
+		balTarget, balCurrent, balOk, err = parseBalloonFromState(snapshotRoot.StateJSON)
+		if err != nil {
+			return -1, fmt.Errorf("parse balloon from state.json: %w", err)
+		}
+		if balOk {
+			if err := resctl.ValidateBalloonSize(snapCap, balTarget); err != nil {
+				return -1, fmt.Errorf("snapshot balloon target: %w", err)
+			}
+			if err := resctl.ValidateBalloonSize(snapCap, balCurrent); err != nil {
+				return -1, fmt.Errorf("snapshot balloon current: %w", err)
+			}
+		}
+		settledHeadroom, err := snapCfg.AllocatableMemoryBytes()
+		if err != nil {
+			return -1, fmt.Errorf("restore settled headroom: %w", err)
+		}
+		if err := validateRestoreBalloonControl(snapCap, settledHeadroom, balOk); err != nil {
+			return -1, err
+		}
+		budgetAtSnapshot = deriveBudgetAtSnapshot(snapCap, balTarget, balCurrent, balOk)
+		if err := validateBudgetAtSnapshot(snapCap, budgetAtSnapshot); err != nil {
+			return -1, err
+		}
+		safeTarget = 0
+		if balOk {
+			safeTarget = min(balTarget, balCurrent)
+		}
+
+		memorySize = snapCap
+	}
 	// Open and strictly validate every memory parent before creating run-dir,
 	// cgroup, controller lease, network provider, memfd, or VM state. Keep these
 	// exact streams for the later UFFD chain so validation and use cannot race a
 	// second lookup of the same ref.
-	parentMemoryLayers, err := openMemoryParentLayers(ctx, memoryConfig.FromRefs, opts, snapCap)
+	parentMemoryLayers, err := openMemoryParentLayers(ctx, memoryConfig.FromRefs, opts, memorySize)
 	if err != nil {
 		return -1, err
 	}
@@ -512,6 +576,21 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		}
 	}
 
+	// Resolve holes before exporting the private page stream. The exact
+	// preflight readers remain pinned through the executor's exit.
+	memLayers := append([]fetch.Stream{selfStream}, parentMemoryLayers...)
+	layered := fetch.NewLayered(memLayers...)
+	var images *gvisorstate.Images
+	var source uffd.SnapshotReader
+	if sentry {
+		images, err = openSentryImages(ctx, snapshotRoot, opts.sentry.Build, layered)
+	} else {
+		source, err = uffd.NewStreamSnapshotSource(layered, snapCap)
+	}
+	if err != nil {
+		return -1, fmt.Errorf("snapshot source: %w", err)
+	}
+	logf("snapshot source: %d memory layer(s)", len(memLayers))
 	// Preserve both snapshot sides. SafeTarget normalization is deliberately
 	// deferred until restore ACK and MUX establishment.
 	var balloonCtl *resctl.BalloonController
@@ -525,20 +604,24 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	// Rewrite and validate CH's captured paths before cgroup/controller/network
 	// side effects. Only after every deterministic format/topology/capacity check
 	// succeeds do we create the run directory and persist immutable C0.
-	vsockSock := filepath.Join(runDir, "vsock.sock")
-	rewritten, netDevID, err := rewriteConfigPaths(snapshotRoot.ConfigJSON, pathRewrite{
-		UffdSocket:   uffdSock,
-		DiskSocks:    diskSocks,
-		DiskReadOnly: diskReadOnly,
-		APISock:      chSock,
-		VsockSock:    vsockSock,
-		TargetTap:    snapCfg.Network.TAP,
-		IsTapFD:      snapCfg.Network.TapFD != nil,
-		RuntimePath:  runtimePath,
-		NetworkQoS:   snapCfg.Resources.Network,
-	})
-	if err != nil {
-		return -1, fmt.Errorf("rewrite config.json: %w", err)
+	var rewritten []byte
+	var netDevID string
+	if !sentry {
+		vsockSock := filepath.Join(runDir, "vsock.sock")
+		rewritten, netDevID, err = rewriteConfigPaths(snapshotRoot.ConfigJSON, pathRewrite{
+			UffdSocket:   uffdSock,
+			DiskSocks:    diskSocks,
+			DiskReadOnly: diskReadOnly,
+			APISock:      chSock,
+			VsockSock:    vsockSock,
+			TargetTap:    snapCfg.Network.TAP,
+			IsTapFD:      snapCfg.Network.TapFD != nil,
+			RuntimePath:  runtimePath,
+			NetworkQoS:   snapCfg.Resources.Network,
+		})
+		if err != nil {
+			return -1, fmt.Errorf("rewrite config.json: %w", err)
+		}
 	}
 	identity, err := runidentity.Acquire(runDir, opts.SandboxID)
 	if err != nil {
@@ -546,27 +629,35 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	}
 	defer identity.Close()
 	defer identity.RemoveRunDir()
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return -1, err
+	if !sentry {
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			return -1, err
+		}
 	}
 	if _, err := config.WritePortableSandboxConfig(runDir, c0); err != nil {
 		return -1, fmt.Errorf("write immutable C0: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(stateDir, "state.json"), snapshotRoot.StateJSON, 0o644); err != nil {
-		return -1, err
-	}
-	if err := os.WriteFile(filepath.Join(stateDir, "config.json"), rewritten, 0o644); err != nil {
-		return -1, err
-	}
+	if !sentry {
+		if err := os.WriteFile(filepath.Join(stateDir, "state.json"), snapshotRoot.StateJSON, 0o644); err != nil {
+			return -1, err
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "config.json"), rewritten, 0o644); err != nil {
+			return -1, err
+		}
 
+	}
 	// Cgroup setup must use the resolved snapshot Capacity, not a host-only
 	// preflight value. memory.high remains max until the first trusted report.
-	cg, err := resctl.SetupCgroupForConfig(&snapCfg)
+	setupCgroup := resctl.SetupCgroupForConfig
+	if sentry {
+		setupCgroup = resctl.SetupGVisorCgroup
+	}
+	cg, err := setupCgroup(&snapCfg)
 	if err != nil {
 		return -1, fmt.Errorf("cgroup: %w", err)
 	}
 	if cg.Active() {
-		logf("cgroup limits set: %s (CH starts in cgroup; sandbox-ctl stays out)", cg.Path)
+		logf("cgroup limits set: %s (executor in cgroup, sandbox-ctl outside)", cg.Path)
 	}
 	defer func() { _ = cg.Cleanup() }()
 
@@ -593,29 +684,20 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if initialBudget != budgetAtSnapshot {
 		return -1, fmt.Errorf("restore initial Budget=%d, require BudgetAtSnapshot=%d", initialBudget, budgetAtSnapshot)
 	}
-	logf("restore BudgetAtSnapshot reserved=%d (balloon target/current=%d/%d)",
-		budgetAtSnapshot, balTarget, balCurrent)
-	memoryCtl, err := resctl.NewMemoryController(resctl.MemoryControllerOptions{
-		Config: &snapCfg, CgroupPath: cg.LocalPath(), Balloon: balloonCtl,
-		Reservation: hooks, InitialBudget: initialBudget, Logf: logf,
-	})
+	var memoryCtl *resctl.MemoryController
+	if sentry {
+		logf("gvisor restore: captured budget=%d initial reservation=%d MemoryFile=%d", opts.sentry.Budget, initialBudget, memorySize)
+		memoryCtl, err = resctl.NewGVisorMemoryController(resctl.MemoryControllerOptions{Config: &snapCfg, CgroupPath: cg.LocalPath(), InitialBudget: initialBudget, Logf: logf})
+	} else {
+		logf("restore BudgetAtSnapshot reserved=%d (balloon target/current=%d/%d)", budgetAtSnapshot, balTarget, balCurrent)
+		memoryCtl, err = resctl.NewMemoryController(resctl.MemoryControllerOptions{
+			Config: &snapCfg, CgroupPath: cg.LocalPath(), Balloon: balloonCtl,
+			Reservation: hooks, InitialBudget: initialBudget, Logf: logf,
+		})
+	}
 	if err != nil {
 		return -1, fmt.Errorf("memory controller: %w", err)
 	}
-	// Build the layered memory source: [self bundle] ++ from_refs (docs/memory.md#uffd). A
-	// non-resident page (hole) in an upper layer falls through to a lower
-	// layer; a page hole in every layer (merged hole) → ZEROPAGE. Single layer
-	// (no from_refs) degenerates to today's behaviour. Parent streams were
-	// opened during preflight and live until run exit; selfStream is root-owned.
-	capBytes := snapCap
-	memLayers := make([]fetch.Stream, 1, 1+len(parentMemoryLayers))
-	memLayers[0] = selfStream
-	memLayers = append(memLayers, parentMemoryLayers...)
-	source, err := uffd.NewStreamSnapshotSource(fetch.NewLayered(memLayers...), capBytes)
-	if err != nil {
-		return -1, fmt.Errorf("snapshot source: %w", err)
-	}
-	logf("snapshot source: %d memory layer(s)", len(memLayers))
 	prefetch := startMemoryPrefetch(ctx, prefetchMode, opts.SnapshotManifestKey, root.stream, len(memLayers)-1, logf)
 	// Close is a lifetime boundary for fetch.Stream. Register this after every
 	// memory-layer Close defer so cancellation and join always run first.
@@ -733,6 +815,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	// by PostSpawn over the reverse channel), and a settle protocol of
 	// waitAPI → /vm.resume → restore{epoch} → local restore normalization.
 	return sandbox.ServeAndWait(sandbox.VMParams{
+		Executor: opts.Executor, SentryImages: images,
 		BaseDir:     sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID),
 		RunID:       opts.RunID,
 		DiskStorage: opts.storage, DiskCache: cowCache, DiskCurrentRun: opts.CurrentRun, DiskPlan: opts.checkpointPlan,
@@ -755,7 +838,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		PingTimeout:        opts.HostCfg.PingDeadline(),
 		AppNotifyDeadline:  opts.HostCfg.AppNotifyDeadline(),
 
-		CapBytes:   int64(capBytes),
+		CapBytes:   int64(snapCap),
 		UffdSource: source,
 		Disks:      disks,
 
@@ -785,6 +868,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		NotifyReadiness: opts.NotifyReadiness,
 
 		BuildCmd: func(e sandbox.CmdEnv) (*exec.Cmd, func(), error) {
+			if sentry {
+				return nil, nil, errors.New("gvisor: unexpected CH command request")
+			}
 			// CH 51 `--restore source_url=file://<dir>` replaces
 			// --kernel/--vsock; --console/--serial are restored from the
 			// snapshot bundle (taken with `--console tty --serial off`),
@@ -817,14 +903,16 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		// non-nil return aborts the run (ServeAndWait kills CH); we
 		// don't hand back a sandbox whose guest agent is unreachable.
 		PostSpawn: func(pc sandbox.PostSpawnCtx) error {
-			if err := chapi.WaitReady(pc.Ctx, pc.CHSock, opts.HostCfg.APIReadyDeadline()); err != nil {
-				return fmt.Errorf("ch api not ready: %w", err)
-			}
-			if err := (chapi.Client{Sock: pc.CHSock, RespDeadline: opts.HostCfg.CHApiDeadline()}).ResumeContext(pc.Ctx); err != nil {
-				return fmt.Errorf("vm.resume: %w", err)
-			}
-			pc.Logf("VM resumed, vCPU running")
+			if !sentry {
+				if err := chapi.WaitReady(pc.Ctx, pc.CHSock, opts.HostCfg.APIReadyDeadline()); err != nil {
+					return fmt.Errorf("ch api not ready: %w", err)
+				}
+				if err := (chapi.Client{Sock: pc.CHSock, RespDeadline: opts.HostCfg.CHApiDeadline()}).ResumeContext(pc.Ctx); err != nil {
+					return fmt.Errorf("vm.resume: %w", err)
+				}
+				pc.Logf("VM resumed, vCPU running")
 
+			}
 			tRestore := time.Now()
 			// 0 = no forced timeout: DialRaw needs a finite value, so fall back
 			// to noForcedTimeout (effective-infinity; cancellation still flows
@@ -1218,8 +1306,13 @@ func openMemorySnapshotRef(ctx context.Context, raw string, opts Options) (fetch
 		}
 		return nil, errors.New("snapshot memory parent snapshot.cfg is not canonically encoded")
 	}
-	if actual := parsed.EffectiveExecutor(); actual != snapshot.ExecutorKVM {
-		return nil, errors.Join(fmt.Errorf("memory parent executor mismatch: requested=kvm snapshot=%s", actual), root.Close())
+	if _, err := executor.Restore(opts.Executor, parsed.EffectiveExecutor()); err != nil {
+		return nil, errors.Join(fmt.Errorf("memory parent: %w", err), root.Close())
+	}
+	if opts.Executor == executor.GVisor {
+		if err := validateSentryParent(ctx, root, opts.sentry); err != nil {
+			return nil, errors.Join(fmt.Errorf("gvisor memory parent: %w", err), root.Close())
+		}
 	}
 	return root.Memory, nil
 }
@@ -1692,6 +1785,12 @@ func preflightRestoreDiskGraph(ctx context.Context, cfg *config.SandboxConfig, o
 }
 
 func validateRestoreExt4Reader(ctx context.Context, reader diffstore.BlockReader) error {
+	if diskpolicy.Opaque(ctx) {
+		if reader == nil {
+			return errors.New("missing writable source")
+		}
+		return diffstore.ValidateWritableSize(reader.Size())
+	}
 	const magicOffset = int64(1024 + 0x38)
 	if err := ctx.Err(); err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 )
 
 // Filesystem preflight is a composition helper above the storage backends.
@@ -40,7 +41,8 @@ func ValidateExistingDiffExt4(ctx context.Context, path string, base BlockReader
 // ValidateDiffTemplateExt4 checks the ext4 magic in the effective template/base
 // view. It borrows both sources and never closes them. This filesystem preflight
 // is not full content-identity verification; TemplateVerifier runs separately as
-// part of successful materialization.
+// part of successful materialization. With an opaque disk policy the host
+// validates only the envelope geometry. Sentry performs the filesystem check.
 func ValidateDiffTemplateExt4(ctx context.Context, source sparse.Source, base BlockReader) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -56,6 +58,9 @@ func ValidateDiffTemplateExt4(ctx context.Context, source sparse.Source, base Bl
 	}
 	if base != nil && base.Size() > int64(source.Size()) {
 		return fmt.Errorf("diffstore: base size %d > diff size %d", base.Size(), source.Size())
+	}
+	if diskpolicy.Opaque(ctx) {
+		return ValidateWritableSize(int64(source.Size()))
 	}
 	var magic [2]byte
 	if _, err := readTemplateBase(ctx, source, base, magic[:], uint64(ext4MagicOffset)); err != nil {

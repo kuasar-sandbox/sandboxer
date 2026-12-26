@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -96,6 +97,9 @@ func PrepareDiffWithStorage(ctx context.Context, diffPath, templateURI string, b
 		ref, err := config.ParseDiffTemplate(templateURI)
 		if err != nil {
 			return diffstore.DiffInit{}, fmt.Errorf("diff_template: %w", err)
+		}
+		if diskpolicy.Opaque(ctx) && ref.Kind == config.DiffTemplateMkfs {
+			return diffstore.DiffInit{}, errors.New("gvisor: host mkfs is disabled; use a preformatted writable source")
 		}
 		return diffstore.DiffInit{Template: func() (diffstore.TemplateSource, error) {
 			if ref.Kind == config.DiffTemplateMkfs && base != nil {

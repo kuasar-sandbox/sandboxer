@@ -13,7 +13,9 @@ import (
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/internal/carrier"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/holder"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
@@ -86,13 +88,22 @@ func (g *memoryGraphOwner) pin(directory string) (bool, error) {
 	return pinned, nil
 }
 
+// memoryBinding validates the executor's logical domain independently of
+// application capacity. The ordered memory graph never loads an ancestor's
+// task state to reconstruct the current generation.
+func memoryBinding(configJSON []byte, size uint64) (gvisorstate.Identity, error) {
+	return gvisorstate.MemoryIdentity(configJSON, size)
+}
+
 type memoryOpenNode struct {
+	sentry                    gvisorstate.Identity
 	config                    *snapshot.Config
 	values, candidates, dirty sparse.Source
 	local                     bool
 }
 
 type memoryOpenFrame struct {
+	sentry          gvisorstate.Identity
 	descriptor      *memorycheckpoint.Descriptor
 	metadata        *snapshotfile.Metadata
 	config          *snapshot.Config
@@ -270,6 +281,20 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	if err != nil {
 		return nil, err
 	}
+	var binding gvisorstate.Identity
+	if cfg.EffectiveExecutor() == executor.GVisor {
+		data := metadata.ConfigJSON
+		if !execution {
+			data, err = snapshotfile.ReadExecutorConfig(ctx, stream)
+			if err != nil {
+				return nil, err
+			}
+		}
+		binding, err = memoryBinding(data, descriptor.Size)
+		if err != nil {
+			return nil, fmt.Errorf("memory checkpoint gvisor binding: %w", err)
+		}
+	}
 	if objectRecord != nil && objectRecord.Complete {
 		version, err := memorycheckpoint.ReadVersion(*objectRecord)
 		if err != nil {
@@ -287,7 +312,7 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 			resolved := *descriptor
 			resolved.Parents, resolved.WorkingSet = nil, false
 			metadata.LocalCheckpoint = &resolved
-			return &memoryOpenFrame{descriptor: &resolved, metadata: metadata, config: cfg, identity: filepath.Join(directory, descriptor.MemoryID), options: opts, top: view, candidates: view}, nil
+			return &memoryOpenFrame{sentry: binding, descriptor: &resolved, metadata: metadata, config: cfg, identity: filepath.Join(directory, descriptor.MemoryID), options: opts, top: view, candidates: view}, nil
 		}
 	}
 	openCarrier := func(ctx context.Context, raw string, objectCarrier bool) (fetch.Stream, error) {
@@ -394,7 +419,7 @@ func (s *ProcessStorage) newMemoryOpenFrame(ctx context.Context, stream fetch.St
 	if !execution {
 		dirty = nil
 	}
-	return &memoryOpenFrame{descriptor: descriptor, metadata: metadata, config: cfg,
+	return &memoryOpenFrame{sentry: binding, descriptor: descriptor, metadata: metadata, config: cfg,
 		identity: filepath.Join(directory, descriptor.MemoryID), options: opts, openFile: openFile,
 		top: topSource, candidates: candidates, topDirty: dirty, topEmpty: allHole}, nil
 }
@@ -423,11 +448,18 @@ func openOrdinaryMemoryNode(ctx context.Context, stream fetch.Stream, owners *me
 	if err != nil {
 		return nil, err
 	}
+	var binding gvisorstate.Identity
+	if cfg.EffectiveExecutor() == executor.GVisor {
+		binding, err = memoryBinding(root.ConfigJSON, root.Memory.Size())
+		if err != nil {
+			return nil, err
+		}
+	}
 	candidates, err := snapshot.DirtyMemory(root.Memory, root.MemoryDirty)
 	if err != nil {
 		return nil, err
 	}
-	return &memoryOpenNode{config: cfg, values: root.Memory, candidates: candidates, dirty: candidates}, nil
+	return &memoryOpenNode{sentry: binding, config: cfg, values: root.Memory, candidates: candidates, dirty: candidates}, nil
 }
 
 func (f *memoryOpenFrame) compose(ctx context.Context) (*memoryOpenNode, *snapshotfile.LocalCheckpointView, error) {
@@ -436,6 +468,9 @@ func (f *memoryOpenFrame) compose(ctx context.Context) (*memoryOpenNode, *snapsh
 	for i, parent := range f.parents {
 		if f.config.EffectiveExecutor() != parent.config.EffectiveExecutor() {
 			return nil, nil, fmt.Errorf("memory checkpoint parent[%d] executor mismatch: child=%s parent=%s", i, f.config.EffectiveExecutor(), parent.config.EffectiveExecutor())
+		}
+		if f.config.EffectiveExecutor() == executor.GVisor && (f.sentry.Build == "" || parent.sentry != f.sentry) {
+			return nil, nil, fmt.Errorf("memory checkpoint parent[%d] gvisor identity mismatch", i)
 		}
 		if parent.values.Size() != f.descriptor.Size {
 			return nil, nil, errors.New("memory checkpoint parent size mismatch")
@@ -495,5 +530,5 @@ func (f *memoryOpenFrame) compose(ctx context.Context) (*memoryOpenNode, *snapsh
 	view := &snapshotfile.LocalCheckpointView{Descriptor: *f.descriptor,
 		Top: f.top, TopDirty: f.topDirty, Dirty: dirty,
 		History: history, HistoryFull: historyFull}
-	return &memoryOpenNode{config: f.config, values: values, candidates: candidates, dirty: dirty, local: true}, view, nil
+	return &memoryOpenNode{sentry: f.sentry, config: f.config, values: values, candidates: candidates, dirty: dirty, local: true}, view, nil
 }

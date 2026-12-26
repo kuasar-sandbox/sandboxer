@@ -9,6 +9,8 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -19,6 +21,10 @@ import (
 // Launch contributes access and provenance only; cfg remains authoritative for
 // the effective runtime configuration and root/data-disk layout.
 type DeriveRuntimeOptions struct {
+	// Executor selects the disk inspection policy and binds the result.
+	// Empty requires KVM. For portable inputs use the concrete value
+	// returned by OpenRunSourceForExecutor.
+	Executor         string
 	HolderExecutable string
 	Launch           LaunchSpec
 	// EnableCheckpoint selects the same versioned writer policy as RuntimeSpec.
@@ -68,6 +74,13 @@ func DeriveRuntimeSpecWithOptions(ctx context.Context, cfg *config.SandboxConfig
 	}
 	if err := ctx.Err(); err != nil {
 		return RuntimeSpec{}, err
+	}
+	selected, err := executor.Cold(opts.Executor)
+	if err != nil {
+		return RuntimeSpec{}, err
+	}
+	if selected == executor.GVisor {
+		ctx = diskpolicy.WithOpaque(ctx)
 	}
 	clone, err := cloneSDKConfig(cfg)
 	if err != nil {
@@ -131,6 +144,7 @@ func DeriveRuntimeSpecWithOptions(ctx context.Context, cfg *config.SandboxConfig
 	if err != nil {
 		return RuntimeSpec{}, err
 	}
+	shape.Executor = selected
 	shape.preparedHost = preparedHost
 	return shape, nil
 }
@@ -229,11 +243,26 @@ func deriveCheckpointTargets(cfg *config.SandboxConfig, opts *DeriveRuntimeOptio
 	return nil
 }
 
+// The opaque bridge takes exactly one lower and one writable generation.
+// Reject unsupported shapes before any disk source is opened.
+func checkOpaqueShape(ctx context.Context, cfg *config.SandboxConfig) error {
+	if !diskpolicy.Opaque(ctx) {
+		return nil
+	}
+	if cfg.Boot.Root.Overlay == nil || cfg.Boot.Root.Base == "" || len(cfg.Boot.Disks) != 0 {
+		return errors.New("gvisor: one overlay root with an external image and no additional disks is required")
+	}
+	return nil
+}
+
 // deriveBoundRuntimeSpec consumes an already-bound configuration. Run has
 // already bound/materialized its source and selected checkpoint writers, so it
 // calls this core directly with explicit paths and no additional source pins.
 // Callers supply a config clone when the returned spec must not alias cfg.
 func deriveBoundRuntimeSpec(ctx context.Context, cfg *config.SandboxConfig, opts DeriveRuntimeOptions, checkpointSizes []int64) (RuntimeSpec, error) {
+	if err := checkOpaqueShape(ctx, cfg); err != nil {
+		return RuntimeSpec{}, err
+	}
 	var err error
 	opts, err = normalizeDeriveRuntimeOptions(opts)
 	if err != nil {

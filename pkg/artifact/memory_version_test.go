@@ -14,6 +14,7 @@ import (
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	manifestcrypto "github.com/kuasar-sandbox/accelerator/pkg/manifest/crypto"
+	"github.com/kuasar-sandbox/accelerator/pkg/manifest/fetch"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
@@ -27,6 +28,8 @@ import (
 )
 
 type versionFixture struct {
+	executor              string
+	sentryBuild           string
 	publicationSandboxRef string
 	descriptorSize        uint64
 	pauseSave             func(*testing.T, holder.Task)
@@ -54,7 +57,18 @@ func newVersionFixture(t *testing.T) *versionFixture {
 
 func (f *versionFixture) capture(t *testing.T, id, parent string, data string, materialized, dirty, released byte) (string, holder.Record) {
 	t.Helper()
-	return f.captureMap(t, id, parent, data, &memory.CaptureView{Size: 4 * 4096, Materialized: []byte{materialized}, Dirty: []byte{dirty}, Released: []byte{released}})
+	size := uint64(4 * 4096)
+	if f.executor == snapshot.ExecutorGVisor {
+		// Sentry MemoryFiles use a 1 GiB domain. Only the first four pages
+		// have data, leaving the rest of the sealed memfd sparse.
+		size = 1 << 30
+	}
+	bitmap := func(bits byte) []byte {
+		b := make([]byte, (size/4096+7)/8)
+		b[0] = bits
+		return b
+	}
+	return f.captureMap(t, id, parent, data, &memory.CaptureView{Size: size, Materialized: bitmap(materialized), Dirty: bitmap(dirty), Released: bitmap(released)})
 }
 func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits *memory.CaptureView) (string, holder.Record) {
 	t.Helper()
@@ -102,12 +116,20 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if f.publicationSandboxRef != "" {
 		e = f.publicationSandboxRef
 	}
-	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, SandboxRef: e})
+	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, Executor: f.executor, SandboxRef: e})
 	if err != nil {
 		t.Fatal(err)
 	}
 	descriptor := memorycheckpoint.Descriptor{Version: 2, MemoryID: d.MemoryID}
-	source, err := snapshotfile.BuildLocalSource([]byte("{}"), []byte("{}"), cfg, descriptor)
+	configJSON := []byte("{}")
+	if f.executor == snapshot.ExecutorGVisor {
+		build := f.sentryBuild
+		if build == "" {
+			build = "test"
+		}
+		configJSON = []byte(fmt.Sprintf(`{"abi":"kuasar-sentry-v1","arch":"amd64","memory_file_bytes":%d,"build":%q,"control_id":"1234567890abcdef1234567890abcdef","cpus":2,"capacity_bytes":536870912,"budget":268435456}`, bits.Size, build))
+	}
+	source, err := snapshotfile.BuildLocalSource(configJSON, []byte("{}"), cfg, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +138,7 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 			t.Fatal("descriptor exceeds requested size")
 		}
 		state := append([]byte("{}"), bytes.Repeat([]byte(" "), int(f.descriptorSize-source.Size()))...)
-		source, err = snapshotfile.BuildLocalSource([]byte("{}"), state, cfg, descriptor)
+		source, err = snapshotfile.BuildLocalSource(configJSON, state, cfg, descriptor)
 		if err != nil || source.Size() != f.descriptorSize {
 			t.Fatalf("padding local snapshot: %v", err)
 		}
@@ -125,7 +147,11 @@ func (f *versionFixture) captureMap(t *testing.T, id, parent, data string, bits 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = memorycheckpoint.CommitVersionedManagedObject(f.directory, owner, d, fd, ref, e, "", "", nil, f.captureIdentity); err != nil {
+	boundRef := ref
+	if f.executor == snapshot.ExecutorGVisor {
+		boundRef += "@runtime:runtime.bundle:digest:" + strings.Repeat("b", 64)
+	}
+	if err = memorycheckpoint.CommitVersionedManagedObject(f.directory, owner, d, fd, boundRef, e, "", "", nil, f.captureIdentity); err != nil {
 		t.Fatal(err)
 	}
 	task, err := f.storage.HolderMemoryTask(f.directory, owner, d.MemoryID, "local", fd)
@@ -252,6 +278,109 @@ func TestCopyMemoryPagesStopsOnReadError(t *testing.T) {
 	}
 	if got := store.Stats().DataWritten; got != 0 {
 		t.Fatalf("wrote %d bytes from an incomplete batch", got)
+	}
+}
+
+func TestMemoryVersionExecutor(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent, child string
+	}{
+		{"gvisor", snapshot.ExecutorGVisor, snapshot.ExecutorGVisor},
+		{"legacy-to-kvm", "", snapshot.ExecutorKVM},
+		{"kvm-to-legacy", snapshot.ExecutorKVM, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVersionFixture(t)
+			f.executor = tc.parent
+			c1, r1 := f.capture(t, "C1", "", "abcd", 0b1111, 0b1111, 0)
+			f.executor = tc.child
+			c2, r2 := f.capture(t, "C2", c1, "wxyz", 0b1001, 0b1001, 0b0100)
+			v1, err := memorycheckpoint.ReadVersion(r1)
+			if err != nil || v1 == nil {
+				t.Fatalf("parent version: %+v, %v", v1, err)
+			}
+			v2, err := memorycheckpoint.ReadVersion(r2)
+			if err != nil || v2 == nil || v1.DiffID != v2.DiffID || v2.Generation <= v1.Generation {
+				t.Fatalf("versions not continued: %+v, %+v, %v", v1, v2, err)
+			}
+			root := f.open(t, c2)
+			defer root.Close()
+			got := make([]byte, 4*diffstore.PageSize)
+			if _, err := root.Memory.ReadAt(t.Context(), got, 0); err != nil || !bytes.Equal(got, checkpointPageBytes("wb\x00z")) {
+				t.Fatalf("incorrect cumulative pages: %v", err)
+			}
+		})
+	}
+}
+
+func TestMemoryVersionExecutorRejectsMixedHistory(t *testing.T) {
+	for _, tc := range []struct{ name, parent, child, childBuild, want string }{
+		{"legacy-to-gvisor", "", snapshot.ExecutorGVisor, "", "executor mismatch"},
+		{"gvisor-to-kvm", snapshot.ExecutorGVisor, snapshot.ExecutorKVM, "", "executor mismatch"},
+		{"foreign-build", snapshot.ExecutorGVisor, snapshot.ExecutorGVisor, "other", "identity mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVersionFixture(t)
+			f.executor = tc.parent
+			c1, _ := f.capture(t, "C1", "", "abcd", 0b1111, 0b1111, 0)
+			f.executor = tc.child
+			f.sentryBuild = tc.childBuild
+			f.pauseSave = func(t *testing.T, task holder.Task) {
+				top, _, err := task.Prepare(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer top.Close()
+				_, local, err := task.Save(t.Context(), top, task.Record)
+				if local != nil {
+					local.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("mixed history save: %v", err)
+				}
+			}
+			_, r := f.capture(t, "C2", c1, "wxyz", 1, 1, 0)
+			if r.Complete || len(r.Versions) != 0 {
+				t.Fatal("mixed history advanced the version")
+			}
+		})
+	}
+}
+
+func TestMemoryVersionExecutorRequiresBoundSnapshot(t *testing.T) {
+	f := newVersionFixture(t)
+	ref, record := f.capture(t, "C1", "", "abcd", 0b1111, 0b1111, 0)
+	object, _, err := memorycheckpoint.ReadObject(f.directory, record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(ctx context.Context, raw string) (fetch.Stream, error) {
+		if raw != ref {
+			t.Fatal("unexpected snapshot reference")
+		}
+		r, err := manifest.ParseRef(raw)
+		if err != nil {
+			return nil, err
+		}
+		path, err := manifest.RefLocations(nil).ResolveFile(r, f.directory)
+		if err != nil {
+			return nil, err
+		}
+		return f.storage.OpenFile(ctx, path, r)
+	}
+	other := "manifest://" + strings.Repeat("b", 64)
+	for name, corrupt := range map[string]func(*memorycheckpoint.FrozenObject){
+		"memory":   func(o *memorycheckpoint.FrozenObject) { o.Descriptor.MemoryID = "other" },
+		"sandbox":  func(o *memorycheckpoint.FrozenObject) { o.SandboxRef = other },
+		"baseline": func(o *memorycheckpoint.FrozenObject) { o.Baseline = []string{other} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			wrong := object
+			corrupt(&wrong)
+			if _, err := versionFrame(t.Context(), wrong, nil, open); !errors.Is(err, holder.ErrConflict) {
+				t.Fatalf("wrong binding: %v", err)
+			}
+		})
 	}
 }
 
