@@ -1374,7 +1374,12 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		_ = cmd.Process.Kill()
 	}
 	chPid := cmd.Process.Pid
-	logf("executor started pid=%d", chPid)
+	// The launch-recovery and usage harnesses consume the CH process markers.
+	executorName := "CH"
+	if sentry != nil {
+		executorName = "gvisor"
+	}
+	logf("%s started pid=%d", executorName, chPid)
 	if usageSampler != nil {
 		usageSampler.Start(backendCtx, chPid)
 	}
@@ -1448,7 +1453,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		// cleanup latency must not keep the Guest shutdown escalation alive.
 		markCHExited()
 		chStdioCleanup()
-		logf("executor process reaped: %v", waitErr)
+		logf("%s process reaped: %v", executorName, waitErr)
 		if p.owner != nil {
 			p.owner.stopForExit()
 		}
@@ -1564,7 +1569,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			return -1, fmt.Errorf("CH wait: %w", waitErr)
 		}
 	}
-	logf("executor exited code=%d", exit)
+	logf("%s exited code=%d", executorName, exit)
 
 	// Route stats through log.Default().Writer(): when stdio.Bridge ran
 	// in tty mode it CRLF-wrapped that writer (paired with makeRaw), so
