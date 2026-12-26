@@ -669,7 +669,8 @@ func (h *SnapshotHandler) captureState(ctx context.Context, q ctl.CaptureStateQu
 		}
 		supported := checkpointMemoryRetentionSupported(RunOptions{EnableCheckpoint: h.EnableCheckpoint, runtime: h.runtime})
 		state.RetentionSupported = &supported
-		diskSupported := h.EnableCheckpoint && h.runtime != nil && (h.runtime.checkpointDirectoryOwner() != nil || h.runtime.spec.checkpointPlan.Following() != nil)
+		diskSupported := h.sentry == nil && h.EnableCheckpoint && h.runtime != nil &&
+			(h.runtime.checkpointDirectoryOwner() != nil || h.runtime.spec.checkpointPlan.Following() != nil)
 		state.DiskRetentionSupported = &diskSupported
 		return state, nil
 	}

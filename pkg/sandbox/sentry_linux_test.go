@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 )
 
 func TestSentryRuntimePreflight(t *testing.T) {
@@ -59,5 +61,39 @@ func TestSentryRequiresProjectBuild(t *testing.T) {
 		} else if err == nil {
 			t.Errorf("accepted %q", build)
 		}
+	}
+}
+
+func TestSentryCaptureCapabilities(t *testing.T) {
+	owner, err := diffstore.LockDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	h := &SnapshotHandler{
+		SandboxID:        "sid",
+		EnableCheckpoint: true,
+		runtime:          &Runtime{checkpointOwner: owner},
+	}
+	query := ctl.CaptureStateQuery{SandboxID: h.SandboxID, ForCapture: true}
+	check := func(executor string, wantDisk bool) {
+		t.Helper()
+		state, err := h.captureState(t.Context(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.RetentionSupported == nil || !*state.RetentionSupported {
+			t.Errorf("%s: expected memory checkpoint support", executor)
+		}
+		if state.DiskRetentionSupported == nil || *state.DiskRetentionSupported != wantDisk {
+			t.Errorf("%s: expected disk-only checkpoint support=%t", executor, wantDisk)
+		}
+	}
+	check("kvm", true)
+	h.sentry = &sentryProcess{}
+	check("gvisor", false)
+	req := ctl.Request{Type: ctl.TypeCheckpointExportRequest, CheckpointID: "disk"}
+	if _, err := h.handleExportContext(t.Context(), req, "", nil); err == nil || !strings.Contains(err.Error(), "gvisor: export is unavailable") {
+		t.Fatalf("expected gvisor to reject disk-only checkpoint, got %v", err)
 	}
 }
