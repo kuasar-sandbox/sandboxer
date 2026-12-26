@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
@@ -109,5 +110,14 @@ func TestMemoryCheckpointLongFileHistoryHasNoCheckpointCountLimit(t *testing.T) 
 	root = openLocalFixture(t, fixture)
 	if err := root.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMemoryCheckpointRejectsMixedExecutorHistory(t *testing.T) {
+	for _, pair := range [][2]string{{"gvisor", ""}, {"kvm", "gvisor"}, {"", "gvisor"}} {
+		frame := memoryOpenFrame{config: &snapshot.Config{Executor: pair[0]}, parents: []*memoryOpenNode{{config: &snapshot.Config{Executor: pair[1]}}}}
+		if _, _, err := frame.compose(context.Background()); err == nil || !strings.Contains(err.Error(), "executor mismatch") {
+			t.Fatalf("mixed chain %q: %v", pair, err)
+		}
 	}
 }

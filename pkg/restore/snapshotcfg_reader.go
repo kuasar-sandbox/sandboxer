@@ -19,10 +19,11 @@ import (
 // SnapshotCfg is a process-local compatibility projection for the current
 // orchestrator task-preparation API. It is never decoded from or encoded into
 // snapshot.cfg: the on-disk V1 schema remains snapshot.Config and contains
-// only sandbox_ref plus memory from_refs. Read derives every disk, resource,
+// only the executor binding, sandbox_ref and memory from_refs. Read derives every disk, resource,
 // launch and metadata field below from the referenced Sandbox E.
 type SnapshotCfg struct {
 	Version    int    `yaml:"version"`
+	Executor   string `yaml:"executor,omitempty"`
 	SandboxRef string `yaml:"sandbox_ref"`
 	Resources  struct {
 		Capacity struct {
@@ -278,6 +279,7 @@ func projectSnapshotCfg(memoryCfg *snapshot.Config, portable *config.PortableSan
 	}
 	projected := &SnapshotCfg{
 		Version:    memoryCfg.Version,
+		Executor:   memoryCfg.Executor,
 		SandboxRef: memoryCfg.SandboxRef,
 		Metadata:   cloneSnapshotMetadata(portable.Metadata),
 		FromRefs:   append([]string(nil), memoryCfg.FromRefs...),

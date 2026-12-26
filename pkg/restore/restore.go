@@ -287,6 +287,9 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if string(canonicalSnapshotConfig) != string(snapshotRoot.SnapshotConfig) {
 		return -1, errors.New("snapshot.cfg is not canonically encoded")
 	}
+	if actual := memoryConfig.EffectiveExecutor(); actual != snapshot.ExecutorKVM {
+		return -1, fmt.Errorf("executor mismatch: requested=kvm snapshot=%s", actual)
+	}
 	for i, raw := range memoryConfig.FromRefs {
 		memoryConfig.FromRefs[i], err = opts.storage.ScopeLiveRef(raw)
 		if err != nil {
@@ -1214,6 +1217,9 @@ func openMemorySnapshotRef(ctx context.Context, raw string, opts Options) (fetch
 			return nil, err
 		}
 		return nil, errors.New("snapshot memory parent snapshot.cfg is not canonically encoded")
+	}
+	if actual := parsed.EffectiveExecutor(); actual != snapshot.ExecutorKVM {
+		return nil, errors.Join(fmt.Errorf("memory parent executor mismatch: requested=kvm snapshot=%s", actual), root.Close())
 	}
 	return root.Memory, nil
 }

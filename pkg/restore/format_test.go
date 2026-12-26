@@ -367,3 +367,27 @@ func TestValidateRestoreSandboxIDRejectsPathComponents(t *testing.T) {
 		t.Fatalf("validateRestoreSandboxID(valid): %v", err)
 	}
 }
+
+func TestKVMRejectsGVisorBeforeOpeningSandbox(t *testing.T) {
+	cfg, err := snapshot.MarshalConfig(&snapshot.Config{Version: 1, Executor: "gvisor", SandboxRef: "file://unavailable.sandbox@digest:" + strings.Repeat("1", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := snapshotfile.BuildSource(sparse.Dense(bytes.NewReader(make([]byte, 4096)), 4096), []byte("{}"), []byte("{}"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_, path, err := snapshot.NewFileSink(t.TempDir(), "gvisor", nil, false, nil).AbsorbSnapshot(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(t.TempDir(), "run")
+	_, err = Run(ctx, Options{SnapshotPath: path, HostCfg: &config.SandboxConfig{}, SandboxID: "incompatible", RuntimeRoot: runDir})
+	if err == nil || !strings.Contains(err.Error(), "executor mismatch: requested=kvm snapshot=gvisor") {
+		t.Fatalf("wrong preflight error: %v", err)
+	}
+	if _, err = os.Stat(runDir); !os.IsNotExist(err) {
+		t.Fatalf("restore allocated state: %v", err)
+	}
+}

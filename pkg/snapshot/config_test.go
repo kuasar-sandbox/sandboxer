@@ -52,3 +52,27 @@ func TestSnapshotConfigRejectsNonPortableAndDuplicateRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotExecutorWireIdentity(t *testing.T) {
+	for _, tc := range []struct{ field, raw, effective string }{
+		{"", "", "kvm"}, {"executor: kvm\n", "kvm", "kvm"}, {"executor: gvisor\n", "gvisor", "gvisor"},
+	} {
+		input := []byte("version: 1\n" + tc.field + "sandbox_ref: manifest://" + snapshotConfigTestKey + "\n")
+		cfg, err := ParseConfig(input)
+		if err != nil || cfg.Executor != tc.raw || cfg.EffectiveExecutor() != tc.effective {
+			t.Fatalf("parse %q: %#v, %v", input, cfg, err)
+		}
+		out, err := MarshalConfig(cfg)
+		if err != nil || !bytes.Equal(input, out) {
+			t.Fatalf("canonical %q: %q %v", input, out, err)
+		}
+	}
+	for _, field := range []string{"", "null", "~", `""`, "auto", "KVM", "true", "0", "[kvm]", "{}", "!unknown kvm", "gvisor\nexecutor: kvm", `" kvm"`} {
+		if _, err := ParseConfig([]byte("version: 1\nexecutor: " + field + "\nsandbox_ref: manifest://" + snapshotConfigTestKey + "\n")); err == nil {
+			t.Errorf("accepted executor %q", field)
+		}
+	}
+	if _, err := MarshalConfig(&Config{Version: 1, Executor: "auto", SandboxRef: "manifest://" + snapshotConfigTestKey}); err == nil {
+		t.Fatal("serialized auto")
+	}
+}
