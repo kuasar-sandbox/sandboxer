@@ -315,7 +315,6 @@ func runCmd(args []string) int {
 				return 1
 			}
 		}
-		fmt.Fprintf(diagnostics, "sandbox-ctl run: executor requested=%s selected=%s source=cold\n", *requested, selected)
 	}
 
 	// Load the sandbox + manifest config from --config / --manifest-config (files
@@ -438,6 +437,8 @@ func runCmd(args []string) int {
 		}
 	}
 
+	// Keep early input failures a single diagnostic on the selected log target.
+	fmt.Fprintf(diagnostics, "sandbox-ctl run: executor requested=%s selected=%s source=cold\n", *requested, selected)
 	exit, err := sandbox.Run(ctx, sandbox.RunOptions{
 		Executor:           selected,
 		EnableCheckpoint:   *enableCheckpoint,

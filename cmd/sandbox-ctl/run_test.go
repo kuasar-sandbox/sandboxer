@@ -187,3 +187,15 @@ func TestRunCmdRejectsUnknownExecutor(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCmdMissingConfigHasSingleDiagnostic(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	for _, selected := range []string{"kvm", "gvisor"} {
+		rc, stderr := captureStderr(t, func() int {
+			return runCmd([]string{"--config", missing, "--ch-binary", "unused", "--executor", selected})
+		})
+		if rc != 1 || !strings.Contains(stderr, missing) || strings.Count(stderr, "\n") != 1 {
+			t.Fatalf("executor=%s rc=%d stderr=%q", selected, rc, stderr)
+		}
+	}
+}
