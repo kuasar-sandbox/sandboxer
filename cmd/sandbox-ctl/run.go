@@ -69,6 +69,7 @@ func runCmd(args []string) int {
 
 	cgroupPath := fs.String("cgroup-path", "", "existing cgroup v2 target: absolute path or inherited fd=N; empty = no cgroup")
 	statsJSON := fs.String("stats-json", "", "if set, write per-backend + uffd stats as JSON to this path on shutdown")
+	networkFD := fs.Int("sentry-network-fd", -1, "wait for port activation over an inherited Unix stream socket before Sentry guest launch or restore")
 	readyFD := fs.Int("ready-fd", -1, "write control_ready and ready events to an inherited fd")
 
 	fromRef := fs.String("from", "", "Sandbox artifact reference — cold-start its portable workload and root payload")
@@ -187,12 +188,29 @@ func runCmd(args []string) int {
 			return 2
 		}
 	}
-	readyFDSet := false
+	readyFDSet, networkFDSet := false, false
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "sentry-network-fd" {
+			networkFDSet = true
+		}
 		if f.Name == "ready-fd" {
 			readyFDSet = true
 		}
 	})
+	var onNetworkReady func(context.Context) error
+	if networkFDSet {
+		if readyFDSet && *readyFD == *networkFD {
+			fmt.Fprintln(diagnostics, "sandbox-ctl run: --ready-fd and --sentry-network-fd must be distinct")
+			return 2
+		}
+		port, err := newSentryPort(*networkFD)
+		if err != nil {
+			fmt.Fprintf(diagnostics, "sandbox-ctl run: --sentry-network-fd: %v\n", err)
+			return 2
+		}
+		defer port.Close()
+		onNetworkReady = port.activate
+	}
 	var readyWriter *readiness.Writer
 	if readyFDSet {
 		var err error
@@ -406,7 +424,7 @@ func runCmd(args []string) int {
 	if restoreR != "" {
 		return runRestore(ctx, cfg, presence, manifestCfg, restoreR,
 			*sandboxID, *pathID, chBin, rd, br, *statsJSON, stdioMode, *pingFatal, *statsInterval, forwards, refLocations,
-			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{Executor: *requested, Checkpoint: *enableCheckpoint, Mode: *checkpointMode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
+			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{NetworkReady: onNetworkReady, Executor: *requested, Checkpoint: *enableCheckpoint, Mode: *checkpointMode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
 	}
 
 	var sourceLaunch sandbox.LaunchSpec
@@ -468,6 +486,8 @@ func runCmd(args []string) int {
 		PingFatalThreshold: *pingFatal,
 		Forwards:           forwards,
 		NotifyReadiness:    notifyReadiness,
+
+		OnSentryNetworkReady: onNetworkReady,
 	})
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)
@@ -477,12 +497,13 @@ func runCmd(args []string) int {
 }
 
 type runRetentionOptions struct {
-	Executor   string
-	RunID      string
-	Checkpoint bool
-	Mode       string
-	CurrentRun *artifact.CurrentRun
-	Storage    *artifact.ProcessStorage
+	NetworkReady func(context.Context) error
+	Executor     string
+	RunID        string
+	Checkpoint   bool
+	Mode         string
+	CurrentRun   *artifact.CurrentRun
+	Storage      *artifact.ProcessStorage
 }
 
 // runRestore parses the snapshot reference and waits on the SDK restore owner.
@@ -568,6 +589,8 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 		PingFatalThreshold:  pingFatal,
 		Forwards:            forwards,
 		NotifyReadiness:     notifyReadiness,
+
+		OnSentryNetworkReady: retention.NetworkReady,
 	})
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)

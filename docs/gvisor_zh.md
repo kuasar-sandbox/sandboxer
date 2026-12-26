@@ -17,8 +17,8 @@ Go SDK 的 `Executor` 零值沿用 KVM。从 E 冷启动时先用 `sandbox.OpenR
 可在单独的构建机上准备以下组件。聚合发行包未必包含实验组件。可执行文件树和 Runtime Bundle 由运维人员管理，禁止工作负载写入。
 
 1. 在本仓执行 `make sandbox-ctl`。gVisor 路径不需要 CH。
-2. 在包含 [Sentry 入口的 guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/170) 执行 `make sandbox-init sandbox-runtime`，生成 EROFS 格式的 `sandbox-runtime.bundle`。由宿主配置明确指定 `boot.runtime`。恢复时保持绝对路径和内容一致。
-3. 在[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/ad2f4c5204997a30d64027d90431bc44a6bf81c0/experimental/kuasar) 检出 `ad2f4c5204997a30d64027d90431bc44a6bf81c0`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
+2. 在包含 [Sentry 入口的 guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/171) 执行 `make sandbox-init sandbox-runtime`，生成 EROFS 格式的 `sandbox-runtime.bundle`。由宿主配置明确指定 `boot.runtime`。恢复时保持绝对路径和内容一致。
+3. 在[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e/experimental/kuasar) 检出 `ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
 
 ```bash
 export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
@@ -55,10 +55,33 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
   --sandbox-id demo --enable-checkpoint
 ```
 
+## 可选以太网与端口管理
+
+[Sandboxer RFC #612](https://github.com/kuasar-sandbox/sandboxer/issues/612) 支持在回环接口之外接入一张静态 IPv4 网卡。先升级 [Connector #156](https://github.com/kuasar-sandbox/connector/pull/156) 对应的 TAPFD provider，再部署配套的 runsc、guest-runtime 和 Sandboxer。旧 provider 无法确认裸以太网帧格式，启动会被拒绝。KVM 沿用 virtio 帧头。
+
+```yaml
+network:
+  tapfd:
+    exec: ["connector-ctl", "vswitch", "open-port", "sw0", "--port=3"]
+  interface: eth0
+  mac: "02:00:00:00:00:01"
+  ip: "10.7.0.2/24"
+  nexthop: "10.7.0.1"
+  mtu: 1400
+```
+
+端口号按实际分配填写。也可以使用 `tapfd.socket` 配合 `tapfd.request: "VSWITCH=sw0 PORT=3"`，或将 `tapfd` 换成 `tap: tap0`，接入已创建并启用的单队列 TAP，此时必须配置 MAC。帧格式由执行器选择。MTU 取值 576～9000，需预留封装开销。端口所有者在 OPEN 前配置最终来宾 IP。provider 返回的 MAC 和 IP 必须与配置相符，省略 MAC 时由 provider 提供。DNS 继续通过文件注入。Sentry 管理网卡，sandbox-init 处理主机名。仅需回环时省略网络配置。已有 E 的网络拓扑必须匹配。此模式不支持 virtio 带宽和 PPS 限制。
+
+SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提供三层配置。恢复时重新提供宿主绑定，保持来宾 MAC、IPv4 地址及前缀、下一跳和 MTU 一致。监听和本地通信状态保留，已建立的外部 TCP 连接需要应用重连。提交前中止保留原队列和已有连接。提交后等源实例完成退役再归还端口。
+
+初始端口处于 AdminDown 时，使用 `RuntimeSpec.OnSentryNetworkReady` 和 `RestoreSpec.OnSentryNetworkReady`。回调发生在 Sentry 网络就绪后、来宾 Init 或恢复钩子前。回调需要响应取消、限制等待时间，核验当代归属并等到 SetPortUp 成功后再返回。CLI 可通过 `--sentry-network-fd N` 传入专用 Unix 流式 socketpair 的一端（N ≥ 3）。在另一端收到 `network_ready\n`，确认端口启用成功后于 30 秒内回复 `ok\n`。断开、拒绝或超时均终止目标启动。已可用的绑定可以省略握手。单独控制管理侧访问，等独立的 `--ready-fd` 输出 `ready` 再发布地址。
+
+目标启动失败时先等目标清理。若启用回执丢失，先查询端口并核实代际归属，再由资源所有者 Detach。原快照可以重试。启用后仍可能启动失败，应用钩子应支持幂等重试。
+
 ## 兼容范围和运行限制
 
 - 只支持一张 overlay 根盘。将未压缩的平铺 EROFS 底图与受支持的预格式化无日志 ext4 可写层封装为 Kuasar 制品。拒绝将裸 EROFS 直接当作 E，以及宿主侧 `mkfs://` 模板。宿主通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS，独立解析和组装应用文件系统。底图只读映射页可回收，可写层由 DiffStore 接管。块通道收到的请求按盘计入 I/O 预算。
-- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。只提供回环网络，暂不支持外部挂载、额外磁盘、Workspace、转发和 discard。
+- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持外部挂载、额外磁盘、Workspace、转发和 discard。
 - 使用静态资源。省略 `resources.startup.memory` 或设为容量。压力控制器调节 `memory.high`，`memory.max` 固定为容量加运行时开销。降低目标值不保证 RSS 立即下降。分别检查 `memory.current`、内存事件与前代 Holder 占用。该路径不使用 virtio balloon 或节点控制器。
 - 使用本地 `checkpoint create --snapshot=true`。磁盘和 memfd 共用提交决议，恢复时通过私有字节源读取状态和内存页。暂不支持源实例续跑、纯盘捕获、普通 snapshot/export、Live 和远端恢复。新实例改回 KVM 后仍应保留兼容的恢复环境。
 
@@ -69,3 +92,5 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
 ```bash
 BIN=/opt/kuasar/bin SYSTEMD=runtime bash test/gvisor/checkpoint.sh lower.raw upper.raw
 ```
+
+具备网络命名空间权限并安装 iproute2、nsenter 后，可设置 `GVISOR_TEST_NETWORK=1`。两次恢复都验证更换 TAP、拒绝错误 MTU、保留 TCP 监听和依赖 UDP 的恢复钩子。

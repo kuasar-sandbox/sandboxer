@@ -1,14 +1,20 @@
 package sandbox
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 )
 
 func TestSentryRuntimePreflight(t *testing.T) {
@@ -95,5 +101,50 @@ func TestSentryCaptureCapabilities(t *testing.T) {
 	req := ctl.Request{Type: ctl.TypeCheckpointExportRequest, CheckpointID: "disk"}
 	if _, err := h.handleExportContext(t.Context(), req, "", nil); err == nil || !strings.Contains(err.Error(), "gvisor: export is unavailable") {
 		t.Fatalf("expected gvisor to reject disk-only checkpoint, got %v", err)
+	}
+}
+
+func TestSentryQueueArguments(t *testing.T) {
+	p := VMParams{NetMAC: "02:00:00:00:00:01", SnapCfg: &config.SandboxConfig{Network: config.NetworkConfig{IP: "192.0.2.2/24", Nexthop: "192.0.2.1", MTU: 1400}}}
+	cmd := &exec.Cmd{Args: []string{"runsc", "run", "id"}}
+	attachSentryQueue(cmd, p)
+	if !slices.Equal(cmd.Args, []string{"runsc", "run", "--kuasar-tap-fd=3", "--kuasar-net=" + p.NetMAC, "id"}) {
+		t.Fatal(cmd.Args)
+	}
+	p.SentryImages = &gvisorstate.Images{}
+	cmd = &exec.Cmd{Args: []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "id"}, ExtraFiles: make([]*os.File, 3)}
+	attachSentryQueue(cmd, p)
+	if !slices.Equal(cmd.Args, []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "--kuasar-tap-fd=6", "--kuasar-net=192.0.2.2/24," + p.NetMAC + ",192.0.2.1,1400", "id"}) {
+		t.Fatal(cmd.Args)
+	}
+}
+
+func TestSentryRejectsActivationWithoutNIC(t *testing.T) {
+	spec := RuntimeSpec{Executor: executor.GVisor, OnSentryNetworkReady: func(context.Context) error { t.Fatal("activated without a NIC"); return nil }}
+	if _, err := StartRuntime(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "activation requires") {
+		t.Fatalf("missing NIC: %v", err)
+	}
+}
+
+func TestSentryRetiresAfterProducerReleaseError(t *testing.T) {
+	releaseErr := errors.New("producer close failed")
+	done := make(chan struct{})
+	close(done)
+	sentry := &sentryProcess{binary: "/bin/false", dir: t.TempDir()}
+	save := &checkpointMemorySave{group: &frozenCheckpointGroup{releaseErr: releaseErr}, ownershipDone: done,
+		sentry: sentry, sentryCapture: &gvisorstate.Capture{}}
+	r := &Runtime{state: runtimeRunning, memorySave: save, exitDone: done}
+	process := &channelSignaler{sent: make(chan os.Signal, 1)}
+	released := 0
+	retire := frozenRetirement(r, process, nil, func() { released++ }, done, discardLogf)
+	// A lost decision and failed delete must still fall back to killing the
+	// process, reaping it, releasing the mutation gate and reporting all errors.
+	for range 2 {
+		if err := retire(); !errors.Is(err, releaseErr) || sentry.deleteErr == nil || !errors.Is(err, sentry.deleteErr) {
+			t.Fatalf("retirement error: %v", err)
+		}
+	}
+	if released != 1 || len(process.sent) != 1 || <-process.sent != os.Kill {
+		t.Fatalf("release=%d, expected exactly one kill", released)
 	}
 }

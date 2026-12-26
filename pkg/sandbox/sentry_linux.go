@@ -22,6 +22,7 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorblock"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/sentrynet"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -39,8 +40,14 @@ func ValidateSentryLaunch(c *config.SandboxConfig, forwards []ForwardSpec) error
 	if c.Boot.Cmdline != "" {
 		return errors.New("gvisor does not support boot.cmdline")
 	}
-	if c.Network != (config.NetworkConfig{}) || len(forwards) > 0 {
-		return errors.New("gvisor supports loopback only")
+	if len(forwards) > 0 {
+		return errors.New("gvisor does not support port forwarding")
+	}
+	if err := sentrynet.ValidateDevice(c.Network, c.Resources.Network); err != nil {
+		return err
+	}
+	if err := sentrynet.ValidateLaunch(c.Network, ""); err != nil {
+		return err
 	}
 	if len(c.Mounts) != 0 {
 		return errors.New("gvisor does not support external mounts")
@@ -75,8 +82,11 @@ func validateSentryRuntime(s RuntimeSpec) error {
 			return errors.New("gvisor requires resources.startup.memory equal to capacity or omitted")
 		}
 	}
-	if s.Network != (NetworkDeviceSpec{}) || s.Resources.Control.Controller != "" || len(s.LiveFrom) != 0 || len(s.LiveFiles) != 0 || len(s.LiveRefs) != 0 || s.CurrentRun != nil {
-		return errors.New("gvisor requires loopback, static resources and local sources")
+	if err := sentrynet.ValidateDevice(s.config().Network, s.Resources.Network); err != nil {
+		return err
+	}
+	if s.Resources.Control.Controller != "" || len(s.LiveFrom) != 0 || len(s.LiveFiles) != 0 || len(s.LiveRefs) != 0 || s.CurrentRun != nil {
+		return errors.New("gvisor requires static resources and local sources")
 	}
 	return nil
 }
@@ -212,11 +222,22 @@ func (s *sentryProcess) configure(p VMParams) error {
 func (s *sentryProcess) socket() string { return filepath.Join(s.root, "runsc-"+s.id+".sock") }
 
 func (s *sentryProcess) command(ctx context.Context, args ...string) *exec.Cmd {
-	prefix := []string{"--root=" + s.root, "--platform=systrap", "--network=none", "--ignore-cgroups", "--in-sandbox-cgroup=v2", "--overlay2=none", "--directfs=false"}
+	prefix := []string{"--root=" + s.root, "--platform=systrap", "--network=none", "--allow-live-tcp-migration=false", "--allow-connected-on-save=false", "--ignore-cgroups", "--in-sandbox-cgroup=v2", "--overlay2=none", "--directfs=false"}
 	cmd := exec.CommandContext(ctx, s.binary, append(prefix, args...)...)
 	cmd.Dir = s.dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
+}
+
+// attachSentryQueue is called once when starting runsc. For a cold runtime
+// only the MAC is known. Restore must rebuild the entire NIC before sockets.
+func attachSentryQueue(cmd *exec.Cmd, p VMParams) {
+	identity := p.NetMAC
+	if p.SentryImages != nil {
+		identity = sentrynet.Identity(p.SnapCfg.Network, p.NetMAC)
+	}
+	last := len(cmd.Args) - 1
+	cmd.Args = append(cmd.Args[:last], fmt.Sprintf("--kuasar-tap-fd=%d", 3+len(cmd.ExtraFiles)), "--kuasar-net="+identity, cmd.Args[last])
 }
 
 func (s *sentryProcess) run(ctx context.Context, files []*os.File, args ...string) error {

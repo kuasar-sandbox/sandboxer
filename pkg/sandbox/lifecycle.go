@@ -115,6 +115,11 @@ type RunOptions struct {
 	// NotifyReadiness receives the one-shot startup milestones for this run.
 	// nil preserves the historical behavior exactly.
 	NotifyReadiness ReadinessNotify
+	// OnSentryNetworkReady runs once for an external Sentry NIC after netstack
+	// is configured, before guest launch/restore. The port owner can enable the
+	// current attachment here. Return an error to abort and clean up the target.
+	// The caller still owns port reconciliation, release and publication.
+	OnSentryNetworkReady func(context.Context) error
 }
 
 // RunSourceBinding is the non-serializable provenance needed to resolve the
@@ -413,6 +418,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 	shape.StatsJSONPath = opts.StatsJSONPath
 	shape.StatsInterval = opts.StatsInterval
 	shape.NotifyReadiness = opts.NotifyReadiness
+	shape.OnSentryNetworkReady = opts.OnSentryNetworkReady
 	// A standalone command without a managed readiness consumer can finish
 	// successfully before the app_started notification has been confirmed.
 	// Keep the public Start/Launch contract and managed runs unchanged.

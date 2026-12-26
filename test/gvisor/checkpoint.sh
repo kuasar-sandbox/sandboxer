@@ -10,6 +10,8 @@
 # with upperdir. Both are read-only inputs. The runtime needs its normal
 # cgroup v2, FUSE and userfaultfd permissions. Set SYSTEMD=runtime to use
 # a root fixture prepared for systemd, or PREPARE_ONLY=1 to just pack E.
+# Set GVISOR_TEST_NETWORK=1 to also exercise a replacement Ethernet TAP
+# on each restore. Requires iproute2 and privileges for a private network namespace.
 set -euo pipefail
 umask 077
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "requires Linux amd64" >&2; exit 2; }
@@ -35,6 +37,9 @@ echo "gvisor test directory: $WORK"
 mkdir "$WORK/base" "$WORK/run"
 CTL="$BIN/sandbox-ctl"
 RUN_PID=""
+NETNS=""
+PEER=""
+NETCMD=()
 SID="gv-$BASHPID"
 TARGET=(--sandbox-id "$SID" --path-id gv --run-root "$WORK/run")
 START=("${TARGET[@]}" --base-root "$WORK/base" --enable-checkpoint --config "$WORK/host.yaml" --tty=false)
@@ -45,6 +50,11 @@ cleanup() {
         kill -TERM "$RUN_PID" 2>/dev/null
         wait "$RUN_PID" 2>/dev/null
     fi
+    if [[ -n $PEER ]]; then
+        kill "$PEER" 2>/dev/null
+        wait "$PEER" 2>/dev/null
+    fi
+    if [[ -n $NETNS ]]; then ip netns del "$NETNS" || status=1; fi
     if ((status != 0)); then
         for log in "$WORK"/*.log; do
             [[ -s $log ]] && tail -n 60 "$log" >&2
@@ -79,13 +89,59 @@ if [[ ${PREPARE_ONLY:-0} == 1 ]]; then
     exit 0
 fi
 
+if [[ ${GVISOR_TEST_NETWORK:-0} == 1 ]]; then
+    ip netns add "${WORK##*/}"
+    NETNS=${WORK##*/}
+    NETCMD=(nsenter --net="/run/netns/$NETNS")
+    ip -n "$NETNS" link set lo up
+    "${NETCMD[@]}" python3 -I -u - >"$WORK/peer.log" 2>&1 <<'PY' &
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind(("0.0.0.0", 18081))
+    while True:
+        msg, peer = s.recvfrom(256)
+        assert peer[0] == "192.0.2.2"
+        print(msg.decode())
+        s.sendto(msg, peer)
+PY
+    PEER=$!
+fi
+
+replace_tap() {
+    local n=$1
+    if ((n)); then "${NETCMD[@]}" ip tuntap del dev "tap$((n-1))" mode tap; fi
+    "${NETCMD[@]}" ip tuntap add dev "tap$n" mode tap
+    ip -n "$NETNS" addr add 192.0.2.1/30 dev "tap$n"
+    ip -n "$NETNS" link set "tap$n" mtu 1400 up
+    python3 -I - "$WORK/host.yaml" "$n" <<'PY'
+from pathlib import Path
+import json, sys
+path, n = Path(sys.argv[1]), sys.argv[2]
+cfg = json.loads(path.read_text())
+cfg["network"] = dict(tap="tap"+n, ip="192.0.2.2/30", nexthop="192.0.2.1",
+                      mac="02:00:00:00:00:01", mtu=1400, hostname="ks-net-test")
+path.write_text(json.dumps(cfg))
+cfg["network"]["mtu"] = 1390
+path.with_name("bad-mtu.yaml").write_text(json.dumps(cfg))
+PY
+    if ((n)); then
+        local rc=0
+        timeout -k 3 25 "${NETCMD[@]}" "$CTL" run "${TARGET[@]}" --base-root "$WORK/base" \
+            --enable-checkpoint --config "$WORK/bad-mtu.yaml" --tty=false --restore "$SNAPSHOT" \
+            --run-id "bad-$n" >"$WORK/bad-$n.log" 2>&1 || rc=$?
+        [[ $rc -gt 0 && $rc -lt 124 ]]
+        grep -qi 'network identity mismatch' "$WORK/bad-$n.log"
+    fi
+}
+
 guest() {
     timeout -k 3 15 "$CTL" exec "${TARGET[@]}" --tty=false -- /bin/busybox "$@"
 }
 start() {
     local generation=$1
     shift
-    timeout -k 10 240 "$CTL" run "${START[@]}" --run-id "test-$generation" "$@" \
+    if [[ -n $NETNS ]]; then replace_tap "$generation"; fi
+    timeout -k 10 240 "${NETCMD[@]}" "$CTL" run "${START[@]}" --run-id "test-$generation" "$@" \
         >"$WORK/run-$generation.log" 2>&1 &
     RUN_PID=$!
     local deadline=$((SECONDS + 60))
@@ -146,6 +202,16 @@ pattern = f"shared {token}\n".encode()
 size = 3 * 4096
 assert shared == (pattern * (size // len(pattern) + 1))[:size], (generation, len(shared))
 PY
+    if [[ -n $NETNS ]]; then
+        [[ $(guest hostname) == ks-net-test ]]
+        "${NETCMD[@]}" python3 -I - <<'PY'
+import os, socket
+with socket.create_connection(("192.0.2.2", 18080), 3) as s:
+    data = os.urandom(16)
+    s.sendall(data)
+    assert s.makefile("rb").read(16) == data
+PY
+    fi
     if ((generation)); then
         [[ $(guest cat /work/disk-generation) == "$generation" ]]
     fi
@@ -161,7 +227,7 @@ capture() {
 }
 reject_wrong_executor() {
     local rc=0
-    timeout -k 3 20 "$CTL" run "${START[@]}" --restore "$SNAPSHOT" --executor kvm \
+    timeout -k 3 20 "${NETCMD[@]}" "$CTL" run "${START[@]}" --restore "$SNAPSHOT" --executor kvm \
         >"$WORK/mismatch.log" 2>&1 || rc=$?
     [[ $rc -gt 0 && $rc -lt 124 ]]
     grep -Fq 'executor mismatch: requested=kvm snapshot=gvisor' "$WORK/mismatch.log"
@@ -180,4 +246,8 @@ verify 2
 guest touch /run/lifecycle-probe/stop
 wait "$RUN_PID"
 RUN_PID=""
+if [[ -n $NETNS ]]; then
+    [[ $(wc -l <"$WORK/peer.log") == 3 ]]
+    echo "PASS gVisor TAP rebind, restore-hook UDP, TCP listener and incompatible MTU rejection"
+fi
 echo "PASS gVisor anonymous memory, MAP_SHARED, unlinked fd across two generations, lifecycle hooks, restore signals and executor selection"

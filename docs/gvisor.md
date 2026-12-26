@@ -25,12 +25,12 @@ not include these experimental components. Keep the executable tree and runtime
 image in operator-owned locations, protected from workload writes.
 
 1. Build `make sandbox-ctl` here. The gVisor path needs no CH executable.
-2. In [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/170)
+2. In [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/171)
    build `make sandbox-init sandbox-runtime` from the revision with the Sentry
    entry point. Bind the resulting EROFS `sandbox-runtime.bundle` explicitly
    through `boot.runtime`. Use the same absolute path and content across restores.
-3. In the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/ad2f4c5204997a30d64027d90431bc44a6bf81c0/experimental/kuasar)
-   check out `ad2f4c5204997a30d64027d90431bc44a6bf81c0` and run
+3. In the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e/experimental/kuasar)
+   check out `ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e` and run
    `bash experimental/kuasar/build.sh executor`. The script checks its generated
    Go source input. Deploy the contents of `out` under the printed
    build directory together. Keep `runsc`, its adjacent `gvisor-bin/` helpers
@@ -81,6 +81,59 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
   --sandbox-id demo --enable-checkpoint
 ```
 
+## Optional Ethernet and port ownership
+
+[Sandboxer RFC #612](https://github.com/kuasar-sandbox/sandboxer/issues/612)
+adds one static IPv4 interface to loopback. Upgrade the TAPFD provider
+([Connector #156](https://github.com/kuasar-sandbox/connector/pull/156))
+first, then deploy the matching runsc, guest bundle and Sandboxer. A legacy
+provider cannot acknowledge raw frames. KVM keeps its virtio headers.
+
+```yaml
+network:
+  tapfd:
+    exec: ["connector-ctl", "vswitch", "open-port", "sw0", "--port=3"]
+  interface: eth0
+  mac: "02:00:00:00:00:01"
+  ip: "10.7.0.2/24"
+  nexthop: "10.7.0.1"
+  mtu: 1400
+```
+
+Use the port actually assigned by the switch. Alternatively specify
+`tapfd.socket` with `tapfd.request: "VSWITCH=sw0 PORT=3"`, or replace
+`tapfd` with `tap: tap0` for an existing, administratively up, single-queue
+TAP with a configured MAC. Leave framing to the executor. Choose an MTU in
+576–9000 that accounts for encapsulation. Configure the provider with the final
+guest address before OPEN. Its MAC and IP must agree with the configured
+values. A provider can supply an omitted MAC. DNS configuration still uses
+file injection. Sentry owns the NIC, and sandbox-init handles the hostname.
+Omit the network solely for loopback. An existing E must declare matching
+network topology. Virtio bandwidth and PPS controls are unsupported.
+
+The SDK acquires the queue using `RuntimeSpec.Network` and finishes addressing
+with `LaunchSpec.Network`. On restore, provide a fresh binding and the same
+guest MAC, IPv4 address, prefix, gateway and MTU. The snapshot retains the
+listener and local socket state. Established external TCP connections must
+reconnect after restore. A pre-commit abort retains the original queue and
+connections. Once committed, wait for source retirement before freeing it.
+
+For a port initially held down, use `RuntimeSpec.OnSentryNetworkReady` and
+`RestoreSpec.OnSentryNetworkReady`. Both callbacks run after Sentry configures
+networking and before guest Init or restore hooks. Honor cancellation, bound
+the operation, verify the current generation and await SetPortUp before
+returning success. In the CLI, pass one end of a dedicated, connected Unix
+stream socketpair as `--sentry-network-fd N` (N ≥ 3). Read `network_ready\n`
+on the other end and reply `ok\n` within 30 seconds only after successful
+activation. EOF, rejection or timeout fails the target. Omit the handshake
+for an already usable binding. Keep management access gated independently.
+Publish the endpoint only after `ready` on the separate `--ready-fd` stream.
+
+On target failure, wait for target teardown. If the activation result was
+lost, query and verify the attachment generation before detaching it. The
+port owner releases the binding and can retry from the original checkpoint.
+Make hooks idempotent as activation can precede a later startup failure.
+
 ## Compatibility and operational limits
 
 - Use one overlay root, flat uncompressed EROFS and a preformatted supported
@@ -93,7 +146,7 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
 - `sandbox-init`, Init, plugins, exec and restore hooks use the existing runtime
   protocol. The tested `launch.systemd` modes are `off`, `runtime`, and `auto`
   selecting the bundled manager. Image-supplied managers require separate
-  qualification. Keep `boot.cmdline` empty. External networking, mounts, extra
+  qualification. Keep `boot.cmdline` empty. External mounts, extra
   disks, Workspace, forwarding and discard are outside this profile.
 - Use static resources. Omit `resources.startup.memory` or set it to capacity.
   Host pressure adjusts `memory.high` under a fixed capacity-plus-overhead
@@ -117,3 +170,5 @@ unlinked open file, disk writes, hook order, restore signals and mismatch refusa
 ```bash
 BIN=/opt/kuasar/bin SYSTEMD=runtime bash test/gvisor/checkpoint.sh lower.raw upper.raw
 ```
+
+Set `GVISOR_TEST_NETWORK=1` with iproute2, nsenter and network namespace privileges to exercise a replacement TAP, wrong-MTU rejection, a restored TCP listener and a UDP-dependent hook on both restores.
