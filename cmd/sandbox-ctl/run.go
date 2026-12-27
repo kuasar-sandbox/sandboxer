@@ -516,7 +516,12 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 	// Validate host-only restore policy before inspecting the remote reference or
 	// constructing a Fetcher. restore.Run repeats this at its public boundary,
 	// but the CLI owns NewFetcher and must not dial for an invalid config.
-	if err := cfg.ValidateRestoreHostConfigWithPresence(presence); err != nil {
+	var retention runRetentionOptions
+	if len(checkpointOptions) > 0 {
+		retention = checkpointOptions[0]
+	}
+	local := !strings.HasPrefix(ref, "manifest://") && !strings.HasPrefix(ref, "live://")
+	if err := config.ValidateRestoreRequest(cfg, presence, retention.Executor, local); err != nil {
 		fmt.Fprintln(diagnostics, err)
 		return 1
 	}
@@ -556,10 +561,6 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 		snapshotPath = ref
 	}
 
-	var retention runRetentionOptions
-	if len(checkpointOptions) > 0 {
-		retention = checkpointOptions[0]
-	}
 	runtime, err := runtimesdk.Restore(ctx, runtimesdk.RestoreSpec{
 		Executor:            retention.Executor,
 		Storage:             retention.Storage,

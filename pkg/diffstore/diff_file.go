@@ -72,6 +72,7 @@ type diskOptions struct {
 	encryptionSet  bool
 	cache          *Cache
 	discardOnClose bool
+	publishAfter   <-chan struct{}
 	checkpoint     *checkpointDiskOption
 	checkpointKey  *[32]byte
 }
@@ -102,6 +103,24 @@ func (o diffEncryptionDiskOption) applyDisk(options *diskOptions) error {
 // a provisioning input.
 func WithDiffEncryption(customerKey [32]byte, required bool) DiskOption {
 	return diffEncryptionDiskOption{customerKey: customerKey, required: required}
+}
+
+type publicationBarrier struct{ ready <-chan struct{} }
+
+func (o publicationBarrier) applyDisk(options *diskOptions) error {
+	if o.ready == nil || options.publishAfter != nil {
+		return errors.New("diffstore: missing or duplicate template publication barrier")
+	}
+	options.publishAfter = o.ready
+	return nil
+}
+
+// WithTemplatePublication delays the atomic rename of a newly seeded diff
+// until its owner closes ready after initializing the filesystem. Do not send
+// values on ready. I/O and Drain remain available during initialization.
+// Closing the disk before signaling abandons the unpublished temporary file.
+func WithTemplatePublication(ready <-chan struct{}) DiskOption {
+	return publicationBarrier{ready}
 }
 
 type discardOnCloseDiskOption struct{}
@@ -373,6 +392,7 @@ func (d *diffFile) Close() error {
 }
 
 type freshDiffInit struct {
+	publishAfter  <-chan struct{}
 	diff          diffBackend
 	template      TemplateSource
 	tmpPath       string

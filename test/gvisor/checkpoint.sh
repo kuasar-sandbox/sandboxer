@@ -12,6 +12,9 @@
 # a root fixture prepared for systemd, or PREPARE_ONLY=1 to just pack E.
 # Set GVISOR_TEST_NETWORK=1 to also exercise a replacement Ethernet TAP
 # on each restore. Requires iproute2 and privileges for a private network namespace.
+# GVISOR_TEST_DISKS=1 starts a cold mkfs root with eight mixed data
+# disks, subpaths, transient mounts and two loopback forwards.
+# GVISOR_TEST_RETAIN=1 exercises managed retirement and Reset.
 set -euo pipefail
 umask 077
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "requires Linux amd64" >&2; exit 2; }
@@ -43,6 +46,12 @@ NETCMD=()
 SID="gv-$BASHPID"
 TARGET=(--sandbox-id "$SID" --path-id gv --run-root "$WORK/run")
 START=("${TARGET[@]}" --base-root "$WORK/base" --enable-checkpoint --config "$WORK/host.yaml" --tty=false)
+DISKS=${GVISOR_TEST_DISKS:-0}
+RETAIN=${GVISOR_TEST_RETAIN:-0}
+if ((RETAIN)); then START+=(--retain-instance test-instance); fi
+if ((DISKS)); then
+    START+=(--connect "$WORK/49983:127.0.0.1:49983" --connect "$WORK/49999:127.0.0.1:49999")
+fi
 cleanup() {
     local status=$?
     set +e
@@ -84,6 +93,21 @@ print(json.dumps({
     "network": {}
 }))
 PY
+if ((DISKS)); then
+    python3 -I - "$WORK/host.yaml" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+cfg = json.loads(p.read_text())
+p.with_name("kvm.yaml").write_text(json.dumps(cfg))
+cfg["network"]["hostname"] = "ks-disk-test"
+cfg["resources"]["allocatable"]["cpu"] = 0.5
+cfg["resources"]["overhead"] = {"memory": "48MiB"}
+cfg["resources"]["watermark_high"] = {"ratio": 0.75}
+cfg["resources"]["diff_cow"] = {"write_bandwidth_per_disk": "128MiB", "read_iops_per_disk": 10000}
+p.write_text(json.dumps(cfg))
+PY
+fi
 if [[ ${PREPARE_ONLY:-0} == 1 ]]; then
     echo "prepared $E"
     exit 0
@@ -126,9 +150,11 @@ path.with_name("bad-mtu.yaml").write_text(json.dumps(cfg))
 PY
     if ((n)); then
         local rc=0
+        local retain=()
+        if ((RETAIN)); then retain+=(--retain-instance test-instance); fi
         timeout -k 3 25 "${NETCMD[@]}" "$CTL" run "${TARGET[@]}" --base-root "$WORK/base" \
             --enable-checkpoint --config "$WORK/bad-mtu.yaml" --tty=false --restore "$SNAPSHOT" \
-            --run-id "bad-$n" >"$WORK/bad-$n.log" 2>&1 || rc=$?
+            "${retain[@]}" --run-id "bad-$n" >"$WORK/bad-$n.log" 2>&1 || rc=$?
         [[ $rc -gt 0 && $rc -lt 124 ]]
         grep -qi 'network identity mismatch' "$WORK/bad-$n.log"
     fi
@@ -141,7 +167,11 @@ start() {
     local generation=$1
     shift
     if [[ -n $NETNS ]]; then replace_tap "$generation"; fi
-    timeout -k 10 240 "${NETCMD[@]}" "$CTL" run "${START[@]}" --run-id "test-$generation" "$@" \
+    local args=("${START[@]}")
+    if ((DISKS && generation == 0)); then
+        args+=(--config "$WORK/host.yaml:$WORK/inputs/disks.yaml")
+    fi
+    timeout -k 10 240 "${NETCMD[@]}" "$CTL" run "${args[@]}" --run-id "test-$generation" "$@" \
         >"$WORK/run-$generation.log" 2>&1 &
     RUN_PID=$!
     local deadline=$((SECONDS + 60))
@@ -164,6 +194,34 @@ install_probe() {
             /bin/busybox cat >pending
             /bin/busybox chmod 755 pending
             /bin/busybox mv pending probe'
+}
+verify_disks() {
+    local generation=$1
+    if [[ -z $NETNS ]]; then [[ $(guest hostname) == ks-disk-test ]]; fi
+    guest sh -ec '
+        test -x /d3/bin/busybox
+        test ! -e /d2/bin/busybox
+        for m in d0 d0-two d1 d1-two d2 d3 d4 d5 d6 d7 scratch empty; do
+            if [ "$1" -gt 0 ]; then
+                test "$(/bin/busybox cat /$m/marker)" = "$m-$1"
+            fi
+            echo "$m-$(($1+1))" >"/$m/marker"
+        done
+    ' check "$generation"
+    python3 -I - "$WORK" <<'PY'
+import concurrent.futures, os, socket, sys
+def check(port):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(5)
+        s.connect(sys.argv[1] + "/" + port)
+        assert s.recv(1) == b"*"
+        data = os.urandom(2048)
+        s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+        assert s.makefile("rb").read() == port.encode() + data
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    list(pool.map(check, ["49983", "49999"] * 2))
+PY
 }
 verify() {
     local generation=$1 deadline=$((SECONDS + 10))
@@ -212,6 +270,7 @@ with socket.create_connection(("192.0.2.2", 18080), 3) as s:
     assert s.makefile("rb").read(16) == data
 PY
     fi
+    if ((DISKS)); then verify_disks "$generation"; fi
     if ((generation)); then
         [[ $(guest cat /work/disk-generation) == "$generation" ]]
     fi
@@ -219,21 +278,57 @@ PY
 capture() {
     local id=$1
     guest sh -ec 'echo "$1" >/work/disk-generation' prepare "$id"
+    if ((RETAIN)); then
+        local permission
+        printf -v permission '{"version":1,"sandbox_id":"%s","instance_id":"test-instance","run_id":"test-%s","checkpoint_id":"g%s","operation_id":"op-%s"}' "$SID" "$((id-1))" "$id" "$id"
+        local -x SANDBOX_CHECKPOINT_RETIREMENT=$permission
+    fi
+    local client
+    if ((DISKS)); then
+        python3 -I - "$WORK" "$id" <<'PY' &
+import pathlib, socket, sys
+root = pathlib.Path(sys.argv[1])
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(30)
+    s.connect(str(root / "49983"))
+    assert s.recv(1) == b"*"
+    (root / ("held-" + sys.argv[2])).touch()
+    try:
+        assert s.recv(1) == b""
+    except ConnectionResetError:
+        pass
+PY
+        client=$!
+        for _ in {1..100}; do
+            [[ -f $WORK/held-$id ]] && break
+            sleep 0.05
+        done
+        [[ -f $WORK/held-$id ]]
+    fi
     timeout -k 5 120 "$CTL" checkpoint create --snapshot=true --checkpoint "g$id" \
         --path-id gv --run-root "$WORK/run" --json >"$WORK/checkpoint-$id.json" 2>"$WORK/capture-$id.log"
+    if ((DISKS)); then wait "$client"; fi
     wait "$RUN_PID"
     RUN_PID=""
     SNAPSHOT=$("$WORK/fixture" check "$WORK/base/gv/checkpoint" "g$id" "$WORK/checkpoint-$id.json")
 }
 reject_wrong_executor() {
     local rc=0
-    timeout -k 3 20 "${NETCMD[@]}" "$CTL" run "${START[@]}" --restore "$SNAPSHOT" --executor kvm \
+    # Use a host configuration valid for KVM as well, so the executor
+    # mismatch is checked independently of hostname-only guest identity.
+    local conf="$WORK/host.yaml"
+    if ((DISKS)); then conf="$WORK/kvm.yaml"; fi
+    timeout -k 3 20 "${NETCMD[@]}" "$CTL" run "${START[@]}" --restore "$SNAPSHOT" --executor kvm --run-id negative --config "$conf" \
         >"$WORK/mismatch.log" 2>&1 || rc=$?
     [[ $rc -gt 0 && $rc -lt 124 ]]
     grep -Fq 'executor mismatch: requested=kvm snapshot=gvisor' "$WORK/mismatch.log"
 }
 
-start 0 --from "$E" --executor gvisor
+if ((DISKS)); then
+    start 0 --executor gvisor
+else
+    start 0 --from "$E" --executor gvisor
+fi
 install_probe
 verify 0
 capture 1
@@ -243,9 +338,33 @@ verify 1
 capture 2
 start 2 --restore "$SNAPSHOT" --executor auto
 verify 2
+if ((RETAIN)); then guest sh -ec 'echo stable >/work/witness; /bin/busybox sync'; fi
 guest touch /run/lifecycle-probe/stop
 wait "$RUN_PID"
 RUN_PID=""
+if ((RETAIN)); then
+    ck="$WORK/base/gv/checkpoint"
+    reset=(reset --checkpoint-dir "$ck" --sandbox-id "$SID" --instance-id test-instance --operation-id test-reset)
+    if "$CTL" "${reset[@]}" --run-id test-1 >"$WORK/stale.log" 2>&1; then exit 1; fi
+    ref=$("$CTL" "${reset[@]}" --run-id test-2)
+    [[ $("$CTL" "${reset[@]}" --run-id test-2) == "$ref" ]]
+    rel=${ref#file://}
+    start 3 --from "$ck/${rel%%@*}" --executor gvisor
+    [[ $(guest cat /work/witness) == stable ]]
+    if ((DISKS)); then
+        guest sh -ec '
+            for m in d0 d0-two d1 d1-two d2 d3 d4 d5 d6 d7; do
+                test "$(/bin/busybox cat /$m/marker)" = "$m-3"
+            done
+            test ! -e /scratch/marker
+        '
+    fi
+    guest touch /run/lifecycle-probe/stop
+    wait "$RUN_PID"
+    RUN_PID=""
+    echo "PASS managed retirement, stale owner rejection, idempotent Reset and cold restart"
+fi
+if ((DISKS)); then echo "PASS eight mixed disks, multi-projection, tmpfs, empty and concurrent loopback forwarding"; fi
 if [[ -n $NETNS ]]; then
     [[ $(wc -l <"$WORK/peer.log") == 3 ]]
     echo "PASS gVisor TAP rebind, restore-hook UDP, TCP listener and incompatible MTU rejection"

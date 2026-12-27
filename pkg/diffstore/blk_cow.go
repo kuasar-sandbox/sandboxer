@@ -77,6 +77,9 @@ func OpenDisk(diffPath string, base BlockReader, init DiffInit, rawOptions ...Di
 		return nil, err
 	}
 
+	if options.publishAfter != nil && (init.Existing || init.Template == nil) {
+		return nil, errors.New("diffstore: publication barrier requires a fresh template")
+	}
 	var diff diffBackend
 	var fresh *freshDiffInit
 	var bitmap []uint64
@@ -171,6 +174,7 @@ func attachDisk(diff diffBackend, fresh *freshDiffInit, bitmap []uint64, base Bl
 		cow.materialReady = make(chan struct{})
 		cow.materialDone = make(chan struct{})
 		cow.materialTemplate = fresh.template
+		fresh.publishAfter = options.publishAfter
 		cow.materialFresh = fresh
 		// Materialization has its own lifetime. Closing frontend admission must
 		// not cancel retained-diff publication; ephemeral teardown explicitly
@@ -557,6 +561,16 @@ func (c *Disk) materializeTemplate(ctx context.Context) error {
 		}
 	}
 	c.signalMaterialReady()
+	// Filesystem initialization can issue fsync. Signal readiness before
+	// waiting so the frontend can Drain, then include initialization writes
+	// in the final publication drain. No disk or cache lock is held here.
+	if fresh.publishAfter != nil {
+		select {
+		case <-fresh.publishAfter:
+		case <-ctx.Done():
+			return errMaterialDiscard
+		}
+	}
 	if err := c.cache.drain(ctx, c); err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return errMaterialDiscard
@@ -950,6 +964,13 @@ func (c *Disk) close(discard bool) error {
 		// Stop frontend admission first. The materializer does not enter through
 		// begin(), so a retained diff can still finish drain/sync/publication
 		// after all accepted frontend operations have crossed this barrier.
+		if f := c.materialFresh; f != nil && f.publishAfter != nil {
+			select {
+			case <-f.publishAfter:
+			default:
+				discard = true
+			}
+		}
 		if c.materialCancel != nil && (discard || c.discardOnClose) {
 			c.materialMu.Lock()
 			c.materialDiscard = true

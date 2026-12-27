@@ -168,11 +168,11 @@ func TestNetworkQoSRuntimeValidationWithoutNIC(t *testing.T) {
 		Allocatable: AllocatableConfig{CPU: 1, Memory: "1GiB"},
 		Network:     NetworkQoSConfig{Bandwidth: "1MiB", PPS: networkPPS(1000)},
 	}}
-	if err := cfg.validateRuntimeResources(false); err != nil {
+	if err := (HostPolicy{}).validateRuntimeResources(cfg, false); err != nil {
 		t.Fatalf("network QoS should not require a NIC or cgroup: %v", err)
 	}
 	cfg.Resources.Network.Bandwidth = "invalid"
-	for _, validate := range []func() error{func() error { return cfg.validateRuntimeResources(false) }, cfg.ValidateRestoreHostConfig} {
+	for _, validate := range []func() error{func() error { return (HostPolicy{}).validateRuntimeResources(cfg, false) }, cfg.ValidateRestoreHostConfig} {
 		if err := validate(); err == nil || !strings.Contains(err.Error(), "resources.network.bandwidth") {
 			t.Fatalf("invalid host policy was not rejected without a NIC: %v", err)
 		}

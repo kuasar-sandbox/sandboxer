@@ -613,7 +613,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		if p.SentryImages == nil {
 			return -1, errors.New("missing gvisor execution state")
 		}
-		if err := sentry.open(backendCtx, p.Disks, p.DiskIO); err != nil {
+		if err := sentry.disks.open(backendCtx, p.Disks, p.SnapCfg, p.DiskIO); err != nil {
 			return -1, err
 		}
 		for _, d := range p.Disks {

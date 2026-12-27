@@ -184,8 +184,8 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		if err := ValidateSentryLaunch(opts.Cfg, opts.Forwards); err != nil {
 			return -1, err
 		}
-		if len(opts.LiveFrom) > 0 || opts.CurrentRun != nil {
-			return -1, errors.New("gvisor does not support Live or current disk retention")
+		if len(opts.LiveFrom) > 0 {
+			return -1, errors.New("gvisor does not support Live")
 		}
 	}
 	if opts.Storage != nil {
@@ -296,7 +296,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 			return -1, err
 		}
 	}
-	if err := opts.Cfg.ValidateCold(); err != nil {
+	if err := config.ForExecutor(opts.Executor).ValidateCold(opts.Cfg); err != nil {
 		return -1, fmt.Errorf("config: %w", err)
 	}
 	if err := canonicalizeConfiguredTarRefsWithOpener(ctx, opts.Cfg, opts.RefLocations, opts.LocalCodec, opts.LocalRequired, fileOpener); err != nil {
@@ -335,7 +335,7 @@ func Run(ctx context.Context, opts RunOptions) (code int, retErr error) {
 		if err := MaterializeImageDefaults(opts.Cfg, preparation.imageDefaults); err != nil {
 			return -1, fmt.Errorf("materialize image defaults: %w", err)
 		}
-		if err := opts.Cfg.ValidateCold(); err != nil {
+		if err := config.ForExecutor(opts.Executor).ValidateCold(opts.Cfg); err != nil {
 			return -1, fmt.Errorf("materialized config: %w", err)
 		}
 	}

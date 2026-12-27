@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
 	"github.com/kuasar-sandbox/accelerator/pkg/sparse"
 	"github.com/kuasar-sandbox/accelerator/pkg/tarstream"
@@ -96,7 +98,8 @@ test "${#token}" = 32
 trap 'echo restore $$ "$token" >>/work/epochs' USR1
 trap 'exit 0' TERM
 echo cold $$ "$token" >>/work/epochs
-while ! test -f /run/lifecycle-probe/stop; do $b sleep 1; done`
+while ! test -f /run/lifecycle-probe/stop; do $b sleep 1; done
+$b sleep 0.25`
 
 const plugin = `set -eu
 while ! test -x /run/lifecycle-probe/probe; do /bin/busybox sleep 0.1; done
@@ -141,6 +144,46 @@ func pack(dir, lower, upper, kernel, runtime, systemd string) error {
 	if os.Getenv("GVISOR_TEST_NETWORK") == "1" {
 		cfg.Network = config.PortableNetworkConfig{Enabled: true, Interface: "eth0"}
 		cfg.Launch.Plugin[0].Args[2] += " network"
+	}
+	if os.Getenv("GVISOR_TEST_DISKS") == "1" {
+		cfg.Launch.Plugin[0].Args[2] += " disks"
+		// A cold YAML (not E) exercises creation of new mkfs writers. Use
+		// the same EROFS lower for every overlay, but independent writers.
+		lowerRef := "file://" + dir + "/" + strings.TrimPrefix(image, "file://")
+		root := config.RootConfig{Base: lowerRef, Overlay: &config.OverlayConfig{DiffTemplate: "mkfs://ext4?size=64MiB"}}
+		var disks []config.DiskConfig
+		var mounts []config.MountConfig
+		for i := 0; i < config.MaxDataDisks; i++ {
+			name := fmt.Sprintf("d%d", i)
+			d := config.DiskConfig{Name: name}
+			if i%2 == 0 {
+				d.DiffTemplate = "mkfs://ext4?size=32MiB"
+			} else {
+				d.RootConfig = root
+			}
+			disks = append(disks, d)
+			m := config.MountConfig{Type: "disk", Source: name, Target: "/" + name}
+			if i < 2 {
+				m.Subpath = "one"
+			}
+			mounts = append(mounts, m)
+			if i < 2 {
+				m.Subpath = "two"
+				m.Target += "-two"
+				mounts = append(mounts, m)
+			}
+		}
+		mounts = append(mounts, config.MountConfig{Type: "tmpfs", Target: "/scratch"}, config.MountConfig{Type: "empty", Target: "/empty"})
+		data, err := yaml.Marshal(map[string]any{
+			"boot":   map[string]any{"root": root, "disks": disks},
+			"mounts": mounts, "init": cfg.Init, "launch": cfg.Launch,
+		})
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "disks.yaml"), data, 0600); err != nil {
+			return err
+		}
 	}
 	raw, err := config.MarshalPortableSandboxConfig(cfg)
 	if err != nil {

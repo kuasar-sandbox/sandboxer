@@ -333,7 +333,7 @@ func validateRuntimeSpec(s RuntimeSpec) error {
 	if _, err := runtimeDeviceSpecs(s.Disks); err != nil {
 		return err
 	}
-	return s.config().ValidateRuntime()
+	return config.ForExecutor(s.Executor).ValidateRuntime(s.config())
 }
 func StartRuntime(ctx context.Context, spec RuntimeSpec) (_ *Runtime, retErr error) {
 	if spec.CurrentRun != nil {
@@ -745,7 +745,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			return errors.New("gvisor: launch network differs from portable topology")
 		}
 	}
-	if err := cfg.ValidateCold(); err != nil && spec.SourceBinding == nil {
+	if err := config.ForExecutor(r.spec.Executor).ValidateCold(cfg); err != nil && spec.SourceBinding == nil {
 		return err
 	}
 	discardMode, err := cfg.Resources.DiffCOW.DiscardMode()
@@ -885,7 +885,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 			return fail(fmt.Errorf("launch disk %d layout mismatch", i))
 		}
 	}
-	if err := cfg.ValidateCold(); err != nil {
+	if err := config.ForExecutor(r.spec.Executor).ValidateCold(cfg); err != nil {
 		return fail(err)
 	}
 	r.diskStorage, err = borrowLaunchDiskStorage(spec)
@@ -1088,6 +1088,8 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	}()
 	var imageCfg *ImageConfig
 	var logical []DiskBackend
+	var freshOverlays uint16
+	var overlaysReady chan struct{}
 	prepare := func(root *config.RootConfig, index int, isRoot bool) (_ DiskBackend, retErr error) {
 		var base, ro diffstore.BlockReader
 		defer func() {
@@ -1186,6 +1188,30 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if launchCodec(spec) != nil {
 			opts = append(opts, diffstore.WithDiffEncryption(diffKey, launchRequired(spec)))
 		}
+		// A configured template is only a fallback. Authorize initialization
+		// only if this fresh writer actually consumed the built-in generator.
+		if r.spec.Executor == executor.GVisor && root.Overlay != nil && init.Template != nil {
+			ref, err := config.ParseDiffTemplate(diffTemplate)
+			if err != nil {
+				return DiskBackend{}, err
+			}
+			if ref.Kind == config.DiffTemplateMkfs {
+				// Keep the creation claim through Sentry attachment. Otherwise a
+				// failed mount leaves a published but unusable empty filesystem.
+				if overlaysReady == nil {
+					overlaysReady = make(chan struct{})
+				}
+				opts = append(opts, diffstore.WithTemplatePublication(overlaysReady))
+				create := init.Template
+				init.Template = func() (diffstore.TemplateSource, error) {
+					source, e := create()
+					if e == nil {
+						freshOverlays |= 1 << index
+					}
+					return source, e
+				}
+			}
+		}
 		cow, err := r.spec.checkpointPlan.OpenDisk(readCtx, diffPath, base, init, opts...)
 		if err != nil {
 			return DiskBackend{}, err
@@ -1227,15 +1253,22 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		}
 		logical = append(logical, d)
 	}
-	if r.spec.CurrentRun != nil && !r.spec.EnableCheckpoint {
+	sealCurrent := func() error {
 		for _, d := range logical {
 			if d.Cow != nil {
 				if err := d.Cow.WaitMaterialized(ctx); err != nil {
-					return fail(err)
+					return err
 				}
 			}
 		}
 		if err := r.diskStorage.SealCurrentDisks(r.checkpointOwner, *r.spec.CurrentRun); err != nil {
+			return err
+		}
+		return nil
+	}
+	retainOrdinary := r.spec.CurrentRun != nil && !r.spec.EnableCheckpoint
+	if retainOrdinary && overlaysReady == nil {
+		if err := sealCurrent(); err != nil {
 			return fail(err)
 		}
 	}
@@ -1294,8 +1327,16 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		return fail(err)
 	}
 	if r.spec.Executor == executor.GVisor {
-		if err := r.diskSnapshot.sentry.bind(ctx, logical, NewDiskIOController(diskLimits)); err != nil {
+		if err := r.diskSnapshot.sentry.bind(ctx, logical, cfg, freshOverlays, NewDiskIOController(diskLimits)); err != nil {
 			return fail(err)
+		}
+		if overlaysReady != nil {
+			close(overlaysReady)
+			if retainOrdinary {
+				if err := sealCurrent(); err != nil {
+					return fail(err)
+				}
+			}
 		}
 		if sentrynet.Enabled(cfg.Network) {
 			identity := sentrynet.Identity(cfg.Network, r.spec.Network.MAC)

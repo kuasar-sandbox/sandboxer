@@ -243,16 +243,15 @@ func deriveCheckpointTargets(cfg *config.SandboxConfig, opts *DeriveRuntimeOptio
 	return nil
 }
 
-// The opaque bridge takes exactly one lower and one writable generation.
 // Reject unsupported shapes before any disk source is opened.
 func checkOpaqueShape(ctx context.Context, cfg *config.SandboxConfig) error {
 	if !diskpolicy.Opaque(ctx) {
 		return nil
 	}
-	if cfg.Boot.Root.Overlay == nil || cfg.Boot.Root.Base == "" || len(cfg.Boot.Disks) != 0 {
-		return errors.New("gvisor: one overlay root with an external image and no additional disks is required")
+	if cfg.Boot.Root.Base == "" {
+		return errors.New("gvisor: an external root image is required")
 	}
-	return nil
+	return validateSentryDisks(cfg)
 }
 
 // deriveBoundRuntimeSpec consumes an already-bound configuration. Run has

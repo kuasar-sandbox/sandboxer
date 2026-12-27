@@ -59,6 +59,39 @@ func testDisk(t *testing.T) *diffstore.Disk {
 	return d
 }
 
+func TestFUSEWritable(t *testing.T) {
+	d := testDisk(t)
+	b, err := OpenWritable(t.Context(), d, nil)
+	checkMount(t, err)
+	defer b.Close()
+	lo, rw := b.Files()
+	if lo != nil || rw == nil {
+		t.Fatal("single writable disk has invalid descriptors")
+	}
+	if _, err := rw.WriteAt([]byte("before"), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Fence(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.WriteAt([]byte("denied"), 4096); !errors.Is(err, unix.EROFS) {
+		t.Fatalf("fenced write: %v", err)
+	}
+	if err := b.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.WriteAt([]byte("after!"), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 6)
+	if _, err := d.ReadAt(data, 4096); err != nil || string(data) != "after!" {
+		t.Fatalf("read %q: %v", data, err)
+	}
+}
+
 func TestFUSERoot(t *testing.T) {
 	lo := count(bytes.Repeat([]byte{'L'}, 4<<20))
 	d := testDisk(t)

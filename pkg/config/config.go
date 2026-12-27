@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
 	"github.com/kuasar-sandbox/sandboxer/pkg/util"
@@ -237,8 +238,9 @@ type ResourcesConfig struct {
 	Allocatable AllocatableConfig `yaml:"allocatable"`
 
 	// Control gates cgroup management and dynamic resource control.
-	// Empty CgroupPath = no-cgroup mode; CgroupPath set + Controller empty
-	// = static-cgroup mode; both set = dynamic mode (controller-managed).
+	// KVM uses no cgroup by default, a static one with CgroupPath, and
+	// dynamic control with both fields. gVisor uses a static cgroup, creating
+	// a private leaf when CgroupPath is empty.
 	Control ControlConfig `yaml:"control,omitempty"`
 
 	// Overhead, WatermarkHigh, Startup use pointers so we can distinguish
@@ -482,7 +484,20 @@ func (n NetworkConfig) hasSource() bool {
 	return n.TAP != "" || n.TapFD != nil
 }
 
-func (n NetworkConfig) validate() error {
+// ValidateSentryHostname checks the UTS name independently of link configuration.
+func (n NetworkConfig) ValidateSentryHostname() error {
+	if len(n.Hostname) > 64 || strings.IndexByte(n.Hostname, 0) >= 0 {
+		return errors.New("gvisor: invalid network.hostname")
+	}
+	return nil
+}
+
+func (p HostPolicy) validateNetwork(n NetworkConfig) error {
+	if p.sentry {
+		if err := n.ValidateSentryHostname(); err != nil {
+			return err
+		}
+	}
 	if n.TAP != "" && n.TapFD != nil {
 		return errors.New("network: `tap` and `tapfd` are mutually exclusive")
 	}
@@ -503,7 +518,7 @@ func (n NetworkConfig) validate() error {
 		field = "mtu"
 	case n.Nexthop != "":
 		field = "nexthop"
-	case n.Hostname != "":
+	case !p.sentry && n.Hostname != "":
 		field = "hostname"
 	case n.Interface != "":
 		field = "interface"
@@ -1081,6 +1096,29 @@ func (c *SandboxConfig) CPUWeight() uint64 {
 	return uint64(w)
 }
 
+// HostPolicy describes host capabilities of a resolved executor. The zero
+// value retains KVM validation for existing callers.
+type HostPolicy struct {
+	sentry bool
+}
+
+// ForExecutor selects validation after executor resolution. gVisor can
+// create a private leaf cgroup and set the UTS name without a TAP.
+func ForExecutor(selected string) HostPolicy {
+	return HostPolicy{sentry: selected == executor.GVisor}
+}
+
+// ValidateRestoreRequest checks host input before opening a snapshot. A local
+// auto restore can target either executor, so defer KVM-only restrictions until
+// the snapshot identifies the executor. Remote restore always requires KVM.
+func ValidateRestoreRequest(c *SandboxConfig, presence FieldPresence, requested string, local bool) error {
+	err := ForExecutor(requested).ValidateRestoreHostConfigWithPresence(c, presence)
+	if err != nil && requested == executor.Auto && local {
+		return ForExecutor(executor.GVisor).ValidateRestoreHostConfigWithPresence(c, presence)
+	}
+	return err
+}
+
 // ValidateCold checks invariants required for the cold-start path.
 //
 // Resource-control gating rules (see docs/runtime.md#sdk-validation):
@@ -1093,7 +1131,11 @@ func (c *SandboxConfig) CPUWeight() uint64 {
 //   - Allocatable.memory and Startup.memory are independently in (0, Capacity]
 //   - WatermarkHigh.ratio is in (0, 1)
 func (c *SandboxConfig) ValidateCold() error {
-	return c.validateCold(true)
+	return (HostPolicy{}).ValidateCold(c)
+}
+
+func (p HostPolicy) ValidateCold(c *SandboxConfig) error {
+	return p.validateCold(c, true)
 }
 
 // ValidateColdProjection validates an explicit cold configuration before it
@@ -1103,10 +1145,10 @@ func (c *SandboxConfig) ValidateCold() error {
 // capacity and allocatable resources. Resource values and all other cold
 // configuration are still validated normally.
 func (c *SandboxConfig) ValidateColdProjection() error {
-	return c.validateCold(false)
+	return (HostPolicy{}).validateCold(c, false)
 }
 
-func (c *SandboxConfig) validateRuntimeResources(requireCgroupCapability bool) error {
+func (p HostPolicy) validateRuntimeResources(c *SandboxConfig, requireCgroupCapability bool) error {
 	if _, _, err := c.Resources.DiffCOW.Bytes(); err != nil {
 		return err
 	}
@@ -1148,21 +1190,10 @@ func (c *SandboxConfig) validateRuntimeResources(requireCgroupCapability bool) e
 
 	// Resource-control gating
 	cgroupSet := c.Resources.Control.CgroupPath != ""
-	controllerSet := c.Resources.Control.Controller != ""
-
-	if requireCgroupCapability && controllerSet && !cgroupSet {
-		return errors.New("resources.control.controller requires resources.control.cgroup_path")
-	}
-	if err := validateControllerSocket(c.Resources.Control.Controller); err != nil {
+	if err := p.validateCgroupPolicy(c.Resources, requireCgroupCapability); err != nil {
 		return err
 	}
-	if requireCgroupCapability && !cgroupSet && c.Resources.Overhead != nil {
-		return errors.New("resources.overhead requires resources.control.cgroup_path")
-	}
-	if requireCgroupCapability && !cgroupSet && c.Resources.WatermarkHigh != nil {
-		return errors.New("resources.watermark_high requires resources.control.cgroup_path")
-	}
-	if requireCgroupCapability && !cgroupSet && c.Resources.Allocatable.CPU != float64(c.Resources.Capacity.CPU) {
+	if requireCgroupCapability && !p.sentry && !cgroupSet && c.Resources.Allocatable.CPU != float64(c.Resources.Capacity.CPU) {
 		return fmt.Errorf("resources.allocatable.cpu must equal capacity.cpu (%d) when cgroup_path is not set; got %g (fractional cpu requires cgroup_path)",
 			c.Resources.Capacity.CPU, c.Resources.Allocatable.CPU)
 	}
@@ -1256,7 +1287,11 @@ func (c *SandboxConfig) validateRuntimeResources(requireCgroupCapability bool) e
 
 // ValidateRuntime checks only base VM resources, boot artifacts, and host network.
 func (c *SandboxConfig) ValidateRuntime() error {
-	if err := c.validateRuntimeResources(true); err != nil {
+	return (HostPolicy{}).ValidateRuntime(c)
+}
+
+func (p HostPolicy) ValidateRuntime(c *SandboxConfig) error {
+	if err := p.validateRuntimeResources(c, true); err != nil {
 		return err
 	}
 	if err := requireFileAbs("boot.kernel", c.Boot.Kernel); err != nil {
@@ -1265,14 +1300,14 @@ func (c *SandboxConfig) ValidateRuntime() error {
 	if err := requireRuntimeFileAbs("boot.runtime", c.Boot.Runtime); err != nil {
 		return err
 	}
-	if err := c.Network.validate(); err != nil {
+	if err := p.validateNetwork(c.Network); err != nil {
 		return err
 	}
 	return c.Timeouts.validate()
 }
 
-func (c *SandboxConfig) validateCold(requireCgroupCapability bool) error {
-	if err := c.validateRuntimeResources(requireCgroupCapability); err != nil {
+func (p HostPolicy) validateCold(c *SandboxConfig, requireCgroupCapability bool) error {
+	if err := p.validateRuntimeResources(c, requireCgroupCapability); err != nil {
 		return err
 	}
 
@@ -1296,7 +1331,7 @@ func (c *SandboxConfig) validateCold(requireCgroupCapability bool) error {
 		return err
 	}
 
-	if err := c.Network.validate(); err != nil {
+	if err := p.validateNetwork(c.Network); err != nil {
 		return err
 	}
 
@@ -1417,6 +1452,10 @@ func validateFiles(field string, files []FileConfig) error {
 // the immutable disk graph. ApplyRestoreRules performs the ownership checks and
 // applies explicitly supplied target-node allocatable CPU/memory policy.
 func (c *SandboxConfig) ValidateRestoreHostConfig() error {
+	return (HostPolicy{}).ValidateRestoreHostConfig(c)
+}
+
+func (p HostPolicy) ValidateRestoreHostConfig(c *SandboxConfig) error {
 	if _, _, err := c.Resources.DiffCOW.Bytes(); err != nil {
 		return err
 	}
@@ -1429,21 +1468,11 @@ func (c *SandboxConfig) ValidateRestoreHostConfig() error {
 	if err := c.Restore.validate(); err != nil {
 		return err
 	}
-	cgroupSet := c.Resources.Control.CgroupPath != ""
 	if path := c.Resources.Control.CgroupPath; path != "" && !filepath.IsAbs(path) {
 		return fmt.Errorf("resources.control.cgroup_path must be absolute: %q", path)
 	}
-	if c.Resources.Control.Controller != "" && !cgroupSet {
-		return errors.New("resources.control.controller requires resources.control.cgroup_path")
-	}
-	if err := validateControllerSocket(c.Resources.Control.Controller); err != nil {
+	if err := p.validateCgroupPolicy(c.Resources, true); err != nil {
 		return err
-	}
-	if !cgroupSet && c.Resources.Overhead != nil {
-		return errors.New("resources.overhead requires resources.control.cgroup_path")
-	}
-	if !cgroupSet && c.Resources.WatermarkHigh != nil {
-		return errors.New("resources.watermark_high requires resources.control.cgroup_path")
 	}
 	if c.Resources.Overhead != nil {
 		if _, err := util.ParseSize(c.Resources.Overhead.Memory); err != nil {
@@ -1455,7 +1484,7 @@ func (c *SandboxConfig) ValidateRestoreHostConfig() error {
 			return fmt.Errorf("resources.watermark_high.ratio: %w", err)
 		}
 	}
-	if err := c.Network.validate(); err != nil {
+	if err := p.validateNetwork(c.Network); err != nil {
 		return err
 	}
 	// Capacity is optional in the host yaml. When present it must be well-formed
@@ -1524,10 +1553,37 @@ func (c *SandboxConfig) ValidateRestoreHostConfig() error {
 // alone; programmatic callers without YAML presence still get the conservative
 // non-empty-value checks in rejectRestoreColdOnly.
 func (c *SandboxConfig) ValidateRestoreHostConfigWithPresence(presence FieldPresence) error {
+	return (HostPolicy{}).ValidateRestoreHostConfigWithPresence(c, presence)
+}
+
+func (p HostPolicy) ValidateRestoreHostConfigWithPresence(c *SandboxConfig, presence FieldPresence) error {
 	if err := rejectRestoreColdOnly(c, presence); err != nil {
 		return err
 	}
-	return c.ValidateRestoreHostConfig()
+	return p.ValidateRestoreHostConfig(c)
+}
+
+func (p HostPolicy) validateCgroupPolicy(r ResourcesConfig, requireCgroupCapability bool) error {
+	if p.sentry {
+		if r.Control.Controller != "" {
+			return errors.New("gvisor requires static resources without resources.control.controller")
+		}
+		if r.Control.CgroupFD != 0 && r.Control.CgroupPath == "" {
+			return errors.New("gvisor cgroup descriptor requires an explicit path")
+		}
+		return nil
+	}
+	if requireCgroupCapability && r.Control.CgroupPath == "" {
+		switch {
+		case r.Control.Controller != "":
+			return errors.New("resources.control.controller requires resources.control.cgroup_path")
+		case r.Overhead != nil:
+			return errors.New("resources.overhead requires resources.control.cgroup_path")
+		case r.WatermarkHigh != nil:
+			return errors.New("resources.watermark_high requires resources.control.cgroup_path")
+		}
+	}
+	return validateControllerSocket(r.Control.Controller)
 }
 
 func validateControllerSocket(path string) error {
