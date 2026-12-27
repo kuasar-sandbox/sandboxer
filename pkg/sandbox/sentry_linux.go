@@ -34,14 +34,18 @@ import (
 
 // ValidateSentryLaunch rejects incompatible launch inputs before acquiring disk writers.
 func ValidateSentryLaunch(c *config.SandboxConfig, forwards []ForwardSpec) error {
-	if c.Boot.Root.Overlay == nil || len(c.Boot.Disks) != 0 {
-		return errors.New("gvisor requires a single overlay root")
+	if err := validateSentryDisks(c); err != nil {
+		return err
 	}
 	if c.Boot.Cmdline != "" {
 		return errors.New("gvisor does not support boot.cmdline")
 	}
-	if len(forwards) > 0 {
-		return errors.New("gvisor does not support port forwarding")
+	for _, f := range forwards {
+		// The trusted outer init's reserved endpoints must never be targets
+		// of a workload forwarding request.
+		if f.Network == "unix" && (strings.HasPrefix(f.Address, "@kuasar-") || strings.IndexByte(f.Address, 0) >= 0) {
+			return errors.New("gvisor: reserved management endpoint")
+		}
 	}
 	if err := sentrynet.ValidateDevice(c.Network, c.Resources.Network); err != nil {
 		return err
@@ -49,11 +53,30 @@ func ValidateSentryLaunch(c *config.SandboxConfig, forwards []ForwardSpec) error
 	if err := sentrynet.ValidateLaunch(c.Network, ""); err != nil {
 		return err
 	}
-	if len(c.Mounts) != 0 {
-		return errors.New("gvisor does not support external mounts")
+	for _, m := range c.Mounts {
+		switch m.Type {
+		case "", "empty", "tmpfs", "disk":
+		default:
+			return fmt.Errorf("gvisor: unsupported mount type %q", m.Type)
+		}
 	}
 	if c.Resources.DiffCOW.Discard != "" {
 		return errors.New("gvisor does not support discard")
+	}
+	return nil
+}
+
+func validateSentryDisks(c *config.SandboxConfig) error {
+	if c.Boot.Root.Overlay == nil || len(c.Boot.Disks) > config.MaxDataDisks {
+		return errors.New("gvisor requires an overlay root and a valid data disk count")
+	}
+	for _, d := range c.Boot.Disks {
+		if d.PureBlock && d.Overlay != nil {
+			return errors.New("gvisor: conflicting block and overlay disk")
+		}
+		if d.Slot != nil || d.Binding != nil {
+			return errors.New("gvisor does not support disk slots")
+		}
 	}
 	return nil
 }
@@ -62,8 +85,13 @@ func validateSentryRuntime(s RuntimeSpec) error {
 	if runtime.GOARCH != "amd64" {
 		return errors.New("gvisor requires linux/amd64")
 	}
-	if len(s.Disks) != 1 || !s.Disks[0].Overlay || s.Disks[0].Slot {
-		return errors.New("gvisor requires a single overlay root")
+	if len(s.Disks) == 0 || !s.Disks[0].Overlay || len(s.Disks) > 1+config.MaxDataDisks {
+		return errors.New("gvisor requires an overlay root and a valid data disk count")
+	}
+	for i, d := range s.Disks {
+		if d.Slot || (i > 0 && d.Name == "") {
+			return errors.New("gvisor requires static named data disks without slots")
+		}
 	}
 	if s.Cmdline != "" {
 		return errors.New("gvisor does not support boot.cmdline")
@@ -85,7 +113,7 @@ func validateSentryRuntime(s RuntimeSpec) error {
 	if err := sentrynet.ValidateDevice(s.config().Network, s.Resources.Network); err != nil {
 		return err
 	}
-	if s.Resources.Control.Controller != "" || len(s.LiveFrom) != 0 || len(s.LiveFiles) != 0 || len(s.LiveRefs) != 0 || s.CurrentRun != nil {
+	if s.Resources.Control.Controller != "" || len(s.LiveFrom) != 0 || len(s.LiveFiles) != 0 || len(s.LiveRefs) != 0 {
 		return errors.New("gvisor requires static resources and local sources")
 	}
 	return nil
@@ -96,7 +124,11 @@ func prepareSentryHost(cfg *config.SandboxConfig, kernel, required string) (prep
 	if err != nil {
 		return preparedHostIdentity{}, err
 	}
-	if actual != required {
+	match, err := config.RuntimeContentMatches(required, actual)
+	if err != nil {
+		return preparedHostIdentity{}, err
+	}
+	if !match {
 		return preparedHostIdentity{}, errors.New("gvisor: boot.runtime does not match the source bundle")
 	}
 	return preparedHostIdentity{kernel: cfg.Boot.Kernel, bundle: cfg.Boot.Runtime, sourceCold: true, projection: config.PortableProjection{KernelRef: kernel, RuntimeRef: actual}}, nil
@@ -105,7 +137,7 @@ func prepareSentryHost(cfg *config.SandboxConfig, kernel, required string) (prep
 type sentryProcess struct {
 	binary, build, root, id, control, dir string
 	cg                                    *resctl.CgroupController
-	bridge                                *gvisorblock.Bridge
+	disks                                 sentryDisks
 	imageFiles                            *gvisorblock.Images
 	parent                                *gvisorstate.Images
 	epoch                                 uint64
@@ -183,10 +215,35 @@ func newSentryProcess(ctx context.Context, p VMParams) (*sentryProcess, error) {
 	return s, nil
 }
 
-func (s *sentryProcess) configure(p VMParams) error {
-	_, bundle, ok := config.SchemeAndPath(p.SnapCfg.Boot.Runtime)
+// runsc compares the runtime annotation literally across restore. Normalize
+// redundant components without redirecting a binding through a symlink/..
+// pair to a different file than the one checked by ResolveRuntimeProjection.
+func sentryRuntimePath(uri string) (string, error) {
+	bundle, ok := strings.CutPrefix(uri, "file://")
 	if !ok || !filepath.IsAbs(bundle) {
-		return errors.New("gvisor: expected a local absolute boot.runtime path")
+		return "", errors.New("gvisor: expected a local absolute boot.runtime path")
+	}
+	clean := filepath.Clean(bundle)
+	if clean != bundle {
+		original, err := os.Stat(bundle)
+		if err != nil {
+			return "", err
+		}
+		normalized, err := os.Stat(clean)
+		if err != nil {
+			return "", err
+		}
+		if !os.SameFile(original, normalized) {
+			return "", errors.New("gvisor: inconsistent runtime path after normalization")
+		}
+	}
+	return clean, nil
+}
+
+func (s *sentryProcess) configure(p VMParams) error {
+	bundle, err := sentryRuntimePath(p.SnapCfg.Boot.Runtime)
+	if err != nil {
+		return err
 	}
 	empty := filepath.Join(s.dir, "empty")
 	if err := os.Mkdir(empty, 0700); err != nil {
@@ -254,28 +311,15 @@ func (s *sentryProcess) run(ctx context.Context, files []*os.File, args ...strin
 	return nil
 }
 
-func (s *sentryProcess) open(ctx context.Context, disks []DiskBackend, ioctl *vhost.IOController) error {
-	if len(disks) != 1 || !disks[0].Overlay || s.bridge != nil {
-		return errors.New("gvisor: invalid or duplicate root binding")
-	}
-	var budget *vhost.DiskIOBudget
-	if ioctl != nil {
-		budget = ioctl.NewDisk()
-	}
-	b, err := gvisorblock.Open(ctx, disks[0].Reader, disks[0].Cow, budget)
-	if err != nil {
+func (s *sentryProcess) bind(ctx context.Context, disks []DiskBackend, cfg *config.SandboxConfig, fresh uint16, ioctl *vhost.IOController) error {
+	if err := s.disks.open(ctx, disks, cfg, ioctl); err != nil {
 		return err
 	}
-	s.bridge = b
-	return nil
-}
-
-func (s *sentryProcess) bind(ctx context.Context, disks []DiskBackend, ioctl *vhost.IOController) error {
-	if err := s.open(ctx, disks, ioctl); err != nil {
-		return err
+	files, args := s.disks.arguments(nil)
+	if fresh != 0 {
+		args = append(args, fmt.Sprintf("--kuasar-fresh=%d", fresh))
 	}
-	lower, upper := s.bridge.Files()
-	return s.run(ctx, []*os.File{lower, upper}, "kuasar-mount", "--lower-fd=3", "--upper-fd=4")
+	return s.run(ctx, files, args...)
 }
 
 func (s *sentryProcess) destroy() error {
@@ -293,9 +337,7 @@ func (s *sentryProcess) close() error {
 	if s.imageFiles != nil {
 		err = errors.Join(err, s.imageFiles.Close())
 	}
-	if s.bridge != nil {
-		err = errors.Join(err, s.bridge.Close())
-	}
+	err = errors.Join(err, s.disks.close())
 	if err != nil {
 		return err
 	}
@@ -443,9 +485,9 @@ func (s *sentryProcess) restoreCommand(ctx context.Context) (*exec.Cmd, error) {
 		return nil, err
 	}
 	s.imageFiles = files
-	lower, upper := s.bridge.Files()
-	cmd := s.command(ctx, "restore", "--direct-io=off", "--background=true", "--image-path=/proc/self/fd/5", "--kuasar-lower-fd=3", "--kuasar-upper-fd=4", s.id)
-	cmd.ExtraFiles = []*os.File{lower, upper, files.Dir()}
+	fds, args := s.disks.arguments(files.Dir())
+	cmd := s.command(ctx, append(args, s.id)...)
+	cmd.ExtraFiles = fds
 	return cmd, nil
 }
 
@@ -466,7 +508,7 @@ func (s *sentryProcess) prepareCapture(ctx context.Context, save *checkpointMemo
 	if err = c.Encode(info, s.parent); err != nil {
 		return c, err
 	}
-	if err = s.bridge.Fence(ctx); err != nil {
+	if err = s.disks.fence(ctx); err != nil {
 		return c, err
 	}
 	save.file, err = memorycheckpoint.ReadOnlyMemfd(int(c.File.Fd()))
@@ -485,7 +527,7 @@ func (s *sentryProcess) prepareCapture(ctx context.Context, save *checkpointMemo
 func (s *sentryProcess) abortCapture(c *gvisorstate.Capture) error {
 	if c != nil {
 		defer c.Close()
-		if err := s.bridge.Resume(); err != nil {
+		if err := s.disks.resume(); err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -33,7 +34,7 @@ func TestSentryRuntimePreflight(t *testing.T) {
 	}
 	for name, change := range map[string]func(*RuntimeSpec){
 		"writable root":    func(s *RuntimeSpec) { s.Disks[0].Overlay = false },
-		"additional disk":  func(s *RuntimeSpec) { s.Disks = append(s.Disks, RuntimeDiskSpec{}) },
+		"unnamed disk":     func(s *RuntimeSpec) { s.Disks = append(s.Disks, RuntimeDiskSpec{}) },
 		"slot":             func(s *RuntimeSpec) { s.Disks[0].Slot = true },
 		"tap":              func(s *RuntimeSpec) { s.Network.TAP = "tap0" },
 		"controller":       func(s *RuntimeSpec) { s.Resources.Control.Controller = "/controller" },
@@ -46,6 +47,53 @@ func TestSentryRuntimePreflight(t *testing.T) {
 		if err := validateSentryRuntime(s); err == nil {
 			t.Errorf("accepted %s", name)
 		}
+	}
+}
+
+func TestSentryRuntimePath(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"/one", "/two/deep"} {
+		if err := os.MkdirAll(root+dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"/runtime", "/two/runtime"} {
+		if err := os.WriteFile(root+name, []byte("different inode"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := sentryRuntimePath("file://" + root + "/one/../runtime")
+	if err != nil || got != filepath.Join(root, "runtime") {
+		t.Fatalf("runtime path %q: %v", got, err)
+	}
+	if err := os.Symlink(root+"/two/deep", root+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sentryRuntimePath("file://" + root + "/link/../runtime"); err == nil {
+		t.Fatal("changed runtime binding")
+	}
+}
+
+func TestSentryStaticDisksAndForwards(t *testing.T) {
+	c := &config.SandboxConfig{}
+	c.Boot.Root.Overlay = &config.OverlayConfig{}
+	c.Mounts = []config.MountConfig{{Type: "empty"}, {Type: "tmpfs"}, {Type: "disk", Source: "x", Subpath: "one"}, {Type: "disk", Source: "x", Subpath: "two"}}
+	c.Boot.Disks = []config.DiskConfig{{Name: "x"}, {Name: "y", RootConfig: config.RootConfig{Overlay: &config.OverlayConfig{}}}}
+	if err := ValidateSentryLaunch(c, []ForwardSpec{{Network: "tcp", Address: "127.0.0.1:49983"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{"@kuasar-control", "\x00kuasar-control"} {
+		if err := ValidateSentryLaunch(c, []ForwardSpec{{Network: "unix", Address: address}}); err == nil {
+			t.Fatal("accepted management address")
+		}
+	}
+	c.Boot.Disks[1].PureBlock = true
+	if err := ValidateSentryLaunch(c, nil); err == nil {
+		t.Fatal("conflicting disk shapes")
+	}
+	c.Boot.Disks = make([]config.DiskConfig, config.MaxDataDisks+1)
+	if err := ValidateSentryLaunch(c, nil); err == nil {
+		t.Fatal("too many disks")
 	}
 }
 

@@ -211,7 +211,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if opts.LocalCodec != nil && opts.CustomerKeyFn == nil {
 		return -1, errors.New("restore: LocalCodec requires CustomerKeyFn")
 	}
-	if err := opts.HostCfg.ValidateRestoreHostConfigWithPresence(opts.HostPresence); err != nil {
+	if err := config.ValidateRestoreRequest(opts.HostCfg, opts.HostPresence, opts.Executor, opts.SnapshotPath != ""); err != nil {
 		return -1, err
 	}
 	storage, err := opts.borrowStorage()
@@ -304,13 +304,18 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	if err != nil {
 		return -1, err
 	}
+	if requested == executor.Auto && opts.SnapshotPath != "" {
+		if err := config.ForExecutor(opts.Executor).ValidateRestoreHostConfigWithPresence(opts.HostCfg, opts.HostPresence); err != nil {
+			return -1, err
+		}
+	}
 	if requested != "" {
 		log.Printf("restore: executor requested=%s selected=%s source=snapshot", requested, opts.Executor)
 	}
 	if opts.Executor == executor.GVisor {
 		ctx = diskpolicy.WithOpaque(ctx)
-		if opts.SnapshotPath == "" || len(opts.LiveFrom) > 0 || len(opts.LiveFiles) > 0 || len(opts.LiveRefs) > 0 || opts.CurrentRun != nil {
-			return -1, errors.New("gvisor restore requires a local snapshot without Live or retained disks")
+		if opts.SnapshotPath == "" || len(opts.LiveFrom) > 0 || len(opts.LiveFiles) > 0 || len(opts.LiveRefs) > 0 {
+			return -1, errors.New("gvisor restore requires a local snapshot without Live")
 		}
 		if opts.HostCfg.Boot.Runtime == "" {
 			return -1, errors.New("gvisor requires a trusted host boot.runtime binding")
@@ -360,7 +365,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	}()
 	opts.ArtifactRelativeDir = sandboxSource.RelativeDir
 	sourcebind.ApplyDefaultBootBindings(opts.HostCfg, sandboxSource.Root.Portable, sandboxSource.RelativeDir)
-	merged, c0, err := config.ApplyRestoreRules(sandboxSource.Root.Portable, opts.HostCfg, opts.HostPresence)
+	merged, c0, err := config.ForExecutor(opts.Executor).ApplyRestoreRules(sandboxSource.Root.Portable, opts.HostCfg, opts.HostPresence)
 	if err != nil {
 		return -1, err
 	}

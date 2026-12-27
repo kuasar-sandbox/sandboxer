@@ -196,7 +196,9 @@ func TestSentryGeometrySealFollowsGroupCommit(t *testing.T) {
 	}
 	capture := memorycheckpoint.CaptureIdentity{Run: memorycheckpoint.RunIdentity{SandboxID: "sandbox"}}
 	save := &checkpointMemorySave{
-		directory: t.TempDir(), file: ro, captureIdentity: capture, sentryCapture: &gvisorstate.Capture{},
+		// Let the holder create its private directory. Under umask 0002,
+		// testing.TempDir itself can be group-writable and fail the readback.
+		directory: filepath.Join(t.TempDir(), "checkpoint"), file: ro, captureIdentity: capture, sentryCapture: &gvisorstate.Capture{},
 		descriptor: memorycheckpoint.Descriptor{Version: memorycheckpoint.Version, MemoryID: "mem", CheckpointID: "cp", Size: 4096, MapRef: "file://capture.map@digest:" + strings.Repeat("a", 64)},
 		group: &frozenCheckpointGroup{manifest: checkpoint.Manifest{
 			Version: 1, ID: id, CheckpointID: "cp", Generation: sandboxfile.NewFrozenGeneration(),
@@ -207,6 +209,9 @@ func TestSentryGeometrySealFollowsGroupCommit(t *testing.T) {
 	err = save.frozenCheckpoint(RunOptions{}).Commit(&snapshot.Outputs{SnapshotRef: "S", SandboxRef: "E"})
 	if !errors.Is(err, holder.ErrConflict) || save.committed.Load() || save.group.manifest.Memory == nil {
 		t.Fatalf("expected rejected memory proposal, got %v", err)
+	}
+	if _, _, err := checkpoint.Read(save.directory, id); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected decision after rejected proposal: %v", err)
 	}
 	if err := live.Truncate(8192); err != nil {
 		t.Fatal(err)

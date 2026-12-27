@@ -17,8 +17,8 @@ Go SDK 的 `Executor` 零值沿用 KVM。从 E 冷启动时先用 `sandbox.OpenR
 可在单独的构建机上准备以下组件。聚合发行包未必包含实验组件。可执行文件树和 Runtime Bundle 由运维人员管理，禁止工作负载写入。
 
 1. 在本仓执行 `make sandbox-ctl`。gVisor 路径不需要 CH。
-2. 在包含 [Sentry 入口的 guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/171) 执行 `make sandbox-init sandbox-runtime`，生成 EROFS 格式的 `sandbox-runtime.bundle`。由宿主配置明确指定 `boot.runtime`。恢复时保持绝对路径和内容一致。
-3. 在[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e/experimental/kuasar) 检出 `ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
+2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/172) 上执行 `make sandbox-init sandbox-runtime`。使用支持静态磁盘投影的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
+3. 使用包含 `kuasar/multidisk.patch` 和 ext4 属主修复的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/22ff492b0eb669f1c9ac483096d8d5b760957b9d/experimental/kuasar)，检出 `22ff492b0eb669f1c9ac483096d8d5b760957b9d`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
 
 ```bash
 export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
@@ -70,7 +70,7 @@ network:
   mtu: 1400
 ```
 
-端口号按实际分配填写。也可以使用 `tapfd.socket` 配合 `tapfd.request: "VSWITCH=sw0 PORT=3"`，或将 `tapfd` 换成 `tap: tap0`，接入已创建并启用的单队列 TAP，此时必须配置 MAC。帧格式由执行器选择。MTU 取值 576～9000，需预留封装开销。端口所有者在 OPEN 前配置最终来宾 IP。provider 返回的 MAC 和 IP 必须与配置相符，省略 MAC 时由 provider 提供。DNS 继续通过文件注入。Sentry 管理网卡，sandbox-init 处理主机名。仅需回环时省略网络配置。已有 E 的网络拓扑必须匹配。此模式不支持 virtio 带宽和 PPS 限制。
+端口号按实际分配填写。也可以使用 `tapfd.socket` 配合 `tapfd.request: "VSWITCH=sw0 PORT=3"`，或将 `tapfd` 换成 `tap: tap0`，接入已创建并启用的单队列 TAP，此时必须配置 MAC。帧格式由执行器选择。MTU 取值 576～9000，需预留封装开销。端口所有者在 OPEN 前配置最终来宾 IP。provider 返回的 MAC 和 IP 必须与配置相符，省略 MAC 时由 provider 提供。DNS 继续通过文件注入。Sentry 管理网卡，sandbox-init 处理主机名。仅需回环时可省略网络配置，也可单独设置 `network.hostname`。已有 E 的网络拓扑必须匹配。此模式不支持 virtio 带宽和 PPS 限制。
 
 SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提供三层配置。恢复时重新提供宿主绑定，保持来宾 MAC、IPv4 地址及前缀、下一跳和 MTU 一致。监听和本地通信状态保留，已建立的外部 TCP 连接需要应用重连。提交前中止保留原队列和已有连接。提交后等源实例完成退役再归还端口。
 
@@ -80,12 +80,17 @@ SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提�
 
 ## 兼容范围和运行限制
 
-- 只支持一张 overlay 根盘。将未压缩的平铺 EROFS 底图与受支持的预格式化无日志 ext4 可写层封装为 Kuasar 制品。拒绝将裸 EROFS 直接当作 E，以及宿主侧 `mkfs://` 模板。宿主通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS，独立解析和组装应用文件系统。底图只读映射页可回收，可写层由 DiffStore 接管。块通道收到的请求按盘计入 I/O 预算。
-- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持外部挂载、额外磁盘、Workspace、转发和 discard。
-- 使用静态资源。省略 `resources.startup.memory` 或设为容量。压力控制器调节 `memory.high`，`memory.max` 固定为容量加运行时开销。降低目标值不保证 RSS 立即下降。分别检查 `memory.current`、内存事件与前代 Holder 占用。该路径不使用 virtio balloon 或节点控制器。
+- 根盘采用 overlay，下层使用外部未压缩平铺 EROFS。写层可以使用兼容的无日志 ext4，也可设置 `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`。内置生成器提供稀疏空文件系统，仅当它确实创建了新 overlay 写层时，Sentry 才初始化 `upperdir` 与 `workdir`。新写层在挂载成功后才发布到指定路径，挂载失败会释放临时写层，允许原路径重试。已有写层、外部模板和恢复盘必须能直接使用。暂不支持裸 EROFS 直接作为 E。
+- 最多可配置 8 块具名静态数据盘，可混用单层 ext4 和 EROFS 加 ext4 的 overlay。用 `mounts[].type: disk` 和 `source` 指定盘名，按需填写相对路径 `subpath`。同一盘的多处投影共享文件系统和 I/O 预算。宿主仅通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS 并在内部组装文件系统。所有写盘和内存一起提交快照。Overlay 用量查询仍返回 `UsageUnsupported`。
+- 支持 `empty`、继承的镜像卷及 `tmpfs`，挂载选项用于 tmpfs。可通过 `--connect /run/demo.sock:127.0.0.1:49983` 将宿主 Unix 套接字转发到沙箱服务。恢复后客户端需重连。`@kuasar-` 前缀保留给管理端点。
+- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持磁盘槽位、运行期绑定、Workspace、NFS 和 discard。
+- 私有静态 cgroup 支持小数形式的 `allocatable.cpu`、`overhead` 及 `watermark_high`，可省略 cgroup 路径。省略 `resources.startup.memory` 或设为容量。压力控制器调节 `memory.high`，`memory.max` 固定为容量加运行时开销。降低目标值不保证 RSS 立即下降。分别检查 `memory.current`、内存事件与前代 Holder 占用。该路径不使用 virtio balloon 或节点控制器。
+- 托管实例可保留当前盘组，退出后使用匹配的实例和运行标识执行 `reset`，生成可冷启动的制品。
 - 使用本地 `checkpoint create --snapshot=true`。磁盘和 memfd 共用提交决议，恢复时通过私有字节源读取状态和内存页。暂不支持源实例续跑、纯盘捕获、普通 snapshot/export、Live 和远端恢复。新实例改回 KVM 后仍应保留兼容的恢复环境。
 
 ## 验证
+
+设置 `GVISOR_TEST_DISKS=1` 验证 mkfs、八块混合数据盘、并发写入、多目录投影、内部挂载、回环转发与私有静态 cgroup。加上 `GVISOR_TEST_RETAIN=1` 可验证托管实例退役与 Reset 幂等性。
 
 在本仓以具备所需权限的身份运行[两代恢复测试](../test/gvisor/checkpoint.sh)。`BIN` 下应有 `sandbox-ctl`、`vmlinux` 和 `sandbox-runtime.bundle`。准备含静态 BusyBox 的底图及兼容的 ext4 可写层。脚本核对进程 PID、匿名内存、共享脏映射、删除后仍保持打开的文件、磁盘写入、钩子顺序、恢复信号和执行器冲突拒绝。
 

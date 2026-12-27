@@ -100,3 +100,26 @@ func TestActivate(t *testing.T) {
 		t.Fatalf("%v calls=%d", err, calls)
 	}
 }
+
+func TestHostnameWithoutTAP(t *testing.T) {
+	n := config.NetworkConfig{Hostname: strings.Repeat("x", 64)}
+	if err := ValidateDevice(n, config.NetworkQoSConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLaunch(n, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := Guest(n); Enabled(n) || got == nil || *got != (proto.NetworkSpec{Hostname: n.Hostname}) {
+		t.Fatalf("expected just the UTS hostname, got %+v", got)
+	}
+	for _, bad := range []string{n.Hostname + "x", "host\x00name"} {
+		n.Hostname = bad
+		if ValidateDevice(n, config.NetworkQoSConfig{}) == nil || ValidateLaunch(n, "") == nil {
+			t.Errorf("accepted invalid hostname %q", bad)
+		}
+	}
+	n = config.NetworkConfig{Hostname: "host", IP: "192.0.2.3/24"}
+	if ValidateDevice(n, config.NetworkQoSConfig{}) == nil {
+		t.Fatal("accepted link settings without TAP")
+	}
+}

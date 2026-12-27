@@ -1569,3 +1569,67 @@ func TestAsyncTemplateRetainedCloseStopsAdmissionBeforePublishWait(t *testing.T)
 		t.Fatalf("retained diff was not published: %v", err)
 	}
 }
+
+// A guest may issue fsync while it still owns the initialization barrier.
+// Only a complete, successfully mounted writer can occupy the final path.
+func TestTemplatePublicationBarrier(t *testing.T) {
+	for _, versioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("versioned=%t", versioned), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "active.diff")
+			template := filepath.Join(dir, "source")
+			if err := os.WriteFile(template, bytes.Repeat([]byte{0x42}, 4*cowBlockSize), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var opts []DiskOption
+			if versioned {
+				opts = append(opts, WithCheckpoint("id", "base"))
+			}
+			for _, commit := range []bool{false, true} {
+				ready := make(chan struct{})
+				d, err := OpenDisk(path, nil, DiffInit{Template: rawTemplateFactory(template)}, append(opts, WithTemplatePublication(ready))...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				if err = d.WaitMaterialReady(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = d.WriteAt([]byte("initialized"), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err = d.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("premature publication: %v", err)
+				}
+				if commit {
+					close(ready)
+					if err = d.WaitMaterialized(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err = d.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !commit {
+					if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("abandoned writer visible: %v", err)
+					}
+				}
+			}
+			d, err := OpenDisk(path, nil, DiffInit{Existing: true}, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			b := make([]byte, len("initialized"))
+			if _, err = d.ReadAt(b, 0); err != nil || string(b) != "initialized" {
+				t.Fatalf("read %q: %v", b, err)
+			}
+		})
+	}
+}

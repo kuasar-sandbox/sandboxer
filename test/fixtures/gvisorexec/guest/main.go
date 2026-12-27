@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -77,8 +78,65 @@ func networkRoundTrip(id string) error {
 	return nil
 }
 
+// The response after EOF exercises half-close through both relays.
+func serveForward(ln net.Listener, port string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer c.Close()
+			_, _ = c.Write([]byte("*"))
+			b, err := io.ReadAll(io.LimitReader(c, 8192))
+			if err == nil {
+				_, _ = c.Write(append([]byte(port), b...))
+			}
+		}()
+	}
+}
+
+// Write a distinct payload to all disks concurrently from the quiesce
+// callback, without fsync. The sync barrier must cover these writes before
+// the common checkpoint. Reopen on restore/abort to check each projection.
+func diskEpoch(id string, write bool) error {
+	const count = 8
+	results := make(chan error, count)
+	for i := range count {
+		go func() {
+			file := fmt.Sprintf("/d%d/epoch", i)
+			want := value(file, id)
+			if write {
+				results <- os.WriteFile(file, want, 0644)
+				return
+			}
+			got, err := os.ReadFile(file)
+			if err == nil && !bytes.Equal(got, want) {
+				err = fmt.Errorf("wrong epoch %q at %s", id, file)
+			}
+			results <- err
+		}()
+	}
+	var err error
+	for range count {
+		err = errors.Join(err, <-results)
+	}
+	return err
+}
+
 func run() error {
-	network := len(os.Args) > 1 && os.Args[1] == "network"
+	disks := slices.Contains(os.Args[1:], "disks")
+	if disks {
+		for _, port := range []string{"49983", "49999"} {
+			ln, err := net.Listen("tcp4", "127.0.0.1:"+port)
+			if err != nil {
+				return err
+			}
+			defer ln.Close()
+			go serveForward(ln, port)
+		}
+	}
+	network := slices.Contains(os.Args[1:], "network")
 	if network {
 		ln, err := startNetwork()
 		if err != nil {
@@ -149,6 +207,11 @@ func run() error {
 	if err := write("cold"); err != nil {
 		return err
 	}
+	if disks {
+		if err := diskEpoch("cold", true); err != nil {
+			return err
+		}
+	}
 	holding := ""
 	last := "cold"
 	handle := func(_ context.Context, event lifecyclehook.Event) error {
@@ -164,6 +227,11 @@ func run() error {
 			if err := write(event.ID); err != nil {
 				return err
 			}
+			if disks {
+				if err := diskEpoch(event.ID, true); err != nil {
+					return err
+				}
+			}
 			holding = event.ID
 		case lifecyclehook.Restore, lifecyclehook.Resume:
 			if holding == "" || event.ID != holding {
@@ -171,6 +239,11 @@ func run() error {
 			}
 			if err := check(event.ID); err != nil {
 				return err
+			}
+			if disks {
+				if err := diskEpoch(event.ID, false); err != nil {
+					return err
+				}
 			}
 			if network && event.Kind == lifecyclehook.Restore {
 				if err := networkRoundTrip(event.ID); err != nil {

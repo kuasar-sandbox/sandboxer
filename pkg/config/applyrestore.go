@@ -10,6 +10,10 @@ import (
 // cold-start workload overrides: launch, mounts, files, init, metadata and the
 // immutable disk graph continue to come exclusively from E.
 func ApplyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence) (*SandboxConfig, *PortableSandboxConfig, error) {
+	return (HostPolicy{}).ApplyRestoreRules(artifact, host, presence)
+}
+
+func (p HostPolicy) ApplyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence) (*SandboxConfig, *PortableSandboxConfig, error) {
 	if artifact == nil {
 		return nil, nil, errors.New("run --restore: referenced Sandbox has no portable config")
 	}
@@ -41,7 +45,7 @@ func ApplyRestoreRules(artifact *PortableSandboxConfig, host *SandboxConfig, pre
 	if err != nil {
 		return nil, nil, err
 	}
-	allocatable, err := resolveRestoreResourcePolicy(c0, host, presence)
+	allocatable, err := p.resolveRestoreResourcePolicy(c0, host, presence)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -118,7 +122,7 @@ func rejectRestoreColdOnly(host *SandboxConfig, presence FieldPresence) error {
 	return nil
 }
 
-func resolveRestoreResourcePolicy(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence) (AllocatableConfig, error) {
+func (p HostPolicy) resolveRestoreResourcePolicy(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence) (AllocatableConfig, error) {
 	if presence.Has("resources.capacity.cpu") && host.Resources.Capacity.CPU != artifact.Resources.Capacity.CPU {
 		return AllocatableConfig{}, fmt.Errorf("run --restore: resources.capacity conflicts with referenced Sandbox")
 	}
@@ -144,7 +148,7 @@ func resolveRestoreResourcePolicy(artifact *PortableSandboxConfig, host *Sandbox
 	if err := candidate.Validate(); err != nil {
 		return AllocatableConfig{}, fmt.Errorf("run --restore resources.allocatable: %w", err)
 	}
-	if host.Resources.Control.CgroupPath == "" && resolved.CPU != float64(artifact.Resources.Capacity.CPU) {
+	if !p.sentry && host.Resources.Control.CgroupPath == "" && resolved.CPU != float64(artifact.Resources.Capacity.CPU) {
 		return AllocatableConfig{}, fmt.Errorf(
 			"run --restore: resources.allocatable.cpu must equal capacity.cpu (%d) when cgroup_path is not set; got %g",
 			artifact.Resources.Capacity.CPU, resolved.CPU,

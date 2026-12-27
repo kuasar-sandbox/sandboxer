@@ -89,7 +89,11 @@ func (s *RunSource) Apply(host *config.SandboxConfig, presence config.FieldPrese
 	if !options.ReplaceBoot {
 		sourcebind.ApplyDefaultBootBindings(host, s.root.Portable, s.relativeDir)
 	}
-	cfg, portable, err := config.ApplyFromRules(s.root.Portable, host, presence, options)
+	var policy config.HostPolicy
+	if s.requireHostRuntime {
+		policy = config.ForExecutor(executor.GVisor)
+	}
+	cfg, portable, err := policy.ApplyFromRules(s.root.Portable, host, presence, options)
 	if err != nil {
 		return nil, LaunchSpec{}, err
 	}

@@ -23,6 +23,10 @@ type ApplyFromOptions struct {
 // explicit-cold config and a nil baseline; artifact boot fields are never
 // partially merged in that mode.
 func ApplyFromRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence, options ApplyFromOptions) (*SandboxConfig, *PortableSandboxConfig, error) {
+	return (HostPolicy{}).ApplyFromRules(artifact, host, presence, options)
+}
+
+func (p HostPolicy) ApplyFromRules(artifact *PortableSandboxConfig, host *SandboxConfig, presence FieldPresence, options ApplyFromOptions) (*SandboxConfig, *PortableSandboxConfig, error) {
 	if artifact == nil {
 		return nil, nil, errors.New("run --from: missing Sandbox portable config")
 	}
@@ -104,7 +108,7 @@ func ApplyFromRules(artifact *PortableSandboxConfig, host *SandboxConfig, presen
 
 	applyActiveDiskBindings(runtime, host)
 	if options.ReplaceBoot {
-		if err := runtime.ValidateCold(); err != nil {
+		if err := p.ValidateCold(runtime); err != nil {
 			return nil, nil, fmt.Errorf("run --from replacement config: %w", err)
 		}
 		return runtime, nil, nil

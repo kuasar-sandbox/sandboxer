@@ -25,12 +25,14 @@ not include these experimental components. Keep the executable tree and runtime
 image in operator-owned locations, protected from workload writes.
 
 1. Build `make sandbox-ctl` here. The gVisor path needs no CH executable.
-2. In [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/171)
-   build `make sandbox-init sandbox-runtime` from the revision with the Sentry
-   entry point. Bind the resulting EROFS `sandbox-runtime.bundle` explicitly
-   through `boot.runtime`. Use the same absolute path and content across restores.
-3. In the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e/experimental/kuasar)
-   check out `ae2f076c41a2fb8cb033ad035bbd2a6a1b5a830e` and run
+2. Build `make sandbox-init sandbox-runtime` from the matching
+   [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/172) with static
+   Sentry disk projections. Bind the trusted EROFS bundle through `boot.runtime`.
+   E cold boot accepts a new basename with the same content identity. Keep
+   the absolute binding and contents stable for memory restore.
+3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/22ff492b0eb669f1c9ac483096d8d5b760957b9d/experimental/kuasar)
+   with `kuasar/multidisk.patch` and the ext4 ownership fix at
+   `22ff492b0eb669f1c9ac483096d8d5b760957b9d`. Run
    `bash experimental/kuasar/build.sh executor`. The script checks its generated
    Go source input. Deploy the contents of `out` under the printed
    build directory together. Keep `runsc`, its adjacent `gvisor-bin/` helpers
@@ -108,7 +110,7 @@ TAP with a configured MAC. Leave framing to the executor. Choose an MTU in
 guest address before OPEN. Its MAC and IP must agree with the configured
 values. A provider can supply an omitted MAC. DNS configuration still uses
 file injection. Sentry owns the NIC, and sandbox-init handles the hostname.
-Omit the network solely for loopback. An existing E must declare matching
+For loopback only, omit the network or supply just `network.hostname`. An existing E must declare matching
 network topology. Virtio bandwidth and PPS controls are unsupported.
 
 The SDK acquires the queue using `RuntimeSpec.Network` and finishes addressing
@@ -136,23 +138,39 @@ Make hooks idempotent as activation can precede a later startup failure.
 
 ## Compatibility and operational limits
 
-- Use one overlay root, flat uncompressed EROFS and a preformatted supported
-  journal-free ext4 upper. Wrap the disk sources in Kuasar artifacts. Direct
-  EROFS-as-E and host `mkfs://` templates are rejected. The host serves opaque
-  bytes through private fixed-size FUSE objects. Sentry interprets and assembles
-  the application filesystem with DirectFS disabled. Read-only mapped data can
-  be reclaimed. Upper writes go through DiffStore. Disk I/O budgets apply to
-  requests reaching the block bridge.
+- Use an overlay root with an external, flat, uncompressed EROFS lower.
+  Supply a compatible journal-free ext4 upper or use
+  `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`. The built-in
+  generator produces a sparse, empty filesystem. Only when it actually
+  creates a new overlay writer does Sentry initialize `upperdir` and
+  `workdir`. A fresh writer stays private until attachment succeeds. Failed
+  attachment releases the temporary writer so the same path can be retried.
+  Existing writers, supplied templates and restored disks must
+  already be usable. Direct EROFS-as-E remains unsupported.
+- Up to eight named, static `boot.disks` can mix writable ext4 and EROFS
+  plus ext4 overlays. Use `mounts` of type `disk` with the name in `source`
+  and optional relative `subpath`. Multiple projections of a disk share a
+  filesystem and an I/O budget. Sentry interprets and assembles filesystems
+  with DirectFS disabled. The host exports private, fixed-size FUSE objects.
+  All writable disks participate in the same checkpoint with memory.
+  Overlay usage reporting still returns `UsageUnsupported`.
+- Use `empty`, inherited image volumes and `tmpfs` for internal mounts.
+  Mount options apply to tmpfs. Forward a host Unix socket to a guest service
+  with `--connect /run/demo.sock:127.0.0.1:49983`. Reconnect clients after
+  restore. Abstract `@kuasar-` targets are reserved.
 - `sandbox-init`, Init, plugins, exec and restore hooks use the existing runtime
   protocol. The tested `launch.systemd` modes are `off`, `runtime`, and `auto`
   selecting the bundled manager. Image-supplied managers require separate
-  qualification. Keep `boot.cmdline` empty. External mounts, extra
-  disks, Workspace, forwarding and discard are outside this profile.
-- Use static resources. Omit `resources.startup.memory` or set it to capacity.
+  qualification. Keep `boot.cmdline` empty. Disk slots, runtime binding,
+  Workspace, NFS and discard remain outside this profile.
+- A private static cgroup supports fractional `allocatable.cpu`, `overhead`
+  and `watermark_high` even with no explicit cgroup path. Omit `resources.startup.memory` or set it to capacity.
   Host pressure adjusts `memory.high` under a fixed capacity-plus-overhead
   `memory.max`. A lower target does not guarantee an immediate RSS reduction.
   Track `memory.current`, events and previous Holders separately. There is no
   virtio balloon or node controller.
+- Managed owners can retain the current disk set and use offline `reset`
+  with matching instance and run IDs. This produces a cold-boot artifact.
 - Capture with local `checkpoint create --snapshot=true`. Disk and memfd share
   a commit decision. Restore consumes state and pages through private sources.
   Source continuation, disk-only capture, ordinary snapshot/export, Live and
@@ -170,5 +188,9 @@ unlinked open file, disk writes, hook order, restore signals and mismatch refusa
 ```bash
 BIN=/opt/kuasar/bin SYSTEMD=runtime bash test/gvisor/checkpoint.sh lower.raw upper.raw
 ```
+
+Set `GVISOR_TEST_DISKS=1` to test mkfs, eight mixed disks, concurrent writes,
+subpaths, internal mounts, loopback forwarding and a private static cgroup.
+Add `GVISOR_TEST_RETAIN=1` for managed retirement and idempotent Reset.
 
 Set `GVISOR_TEST_NETWORK=1` with iproute2, nsenter and network namespace privileges to exercise a replacement TAP, wrong-MTU rejection, a restored TCP listener and a UDP-dependent hook on both restores.

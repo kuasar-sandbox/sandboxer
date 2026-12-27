@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
@@ -28,6 +27,9 @@ func mac(value string) (string, error) {
 
 // ValidateDevice runs before the SDK has a LaunchSpec.
 func ValidateDevice(n config.NetworkConfig, qos config.NetworkQoSConfig) error {
+	if err := n.ValidateSentryHostname(); err != nil {
+		return err
+	}
 	limits, err := qos.Limits()
 	if err != nil {
 		return err
@@ -38,7 +40,7 @@ func ValidateDevice(n config.NetworkConfig, qos config.NetworkQoSConfig) error {
 	if n.TAP != "" && n.TapFD != nil {
 		return errors.New("gvisor: choose either tap or tapfd")
 	}
-	if !Enabled(n) && n != (config.NetworkConfig{}) {
+	if !Enabled(n) && n != (config.NetworkConfig{Hostname: n.Hostname}) {
 		return errors.New("gvisor: network requires tap or tapfd")
 	}
 	if n.TAP != "" || n.MAC != "" {
@@ -86,6 +88,9 @@ func unicast(a netip.Addr) bool {
 // ValidateLaunch checks both a provider's optional bare IP / CIDR and the
 // requested identity. runsc compares this identity to the checkpoint.
 func ValidateLaunch(n config.NetworkConfig, providerIP string) error {
+	if err := n.ValidateSentryHostname(); err != nil {
+		return err
+	}
 	if !Enabled(n) {
 		return nil
 	}
@@ -105,9 +110,6 @@ func ValidateLaunch(n config.NetworkConfig, providerIP string) error {
 	}
 	if n.MTU < 576 || n.MTU > 9000 {
 		return errors.New("gvisor: network.mtu must be 576..9000")
-	}
-	if len(n.Hostname) > 64 || strings.IndexByte(n.Hostname, 0) >= 0 {
-		return errors.New("gvisor: invalid network.hostname")
 	}
 	return nil
 }

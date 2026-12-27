@@ -50,7 +50,7 @@ type session struct {
 	closeErr  error
 }
 
-// Bridge owns one independent binding to the lower and the active writable
+// Bridge binds one logical disk: an optional immutable lower and an active writable
 // generation. No file descriptors or cached inodes are shared across binds.
 type Bridge struct{ *session }
 
@@ -63,24 +63,38 @@ func Open(ctx context.Context, lower diffstore.BlockReader, upper *diffstore.Dis
 	if _, mutable := lower.(*diffstore.Disk); mutable {
 		return nil, errors.New("gvisorblock: lower must be immutable")
 	}
-	lo, hi := lower.Size(), upper.Size()
-	if lo <= 0 || lo%diffstore.PageSize != 0 || hi <= 0 || hi%diffstore.PageSize != 0 || hi > diffstore.MaxWritableSize {
-		return nil, fmt.Errorf("gvisorblock: invalid root sizes %d/%d", lo, hi)
+	lo := lower.Size()
+	if lo <= 0 || lo%diffstore.PageSize != 0 {
+		return nil, fmt.Errorf("gvisorblock: invalid lower size %d", lo)
+	}
+	return openDisk(ctx, []node{{name: "lower", source: lower, size: lo}}, upper, budget)
+}
+
+// OpenWritable exports an independent ext4 data disk without a synthetic lower.
+func OpenWritable(ctx context.Context, disk *diffstore.Disk, budget *vhost.DiskIOBudget) (*Bridge, error) {
+	return openDisk(ctx, nil, disk, budget)
+}
+
+func openDisk(ctx context.Context, nodes []node, upper *diffstore.Disk, budget *vhost.DiskIOBudget) (*Bridge, error) {
+	if upper == nil {
+		return nil, errors.New("gvisorblock: missing writable disk")
+	}
+	hi := upper.Size()
+	if hi <= 0 || hi%diffstore.PageSize != 0 || hi > diffstore.MaxWritableSize {
+		return nil, fmt.Errorf("gvisorblock: invalid writable size %d", hi)
 	}
 	if err := upper.Err(); err != nil {
 		return nil, err
 	}
-	s, root, err := start(ctx, []node{
-		{name: "lower", source: lower, size: lo},
-		{name: "upper", source: upper, size: hi, writer: upper},
-	}, budget)
+	nodes = append(nodes, node{name: "upper", source: upper, size: hi, writer: upper})
+	s, root, err := start(ctx, nodes, budget)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	for i, n := range s.nodes {
+	for _, n := range s.nodes {
 		flags := unix.O_RDONLY
-		if i == 1 {
+		if n.writer != nil {
 			flags = unix.O_RDWR
 		}
 		fd, err := unix.Openat(int(root.Fd()), n.name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
@@ -93,7 +107,13 @@ func Open(ctx context.Context, lower diffstore.BlockReader, upper *diffstore.Dis
 }
 
 // Files returns borrowed handles for transfer to Sentry, in lower/upper order.
-func (b *Bridge) Files() (lower, upper *os.File) { return b.files[0], b.files[1] }
+// A standalone ext4 data disk has a nil lower.
+func (b *Bridge) Files() (lower, upper *os.File) {
+	if len(b.files) == 1 {
+		return nil, b.files[0]
+	}
+	return b.files[0], b.files[1]
+}
 
 // Fence is called after the Sentry's prepare barrier. Wait for admitted I/O
 // including replies, then deny new accesses to the mutable generation. Dirty
@@ -111,7 +131,7 @@ func (b *Bridge) Fence(ctx context.Context) error {
 	if err := b.ctx.Err(); err != nil {
 		return errors.Join(err, b.Err())
 	}
-	if err := b.nodes[1].writer.Err(); err != nil {
+	if err := b.nodes[len(b.nodes)-1].writer.Err(); err != nil {
 		return err
 	}
 	b.fenced = true
@@ -126,7 +146,7 @@ func (b *Bridge) Resume() error {
 	if err := b.ctx.Err(); err != nil {
 		return errors.Join(err, b.Err())
 	}
-	if err := b.nodes[1].writer.Err(); err != nil {
+	if err := b.nodes[len(b.nodes)-1].writer.Err(); err != nil {
 		return err
 	}
 	b.fenced = false
@@ -212,7 +232,7 @@ func start(ctx context.Context, nodes []node, budget *vhost.DiskIOBudget) (*sess
 		unix.Close(fd)
 		return nil, nil, err
 	}
-	root, err := mount(fd, nodes[1].writer == nil)
+	root, err := mount(fd, nodes[len(nodes)-1].writer == nil)
 	if err != nil {
 		unix.Close(fd)
 		unix.Close(stop)

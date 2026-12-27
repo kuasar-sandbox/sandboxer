@@ -70,20 +70,43 @@ func TestOpaqueDiskPreflight(t *testing.T) {
 	if err = diffstore.ValidateExistingDiffExt4(t.Context(), path, nil); err == nil {
 		t.Fatal("legacy preflight must reject missing ext4 magic")
 	}
-	cfg.Boot.Disks = []config.DiskConfig{{Name: "extra"}}
+	cfg.Boot.Disks = []config.DiskConfig{{Name: "extra", RootConfig: config.RootConfig{Base: "file:///extra.ext4"}}}
+	if _, err := preflightColdArtifacts(ctx, cfg, nil, nil, t.TempDir(), "demo", nil, [32]byte{}, false, open, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Boot.Disks[0].Slot = &config.DiskSlotConfig{}
 	if _, err := preflightColdArtifacts(ctx, cfg, nil, nil, t.TempDir(), "demo", nil, [32]byte{}, false, open, nil); err == nil {
-		t.Fatal("extra disk accepted")
+		t.Fatal("slot accepted")
 	}
 }
 
 func TestOpaqueTemplate(t *testing.T) {
 	ctx := diskpolicy.WithOpaque(t.Context())
 	const ref = "mkfs://ext4?size=1MiB"
-	if _, err := TemplateCapacity(ctx, ref, nil, nil); err == nil || !strings.Contains(err.Error(), "host mkfs") {
-		t.Fatalf("capacity: %v", err)
+	capacity, err := TemplateCapacity(ctx, ref, nil, nil)
+	if err != nil || capacity != 1<<20 {
+		t.Fatalf("capacity %d: %v", capacity, err)
 	}
-	if _, err := PrepareDiffWithStorage(ctx, filepath.Join(t.TempDir(), "upper.diff"), ref, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "host mkfs") {
-		t.Fatalf("prepare: %v", err)
+	path := filepath.Join(t.TempDir(), "upper.diff")
+	for _, fresh := range []bool{true, false} {
+		init, err := PrepareDiffWithStorage(ctx, path, ref, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		invoked := false
+		if create := init.Template; create != nil {
+			init.Template = func() (diffstore.TemplateSource, error) { invoked = true; return create() }
+		}
+		disk, err := diffstore.OpenDisk(path, nil, init)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := disk.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if invoked != fresh {
+			t.Fatalf("fresh=%t generator invoked=%t", fresh, invoked)
+		}
 	}
 }
 
