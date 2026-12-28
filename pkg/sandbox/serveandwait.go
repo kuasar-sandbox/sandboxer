@@ -777,6 +777,10 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	// + collapse active relays around quiesce (symmetric with the pinger);
 	// started below alongside the other backend servers.
 	forwarder := NewForwarder(vsockBase, logf)
+	if sentry != nil {
+		forwarder.dial = sentry.forwardDial(forwarder.dial)
+		sentry.warmForwards = len(p.Forwards) > 0
+	}
 	cgroupPath := ""
 	if p.Cgroup != nil {
 		cgroupPath = p.Cgroup.LocalPath()

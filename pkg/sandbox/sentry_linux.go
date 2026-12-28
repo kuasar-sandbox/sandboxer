@@ -147,6 +147,8 @@ type sentryProcess struct {
 	deleteErr                             error
 	logf                                  func(string, ...any)
 	linkMu                                sync.Mutex
+	forwards                              *sentryForwards
+	warmForwards                          bool
 	stopLinks                             context.CancelFunc
 	linksDone                             chan struct{}
 }
@@ -407,10 +409,22 @@ func (s *sentryProcess) startLinks(parent context.Context, base, launch string) 
 	s.stopLinks = stop
 	done := make(chan struct{})
 	s.linksDone = done
+	forwards := &sentryForwards{ctx: ctx, start: s.relay, gate: make(chan struct{}, 1)}
+	s.forwards = forwards
 	go func() {
 		defer close(done)
 		var group sync.WaitGroup
 		defer group.Wait()
+		group.Go(forwards.wait)
+		if s.warmForwards {
+			group.Go(func() {
+				dial, cancel := context.WithTimeout(ctx, proto.DeadlineConnect)
+				defer cancel()
+				if _, err := forwards.get(dial); err != nil && ctx.Err() == nil {
+					s.logf("gvisor: forward relay: %v", err)
+				}
+			})
+		}
 		context.AfterFunc(ctx, func() { l.Close() })
 		group.Go(func() {
 			for {
@@ -475,6 +489,7 @@ func (s *sentryProcess) drainLinks() {
 		s.stopLinks()
 		<-s.linksDone
 		s.stopLinks = nil
+		s.forwards = nil
 	}
 }
 
