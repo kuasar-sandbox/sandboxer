@@ -51,6 +51,19 @@ RETAIN=${GVISOR_TEST_RETAIN:-0}
 if ((RETAIN)); then START+=(--retain-instance test-instance); fi
 if ((DISKS)); then
     START+=(--connect "$WORK/49983:127.0.0.1:49983" --connect "$WORK/49999:127.0.0.1:49999")
+    # Count only forwarding helpers. Management and exec keep using --guest.
+    # Record starts per generation so an unexpected reconnect is visible.
+    export GVISOR_REAL_RUNSC="$SANDBOX_GVISOR_PATH"
+    export SANDBOX_GVISOR_PATH="$WORK/trace-runsc"
+    cat >"$SANDBOX_GVISOR_PATH" <<'SH'
+#!/bin/bash
+set -eu
+for arg; do
+    if [[ $arg == --forward ]]; then echo start >>"$GVISOR_FORWARD_LOG"; fi
+done
+exec "$GVISOR_REAL_RUNSC" "$@"
+SH
+    chmod 700 "$SANDBOX_GVISOR_PATH"
 fi
 cleanup() {
     local status=$?
@@ -167,6 +180,7 @@ start() {
     local generation=$1
     shift
     if [[ -n $NETNS ]]; then replace_tap "$generation"; fi
+    export GVISOR_FORWARD_LOG="$WORK/forward-$generation"
     local args=("${START[@]}")
     if ((DISKS && generation == 0)); then
         args+=(--config "$WORK/host.yaml:$WORK/inputs/disks.yaml")
@@ -220,8 +234,9 @@ def check(port):
         s.shutdown(socket.SHUT_WR)
         assert s.makefile("rb").read() == port.encode() + data
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
-    list(pool.map(check, ["49983", "49999"] * 2))
+    list(pool.map(check, ["49983", "49999"] * 8))
 PY
+    [[ $(wc -l <"$GVISOR_FORWARD_LOG") == 1 ]]
 }
 verify() {
     local generation=$1 deadline=$((SECONDS + 10))

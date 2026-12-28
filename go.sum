@@ -34,6 +34,10 @@ github.com/kuasar-sandbox/guest-runtime v0.3.0 h1:t14oWTppd5v6kQPaWBizFxaRwZNSn+
 github.com/kuasar-sandbox/guest-runtime v0.3.0/go.mod h1:zYFzza2cBef09J+FyxvbdOYJKoRNzOxROMWaKX2bCD8=
 github.com/kuasar-sandbox/guest-runtime v0.3.1 h1:1EIbWeW4mr78k7qNmjic8srPMyXRXxI8y0z8Cd2ib7o=
 github.com/kuasar-sandbox/guest-runtime v0.3.1/go.mod h1:Ld2Yk+4YawBf5ez7+FHukXet6YeoeGnItDr7dFq08UI=
+github.com/libp2p/go-buffer-pool v0.0.2 h1:QNK2iAFa8gjAe1SPz6mHSMuCcjs+X1wlHzeOSqcmlfs=
+github.com/libp2p/go-buffer-pool v0.0.2/go.mod h1:MvaB6xw5vOrDl8rYZGLFdKAuk/hRoRZd1Vi32+RXyFM=
+github.com/libp2p/go-yamux/v5 v5.1.0 h1:8Qlxj4E9JGJAQVW6+uj2o7mqkqsIVlSUGmTWhlXzoHE=
+github.com/libp2p/go-yamux/v5 v5.1.0/go.mod h1:tgIQ07ObtRR/I0IWsFOyQIL9/dR5UXgc2s8xKmNZv1o=
 github.com/moby/sys/user v0.4.0 h1:jhcMKit7SA80hivmFJcbB1vqmw//wU61Zdui2eQXuMs=
 github.com/moby/sys/user v0.4.0/go.mod h1:bG+tYYYJgaMtRKgEmuueC0hJEAZWwtIbZTB+85uoHjs=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

@@ -19,6 +19,8 @@ require (
 	github.com/kuasar-sandbox/accelerator v0.4.0
 	github.com/kuasar-sandbox/connector v0.3.1
 	github.com/kuasar-sandbox/guest-runtime v0.3.2
+	github.com/libp2p/go-buffer-pool v0.0.2 // indirect
+	github.com/libp2p/go-yamux/v5 v5.1.0
 	golang.org/x/crypto v0.56.0
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0

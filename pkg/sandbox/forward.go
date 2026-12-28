@@ -150,8 +150,8 @@ func finishOpenForward(conn net.Conn, spec *proto.ConnectSpec) (net.Conn, error)
 // accept; those pre-relay conns are tracked in `pending` so the same
 // snapshot/shutdown teardown collapses them too.
 type Forwarder struct {
-	vsockBase string
-	logf      func(string, ...any)
+	dial func(time.Duration) (net.Conn, error)
+	logf func(string, ...any)
 
 	listeners []net.Listener
 
@@ -169,11 +169,11 @@ type Forwarder struct {
 // (<run-dir>/<sid>/vsock.sock — the same base guestlink.HostClient uses).
 func NewForwarder(vsockBase string, logf func(string, ...any)) *Forwarder {
 	return &Forwarder{
-		vsockBase: vsockBase,
-		logf:      logf,
-		relays:    make(map[*fwd.Relay]struct{}),
-		pending:   make(map[net.Conn]struct{}),
-		execs:     make(map[net.Conn]context.CancelFunc),
+		dial:    (&guestlink.HostClient{BasePath: vsockBase, Logf: logf}).DialRaw,
+		logf:    logf,
+		relays:  make(map[*fwd.Relay]struct{}),
+		pending: make(map[net.Conn]struct{}),
+		execs:   make(map[net.Conn]context.CancelFunc),
 	}
 }
 
@@ -247,14 +247,13 @@ func (f *Forwarder) serve(local net.Conn, spec ForwardSpec) {
 		return
 	}
 	defer f.inflight.Done()
-	client := &guestlink.HostClient{BasePath: f.vsockBase, Logf: f.logf}
 	cs := &proto.ConnectSpec{Network: spec.Network, Address: spec.Address, Accept: spec.Accept}
 	var vconn net.Conn
 	var err error
 	if spec.Accept {
-		vconn, err = f.openAccept(client, cs)
+		vconn, err = f.openAccept(cs)
 	} else {
-		vconn, err = f.openForward(client, cs)
+		vconn, err = f.openForward(cs)
 	}
 	if err != nil {
 		f.logf("port-forward %s → %s: %v", spec.Raw, spec.Address, err)
@@ -343,8 +342,8 @@ func (f *Forwarder) untrack(r *fwd.Relay) {
 // connects to the target, which may be arbitrarily long. The parked conn is
 // registered in `pending` so post-quiesce Drain or shutdown closes it and
 // unblocks the wait. On any error the conn is closed.
-func (f *Forwarder) openAccept(client *guestlink.HostClient, spec *proto.ConnectSpec) (net.Conn, error) {
-	conn, err := client.DialRaw(proto.DeadlineConnect)
+func (f *Forwarder) openAccept(spec *proto.ConnectSpec) (net.Conn, error) {
+	conn, err := f.dial(proto.DeadlineConnect)
 	if err != nil {
 		return nil, err
 	}
@@ -380,8 +379,8 @@ func (f *Forwarder) openAccept(client *guestlink.HostClient, spec *proto.Connect
 // openForward is the tracked dial-mode handshake. OpenForward remains the
 // standalone helper, while Forwarder must register the raw connection before
 // writing connect{} so a snapshot can close and join an in-flight handshake.
-func (f *Forwarder) openForward(client *guestlink.HostClient, spec *proto.ConnectSpec) (net.Conn, error) {
-	conn, err := client.DialRaw(proto.DeadlineConnect)
+func (f *Forwarder) openForward(spec *proto.ConnectSpec) (net.Conn, error) {
+	conn, err := f.dial(proto.DeadlineConnect)
 	if err != nil {
 		return nil, err
 	}

@@ -158,6 +158,14 @@ Make hooks idempotent as activation can precede a later startup failure.
   Mount options apply to tmpfs. Forward a host Unix socket to a guest service
   with `--connect /run/demo.sock:127.0.0.1:49983`. Reconnect clients after
   restore. Abstract `@kuasar-` targets are reserved.
+- With a matching Runtime Bundle, `--connect` shares one dedicated forwarding
+  relay per running sandbox. Each connection has an independent stream and
+  target. A relay failure disconnects its streams. Reconnect to open a new
+  session. Requests are never replayed. Snapshot capture drains and retires
+  the relay before freezing. Rollback and restore establish fresh transports.
+  Older bundles that exit before the initial greeting use one-shot forwarding.
+  Upgrade guest-runtime first, then Sandboxer. Management, exec, KVM and TAP
+  traffic keep their current paths. See [RFC #617](https://github.com/kuasar-sandbox/sandboxer/issues/617).
 - `sandbox-init`, Init, plugins, exec and restore hooks use the existing runtime
   protocol. The tested `launch.systemd` modes are `off`, `runtime`, and `auto`
   selecting the bundled manager. Image-supplied managers require separate

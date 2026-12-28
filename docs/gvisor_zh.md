@@ -83,6 +83,7 @@ SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提�
 - 根盘采用 overlay，下层使用外部未压缩平铺 EROFS。写层可以使用兼容的无日志 ext4，也可设置 `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`。内置生成器提供稀疏空文件系统，仅当它确实创建了新 overlay 写层时，Sentry 才初始化 `upperdir` 与 `workdir`。新写层在挂载成功后才发布到指定路径，挂载失败会释放临时写层，允许原路径重试。已有写层、外部模板和恢复盘必须能直接使用。暂不支持裸 EROFS 直接作为 E。
 - 最多可配置 8 块具名静态数据盘，可混用单层 ext4 和 EROFS 加 ext4 的 overlay。用 `mounts[].type: disk` 和 `source` 指定盘名，按需填写相对路径 `subpath`。同一盘的多处投影共享文件系统和 I/O 预算。宿主仅通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS 并在内部组装文件系统。所有写盘和内存一起提交快照。Overlay 用量查询仍返回 `UsageUnsupported`。
 - 支持 `empty`、继承的镜像卷及 `tmpfs`，挂载选项用于 tmpfs。可通过 `--connect /run/demo.sock:127.0.0.1:49983` 将宿主 Unix 套接字转发到沙箱服务。恢复后客户端需重连。`@kuasar-` 前缀保留给管理端点。
+- 使用配套 Runtime Bundle 时，每个运行中的沙箱通过一个专用中继承载 `--connect`。每条连接独立开流并连接目标。中继异常退出会断开其承载的连接，客户端重连即可建立新会话。请求不会重放。快照冻结前会排空并回收中继，回滚与恢复使用新的传输连接。旧版运行时若在首次握手返回任何字节前退出，则沿用单次转发。建议先升级 guest-runtime，再升级 Sandboxer。管理、exec、KVM 和 TAP 流量均沿用原路径。参见 [RFC #617](https://github.com/kuasar-sandbox/sandboxer/issues/617)。
 - `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持磁盘槽位、运行期绑定、Workspace、NFS 和 discard。
 - 私有静态 cgroup 支持小数形式的 `allocatable.cpu`、`overhead` 及 `watermark_high`，可省略 cgroup 路径。省略 `resources.startup.memory` 或设为容量。压力控制器调节 `memory.high`，`memory.max` 固定为容量加运行时开销。降低目标值不保证 RSS 立即下降。分别检查 `memory.current`、内存事件与前代 Holder 占用。该路径不使用 virtio balloon 或节点控制器。
 - 托管实例可保留当前盘组，退出后使用匹配的实例和运行标识执行 `reset`，生成可冷启动的制品。
