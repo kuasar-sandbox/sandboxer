@@ -16,7 +16,7 @@ require (
 )
 
 require (
-	github.com/kuasar-sandbox/accelerator v0.4.0
+	github.com/kuasar-sandbox/accelerator v0.5.0
 	github.com/kuasar-sandbox/connector v0.3.1
 	github.com/kuasar-sandbox/guest-runtime v0.3.2
 	github.com/libp2p/go-buffer-pool v0.0.2 // indirect
