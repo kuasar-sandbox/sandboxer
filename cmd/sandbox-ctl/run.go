@@ -348,6 +348,12 @@ func runCmd(args []string) int {
 		fmt.Fprintln(diagnostics, err)
 		return 1
 	}
+	if selected == executor.GVisor && *restoreRef == "" {
+		if err := cfg.Resources.DiffCOW.ValidateSentryDiscard(); err != nil {
+			fmt.Fprintln(diagnostics, err)
+			return 1
+		}
+	}
 	manifestCfg, err := config.LoadManifestConfig(*manifestPath)
 	if err != nil {
 		if !errors.Is(err, manifest.ErrConfigNotProvided) {

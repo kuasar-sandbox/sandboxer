@@ -170,7 +170,12 @@ Make hooks idempotent as activation can precede a later startup failure.
   protocol. The tested `launch.systemd` modes are `off`, `runtime`, and `auto`
   selecting the bundled manager. Image-supplied managers require separate
   qualification. Keep `boot.cmdline` empty. Disk slots, runtime binding,
-  Workspace, NFS and discard remain outside this profile.
+  Workspace and NFS remain outside this profile.
+- Use the default or `resources.diff_cow.discard: auto`. After Sentry
+  commits ext4 data block frees, the private byte bridge can discard complete
+  pages on writable disks. Large runs share the write budget. Retained
+  snapshots keep their data and physical reclamation depends on the backing
+  store. The guest cannot request `manual` mode or issue FITRIM here.
 - A private static cgroup supports fractional `allocatable.cpu`, `overhead`
   and `watermark_high` even with no explicit cgroup path. Omit `resources.startup.memory` or set it to capacity.
   Host pressure adjusts `memory.high` under a fixed capacity-plus-overhead

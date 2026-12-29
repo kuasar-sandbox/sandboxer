@@ -131,3 +131,29 @@ func TestAutoRestoreDefersExecutorSpecificRules(t *testing.T) {
 		t.Fatal("accepted dynamic control on a gVisor snapshot")
 	}
 }
+
+func TestGVisorHostDiscardPolicy(t *testing.T) {
+	c, err := Load(writeYAML(t, minimalCold))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"", "auto", "manual"} {
+		c.Resources.DiffCOW.Discard = mode
+		for _, selected := range []string{executor.GVisor, executor.KVM} {
+			policy := ForExecutor(selected)
+			for _, validate := range []func(*SandboxConfig) error{policy.ValidateCold, policy.ValidateRuntime} {
+				err := validate(c)
+				if selected == executor.GVisor && mode == "manual" {
+					if err == nil || !strings.Contains(err.Error(), "discard=manual") {
+						t.Fatalf("manual: %v", err)
+					}
+				} else if err != nil {
+					t.Fatalf("%s %q: %v", selected, mode, err)
+				}
+				if c.Resources.DiffCOW.Discard != mode {
+					t.Fatal("validation changed discard presence")
+				}
+			}
+		}
+	}
+}
