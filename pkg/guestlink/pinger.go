@@ -390,6 +390,19 @@ func OpenMUXViaRestore(client *HostClient, epoch uint32, network *proto.NetworkS
 // OpenMUXViaRestoreContext is OpenMUXViaRestore with cancellation covering
 // both the pre-request CONNECT/OK retry window and the one-shot restore_ack.
 func OpenMUXViaRestoreContext(ctx context.Context, client *HostClient, epoch uint32, network *proto.NetworkSpec, deadline time.Duration) (net.Conn, proto.StdioSpec, error) {
+	return OpenMUXViaRestoreFilesContext(ctx, client, epoch, network, nil, deadline)
+}
+
+// OpenMUXViaRestoreFilesContext preserves the original one-shot handshake.
+// A file refresh uses a distinct request, with no fallback on rejection.
+func OpenMUXViaRestoreFilesContext(ctx context.Context, client *HostClient, epoch uint32, network *proto.NetworkSpec, files *proto.NetworkFiles, deadline time.Duration) (net.Conn, proto.StdioSpec, error) {
+	kind := proto.TypeRestore
+	if files != nil {
+		if err := files.Validate(); err != nil {
+			return nil, proto.StdioSpec{}, err
+		}
+		kind = proto.TypeRestoreNetworkFiles
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -404,10 +417,11 @@ func OpenMUXViaRestoreContext(ctx context.Context, client *HostClient, epoch uin
 	// the send; this does not bound propagation or guest scheduling delay.
 	rawConn := conn
 	resultConn, spec, err := finishOpenMUX(rawConn, &proto.Message{
-		Type:        proto.TypeRestore,
-		Epoch:       epoch,
-		WallclockNs: time.Now().UnixNano(),
-		Network:     network,
+		Type:         kind,
+		NetworkFiles: files,
+		Epoch:        epoch,
+		WallclockNs:  time.Now().UnixNano(),
+		Network:      network,
 	}, proto.TypeRestoreAck)
 	if !stopCancel() {
 		_ = rawConn.Close()

@@ -22,6 +22,9 @@ func TestUsageReusableConnectionAndDeadlineMargin(t *testing.T) {
 				return
 			}
 			req := msg.UsageRequest
+			if req.ManagedOverlayV1 != (conns.Load() == 2) {
+				t.Error("unexpected managed overlay capability")
+			}
 			if req.ReadBudgetNS <= 0 || req.ReadBudgetNS >= int64(time.Second) {
 				t.Error("Guest budget consumed Host deadline")
 			}
@@ -45,6 +48,7 @@ func TestUsageReusableConnectionAndDeadlineMargin(t *testing.T) {
 		t.Fatal("connection was not reused")
 	}
 	u.Close()
+	u.ManagedOverlayV1 = true
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if _, err := u.Read(ctx, "epoch", 20); err != nil {

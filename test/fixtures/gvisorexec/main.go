@@ -115,14 +115,17 @@ func pack(dir, lower, upper, kernel, runtime, systemd string) error {
 	if err != nil {
 		return err
 	}
+	direct := os.Getenv("GVISOR_TEST_EXT4_ROOT") == "1"
 	var image string
-	err = wrap(lower, func(src sparse.Source) error {
-		var err error
-		image, err = publish(dir, "image", src)
-		return err
-	})
-	if err != nil {
-		return err
+	if !direct || os.Getenv("GVISOR_TEST_DISKS") == "1" {
+		err = wrap(lower, func(src sparse.Source) error {
+			var err error
+			image, err = publish(dir, "image", src)
+			return err
+		})
+		if err != nil {
+			return err
+		}
 	}
 	cfg := &config.PortableSandboxConfig{
 		Version: config.PortableSandboxConfigVersion,
@@ -141,9 +144,18 @@ func pack(dir, lower, upper, kernel, runtime, systemd string) error {
 			Plugin: []config.PortablePluginConfig{{Exec: "/bin/busybox", Args: []string{"sh", "-c", plugin}, Restart: "never", LifecycleHook: true}},
 		},
 	}
+	if direct {
+		cfg.Boot.Root = config.PortableRootConfig{Base: "self"}
+	}
 	if os.Getenv("GVISOR_TEST_NETWORK") == "1" {
 		cfg.Network = config.PortableNetworkConfig{Enabled: true, Interface: "eth0"}
 		cfg.Launch.Plugin[0].Args[2] += " network"
+		switch os.Getenv("GVISOR_TEST_RECONFIGURE") {
+		case "wildcard":
+			cfg.Launch.Plugin[0].Args[2] += " wildcard"
+		case "udp":
+			cfg.Launch.Plugin[0].Args[2] += " wildcard bound-udp"
+		}
 	}
 	if os.Getenv("GVISOR_TEST_DISKS") == "1" {
 		cfg.Launch.Plugin[0].Args[2] += " disks"
@@ -174,6 +186,19 @@ func pack(dir, lower, upper, kernel, runtime, systemd string) error {
 			}
 		}
 		mounts = append(mounts, config.MountConfig{Type: "tmpfs", Target: "/scratch"}, config.MountConfig{Type: "empty", Target: "/empty"})
+		if direct {
+			// A cold disk base must be an artifact, not a local raw image.
+			if err := wrap(upper, func(src sparse.Source) error {
+				ref, err := publish(dir, "image", src)
+				if err != nil {
+					return err
+				}
+				root = config.RootConfig{Base: "file://" + dir + "/" + strings.TrimPrefix(ref, "file://")}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		data, err := yaml.Marshal(map[string]any{
 			"boot":   map[string]any{"root": root, "disks": disks},
 			"mounts": mounts, "init": cfg.Init, "launch": cfg.Launch,

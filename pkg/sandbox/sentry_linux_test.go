@@ -32,8 +32,13 @@ func TestSentryRuntimePreflight(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
+	direct := valid()
+	direct.Disks[0].Overlay = false
+	if err := validateSentryRuntime(direct); err != nil {
+		t.Fatal(err)
+	}
 	for name, change := range map[string]func(*RuntimeSpec){
-		"writable root":    func(s *RuntimeSpec) { s.Disks[0].Overlay = false },
+		"missing root":     func(s *RuntimeSpec) { s.Disks = nil },
 		"unnamed disk":     func(s *RuntimeSpec) { s.Disks = append(s.Disks, RuntimeDiskSpec{}) },
 		"slot":             func(s *RuntimeSpec) { s.Disks[0].Slot = true },
 		"tap":              func(s *RuntimeSpec) { s.Network.TAP = "tap0" },
@@ -163,6 +168,22 @@ func TestSentryQueueArguments(t *testing.T) {
 	cmd = &exec.Cmd{Args: []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "id"}, ExtraFiles: make([]*os.File, 3)}
 	attachSentryQueue(cmd, p)
 	if !slices.Equal(cmd.Args, []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "--kuasar-tap-fd=6", "--kuasar-net=192.0.2.2/24," + p.NetMAC + ",192.0.2.1,1400", "id"}) {
+		t.Fatal(cmd.Args)
+	}
+}
+
+func TestSentryQueueReconfigurationIsRestoreOnly(t *testing.T) {
+	p := VMParams{ReconfigureSentryNetwork: true, NetMAC: "02:00:00:00:00:01",
+		SnapCfg: &config.SandboxConfig{Network: config.NetworkConfig{IP: "198.51.100.2/32", Nexthop: "198.51.100.1", MTU: 1380}}}
+	cmd := &exec.Cmd{Args: []string{"runsc", "run", "id"}}
+	attachSentryQueue(cmd, p)
+	if slices.Contains(cmd.Args, "--kuasar-reconfigure-network") {
+		t.Fatal(cmd.Args)
+	}
+	p.SentryImages = &gvisorstate.Images{}
+	cmd = &exec.Cmd{Args: []string{"runsc", "restore", "id"}}
+	attachSentryQueue(cmd, p)
+	if !slices.Equal(cmd.Args, []string{"runsc", "restore", "--kuasar-tap-fd=3", "--kuasar-net=198.51.100.2/32," + p.NetMAC + ",198.51.100.1,1380", "--kuasar-reconfigure-network", "id"}) {
 		t.Fatal(cmd.Args)
 	}
 }

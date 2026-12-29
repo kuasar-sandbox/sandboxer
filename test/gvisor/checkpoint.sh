@@ -12,8 +12,15 @@
 # a root fixture prepared for systemd, or PREPARE_ONLY=1 to just pack E.
 # Set GVISOR_TEST_NETWORK=1 to also exercise a replacement Ethernet TAP
 # on each restore. Requires iproute2 and privileges for a private network namespace.
+# GVISOR_TEST_NETWORK_FILES=preserve|refresh|modified|overmount|legacy extends NETWORK=1
+# with an isolated DNS peer. Run legacy with a pre-refresh runtime bundle.
+# Add GVISOR_TEST_RECONFIGURE=wildcard for an IP, gateway and MTU change,
+# or tcp / udp to verify refusal for an explicitly bound socket and retry.
 # GVISOR_TEST_DISKS=1 starts a cold mkfs root with eight mixed data
 # disks, subpaths, transient mounts and two loopback forwards.
+# GVISOR_TEST_EXT4_ROOT=1 uses a populated, journal-free ext4 root as the
+# second argument, with static /bin/busybox and /bin/sh. In this mode only
+# GVISOR_TEST_DISKS=1 needs an EROFS lower for the additional overlay disks.
 # GVISOR_TEST_RETAIN=1 exercises managed retirement and Reset.
 set -euo pipefail
 umask 077
@@ -42,12 +49,24 @@ CTL="$BIN/sandbox-ctl"
 RUN_PID=""
 NETNS=""
 PEER=""
+DNS_PEER=""
 NETCMD=()
 SID="gv-$BASHPID"
 TARGET=(--sandbox-id "$SID" --path-id gv --run-root "$WORK/run")
 START=("${TARGET[@]}" --base-root "$WORK/base" --enable-checkpoint --config "$WORK/host.yaml" --tty=false)
 DISKS=${GVISOR_TEST_DISKS:-0}
 RETAIN=${GVISOR_TEST_RETAIN:-0}
+RECONFIGURE=${GVISOR_TEST_RECONFIGURE:-}
+GUEST_IP=192.0.2.2
+case "$RECONFIGURE" in
+    "") ;;
+    wildcard|tcp|udp)
+        [[ ${GVISOR_TEST_NETWORK:-0} == 1 && $RETAIN == 0 ]] || {
+            echo "reconfiguration test needs GVISOR_TEST_NETWORK=1 and GVISOR_TEST_RETAIN=0" >&2
+            exit 2
+        };;
+    *) echo "bad GVISOR_TEST_RECONFIGURE" >&2; exit 2;;
+esac
 if ((RETAIN)); then START+=(--retain-instance test-instance); fi
 if ((DISKS)); then
     START+=(--connect "$WORK/49983:127.0.0.1:49983" --connect "$WORK/49999:127.0.0.1:49999")
@@ -71,6 +90,10 @@ cleanup() {
     if [[ -n $RUN_PID ]]; then
         kill -TERM "$RUN_PID" 2>/dev/null
         wait "$RUN_PID" 2>/dev/null
+    fi
+    if [[ -n $DNS_PEER ]]; then
+        kill "$DNS_PEER" 2>/dev/null
+        wait "$DNS_PEER" 2>/dev/null
     fi
     if [[ -n $PEER ]]; then
         kill "$PEER" 2>/dev/null
@@ -115,6 +138,7 @@ cfg = json.loads(p.read_text())
 p.with_name("kvm.yaml").write_text(json.dumps(cfg))
 cfg["network"]["hostname"] = "ks-disk-test"
 cfg["resources"]["allocatable"]["cpu"] = 0.5
+cfg["usage"] = {"enabled": True, "sample_interval": "250ms", "flush_interval": "5s"}
 cfg["resources"]["overhead"] = {"memory": "48MiB"}
 cfg["resources"]["watermark_high"] = {"ratio": 0.75}
 cfg["resources"]["diff_cow"] = {"write_bandwidth_per_disk": "128MiB", "read_iops_per_disk": 10000}
@@ -131,45 +155,80 @@ if [[ ${GVISOR_TEST_NETWORK:-0} == 1 ]]; then
     NETNS=${WORK##*/}
     NETCMD=(nsenter --net="/run/netns/$NETNS")
     ip -n "$NETNS" link set lo up
-    "${NETCMD[@]}" python3 -I -u - >"$WORK/peer.log" 2>&1 <<'PY' &
-import socket
+    if [[ $RECONFIGURE == wildcard ]]; then
+        ip -n "$NETNS" addr add 203.0.113.1/32 dev lo
+    fi
+    "${NETCMD[@]}" python3 -I -u - "$RECONFIGURE" >"$WORK/peer.log" 2>&1 <<'PY' &
+import socket, sys
+move = sys.argv[1] == "wildcard"
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-    s.bind(("0.0.0.0", 18081))
+    s.bind(("203.0.113.1" if move else "0.0.0.0", 18081))
     while True:
         msg, peer = s.recvfrom(256)
-        assert peer[0] == "192.0.2.2"
+        assert peer[0] == ("198.51.100.2" if move and msg != b"cold" else "192.0.2.2")
         print(msg.decode())
         s.sendto(msg, peer)
 PY
     PEER=$!
 fi
 
+if [[ -n ${GVISOR_TEST_NETWORK_FILES:-} ]]; then
+    [[ -n $NETNS && $DISKS == 0 && $RETAIN == 0 ]]
+    source test/gvisor/network_files.sh
+    network_files_setup
+fi
+reject_network() {
+    local n=$1 name=$2 reason=$3 rc=0
+    shift 3
+    local runid="$name-$n-$#"
+    local retain=()
+    if ((RETAIN)); then retain+=(--retain-instance test-instance); fi
+    timeout -k 3 25 "${NETCMD[@]}" "$CTL" run "${TARGET[@]}" --base-root "$WORK/base" \
+        --enable-checkpoint --config "$WORK/$name.yaml" --tty=false --restore "$SNAPSHOT" \
+        "${retain[@]}" --run-id "$runid" "$@" >"$WORK/$runid.log" 2>&1 || rc=$?
+    [[ $rc -gt 0 && $rc -lt 124 ]]
+    grep -Fqi "$reason" "$WORK/$runid.log"
+}
+
 replace_tap() {
     local n=$1
     if ((n)); then "${NETCMD[@]}" ip tuntap del dev "tap$((n-1))" mode tap; fi
     "${NETCMD[@]}" ip tuntap add dev "tap$n" mode tap
-    ip -n "$NETNS" addr add 192.0.2.1/30 dev "tap$n"
-    ip -n "$NETNS" link set "tap$n" mtu 1400 up
-    python3 -I - "$WORK/host.yaml" "$n" <<'PY'
+    local host=192.0.2.1 mtu=1400
+    if [[ $RECONFIGURE == wildcard && $n != 0 ]]; then
+        host=198.51.100.1
+        mtu=1380
+        GUEST_IP=198.51.100.2
+    fi
+    ip -n "$NETNS" addr add "$host/30" dev "tap$n"
+    ip -n "$NETNS" link set "tap$n" mtu "$mtu" up
+    python3 -I - "$WORK/host.yaml" "$n" "$RECONFIGURE" "$DNS_PEER" <<'PY'
 from pathlib import Path
 import json, sys
 path, n = Path(sys.argv[1]), sys.argv[2]
 cfg = json.loads(path.read_text())
 cfg["network"] = dict(tap="tap"+n, ip="192.0.2.2/30", nexthop="192.0.2.1",
-                      mac="02:00:00:00:00:01", mtu=1400, hostname="ks-net-test")
+                      mac="02:00:00:00:00:01", mtu=1400, hostname="epoch-" + n if sys.argv[4] else "ks-net-test")
 path.write_text(json.dumps(cfg))
 cfg["network"]["mtu"] = 1390
 path.with_name("bad-mtu.yaml").write_text(json.dumps(cfg))
+if n != "0" and sys.argv[3]:
+    cfg["network"].update(ip="198.51.100.2/32", nexthop="198.51.100.1", mtu=1380)
+    path.with_name("moved.yaml").write_text(json.dumps(cfg))
+    if sys.argv[3] == "wildcard":
+        path.write_text(json.dumps(cfg))
+    cfg["network"]["mac"] = "02:00:00:00:00:02"
+    path.with_name("bad-mac.yaml").write_text(json.dumps(cfg))
 PY
     if ((n)); then
-        local rc=0
-        local retain=()
-        if ((RETAIN)); then retain+=(--retain-instance test-instance); fi
-        timeout -k 3 25 "${NETCMD[@]}" "$CTL" run "${TARGET[@]}" --base-root "$WORK/base" \
-            --enable-checkpoint --config "$WORK/bad-mtu.yaml" --tty=false --restore "$SNAPSHOT" \
-            "${retain[@]}" --run-id "bad-$n" >"$WORK/bad-$n.log" 2>&1 || rc=$?
-        [[ $rc -gt 0 && $rc -lt 124 ]]
-        grep -qi 'network identity mismatch' "$WORK/bad-$n.log"
+        reject_network "$n" bad-mtu 'network identity mismatch'
+        if [[ $n == 1 && -n $RECONFIGURE ]]; then
+            reject_network "$n" moved 'network identity mismatch'
+            reject_network "$n" bad-mac 'network identity mismatch' --sentry-reconfigure-network
+            if [[ $RECONFIGURE != wildcard ]]; then
+                reject_network "$n" moved 'incompatible with saved socket bindings' --sentry-reconfigure-network
+            fi
+        fi
     fi
 }
 
@@ -182,6 +241,14 @@ start() {
     if [[ -n $NETNS ]]; then replace_tap "$generation"; fi
     export GVISOR_FORWARD_LOG="$WORK/forward-$generation"
     local args=("${START[@]}")
+    if [[ -n $DNS_PEER ]]; then
+        network_files_prepare "$generation"
+        args+=(--config "$WORK/host.yaml:$WORK/network-files.yaml")
+    fi
+    # Generation two must restore the new identity in strict mode.
+    if [[ $RECONFIGURE == wildcard && $generation == 1 ]]; then
+        args+=(--sentry-reconfigure-network)
+    fi
     if ((DISKS && generation == 0)); then
         args+=(--config "$WORK/host.yaml:$WORK/inputs/disks.yaml")
     fi
@@ -237,6 +304,39 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     list(pool.map(check, ["49983", "49999"] * 8))
 PY
     [[ $(wc -l <"$GVISOR_FORWARD_LOG") == 1 ]]
+    # Compare logical occupancy against independent reads through each
+    # workload mount. Two projections of d0 and d1 must not double count.
+    guest stat -f -c '%b %f %S %s' / /d{0..7} >"$WORK/blocks-$generation"
+    local deadline=$((SECONDS + 10))
+    while true; do
+        "$CTL" usage "${TARGET[@]}" --base-root "$WORK/base" >"$WORK/usage-$generation.json"
+        if python3 -I - "$WORK" "$generation" <<'USAGE'
+import json, pathlib, sys
+work, n = pathlib.Path(sys.argv[1]), sys.argv[2]
+live = json.loads((work / ("usage-" + n + ".json")).read_text())["live"]
+sources = {r["name"]: r for r in live["counters"] + live["gauges"]}
+assert not any(name.startswith(("ch.", "guest.")) for name in sources)
+expected = ["filesystem.root"] + ["filesystem.disk-" + str(i) for i in range(8)]
+rows = (work / ("blocks-" + n)).read_text().splitlines()
+assert len(rows) == len(expected)
+if not all(sources.get(key, {}).get("status") == "ok" for key in expected + ["gvisor.cpu", "gvisor.memory"]):
+    sys.exit(1)
+assert {name for name in sources if name.startswith("filesystem.")} == set(expected)
+for name, row in zip(expected, rows):
+    blocks, free, fragment, block = map(int, row.split())
+    observed = int(sources[name]["last_value_bytes"])
+    if observed != (blocks - free) * (fragment or block):
+        sys.exit(1)
+cpu = int(sources["gvisor.cpu"]["known_total_ns"])
+memory = int(sources["gvisor.memory"]["last_value_bytes"])
+if cpu <= 0 or memory <= 0:
+    sys.exit(1)
+print("PASS usage generation", n, "CPU ns", cpu, "memory bytes", memory, "9 filesystems")
+USAGE
+        then break; fi
+        ((SECONDS < deadline)) || { cat "$WORK/blocks-$generation" "$WORK/usage-$generation.json" >&2; return 1; }
+        sleep .25
+    done
 }
 verify() {
     local generation=$1 deadline=$((SECONDS + 10))
@@ -248,6 +348,9 @@ verify() {
         sleep .5
     done
     guest test -s /run/lifecycle-probe/plugin.ready
+    if [[ ${GVISOR_TEST_EXT4_ROOT:-0} == 1 ]]; then
+        [[ $(guest stat -f -c %t /) == ef53 ]]
+    fi
     guest cat /work/epochs >"$WORK/epochs-$generation"
     guest cat /run/lifecycle-probe/plugin.events >"$WORK/events-$generation"
     guest cat /work/shared-state >"$WORK/shared-$generation"
@@ -276,15 +379,20 @@ size = 3 * 4096
 assert shared == (pattern * (size // len(pattern) + 1))[:size], (generation, len(shared))
 PY
     if [[ -n $NETNS ]]; then
-        [[ $(guest hostname) == ks-net-test ]]
-        "${NETCMD[@]}" python3 -I - <<'PY'
-import os, socket
-with socket.create_connection(("192.0.2.2", 18080), 3) as s:
+        if [[ -z $DNS_PEER ]]; then [[ $(guest hostname) == ks-net-test ]]; fi
+        "${NETCMD[@]}" python3 -I - "$GUEST_IP" "$RECONFIGURE" <<'PY'
+import os, socket, sys
+if sys.argv[2] in ("wildcard", "udp"):
+    with socket.socket() as sock:
+        sock.settimeout(3)
+        assert sock.connect_ex((sys.argv[1], 18083)) != 0, "loopback listener exposed"
+with socket.create_connection((sys.argv[1], 18080), 3) as s:
     data = os.urandom(16)
     s.sendall(data)
     assert s.makefile("rb").read(16) == data
 PY
     fi
+    if [[ -n $DNS_PEER ]]; then network_files_verify "$generation"; fi
     if ((DISKS)); then verify_disks "$generation"; fi
     if ((generation)); then
         [[ $(guest cat /work/disk-generation) == "$generation" ]]
@@ -379,9 +487,11 @@ if ((RETAIN)); then
     RUN_PID=""
     echo "PASS managed retirement, stale owner rejection, idempotent Reset and cold restart"
 fi
+if [[ ${GVISOR_TEST_EXT4_ROOT:-0} == 1 ]]; then echo "PASS writable ext4 root and StatFS across two restores"; fi
 if ((DISKS)); then echo "PASS eight mixed disks, multi-projection, tmpfs, empty and concurrent loopback forwarding"; fi
 if [[ -n $NETNS ]]; then
     [[ $(wc -l <"$WORK/peer.log") == 3 ]]
+    if [[ -n $RECONFIGURE ]]; then echo "PASS network reconfiguration and retry ($RECONFIGURE)"; fi
     echo "PASS gVisor TAP rebind, restore-hook UDP, TCP listener and incompatible MTU rejection"
 fi
 echo "PASS gVisor anonymous memory, MAP_SHARED, unlinked fd across two generations, lifecycle hooks, restore signals and executor selection"

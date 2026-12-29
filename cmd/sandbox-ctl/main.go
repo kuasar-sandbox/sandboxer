@@ -129,7 +129,7 @@ Usage:
                         [--tty] [--console off|default|file=PATH|journald=TAG[,FIELD=VALUE...]]
                         [--log-to default|journald=TAG[,FIELD=VALUE...]]
                         [--ping-fatal-threshold N] [--stats-interval <dur>]
-                        [--ready-fd N] [--sentry-network-fd N]
+                        [--ready-fd N] [--sentry-network-fd N] [--sentry-reconfigure-network]
   sandbox-ctl reset     --checkpoint-dir <dir> --sandbox-id <sid>
                         --instance-id <instance-id> --run-id <run-id>
                         --operation-id <id> [--manifest-config <path>] [--json]
@@ -209,6 +209,9 @@ the complete boot definition from --config; it never applies to --restore.
 --from and --restore are mutually exclusive. With a gVisor TAP,
 --sentry-network-fd writes "network_ready\n" on a dedicated Unix stream socket
 and waits up to 30s for "ok\n" before guest launch or restore.
+--sentry-reconfigure-network allows one gVisor TAP restore to change IPv4,
+prefix, gateway or MTU. Keep the MAC. Incompatible saved binds fail the
+address change. Omit the option for strict identity matching.
 --ready-fd writes the one-shot startup wire
 "control_ready\nready\n" to an inherited fd and closes that fd after
 ready; run itself continues to own the sandbox and remains blocked. SandboxID is the

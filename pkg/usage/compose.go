@@ -6,6 +6,7 @@ import (
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
+	"golang.org/x/sys/unix"
 )
 
 func memoryUsed(m proto.UsageMemory, balloon uint64) (uint64, error) {
@@ -30,8 +31,12 @@ func memoryUsed(m proto.UsageMemory, balloon uint64) (uint64, error) {
 	return used - balloon, nil
 }
 
-func filesystemUsed(f proto.UsageFilesystem) (uint64, error) {
-	if f.Status != proto.UsageOK || f.Blocks == nil || f.BFree == nil || f.BlockSize == nil || f.FragmentSize == nil || f.Type == nil || *f.Type != 0xef53 {
+func filesystemUsed(f proto.UsageFilesystem, overlay bool) (uint64, error) {
+	want := uint64(unix.EXT4_SUPER_MAGIC)
+	if overlay {
+		want = unix.OVERLAYFS_SUPER_MAGIC
+	}
+	if f.Status != proto.UsageOK || f.Blocks == nil || f.BFree == nil || f.BlockSize == nil || f.FragmentSize == nil || f.Type == nil || *f.Type != want {
 		return 0, errors.New("filesystem fields unavailable")
 	}
 	unit := *f.FragmentSize

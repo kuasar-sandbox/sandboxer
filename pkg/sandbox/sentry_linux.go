@@ -67,8 +67,12 @@ func ValidateSentryLaunch(c *config.SandboxConfig, forwards []ForwardSpec) error
 }
 
 func validateSentryDisks(c *config.SandboxConfig) error {
-	if c.Boot.Root.Overlay == nil || len(c.Boot.Disks) > config.MaxDataDisks {
-		return errors.New("gvisor requires an overlay root and a valid data disk count")
+	if len(c.Boot.Disks) > config.MaxDataDisks {
+		return errors.New("gvisor: too many data disks")
+	}
+	root := c.Boot.Root
+	if root.Single() && root.Base == "" && root.DiffTemplate == "" && root.Diff == "" {
+		return errors.New("gvisor: single ext4 root requires a populated source")
 	}
 	for _, d := range c.Boot.Disks {
 		if d.PureBlock && d.Overlay != nil {
@@ -85,8 +89,8 @@ func validateSentryRuntime(s RuntimeSpec) error {
 	if runtime.GOARCH != "amd64" {
 		return errors.New("gvisor requires linux/amd64")
 	}
-	if len(s.Disks) == 0 || !s.Disks[0].Overlay || len(s.Disks) > 1+config.MaxDataDisks {
-		return errors.New("gvisor requires an overlay root and a valid data disk count")
+	if len(s.Disks) == 0 || len(s.Disks) > 1+config.MaxDataDisks {
+		return errors.New("gvisor requires a root and a valid data disk count")
 	}
 	for i, d := range s.Disks {
 		if d.Slot || (i > 0 && d.Name == "") {
@@ -296,7 +300,12 @@ func attachSentryQueue(cmd *exec.Cmd, p VMParams) {
 		identity = sentrynet.Identity(p.SnapCfg.Network, p.NetMAC)
 	}
 	last := len(cmd.Args) - 1
-	cmd.Args = append(cmd.Args[:last], fmt.Sprintf("--kuasar-tap-fd=%d", 3+len(cmd.ExtraFiles)), "--kuasar-net="+identity, cmd.Args[last])
+	id := cmd.Args[last]
+	cmd.Args = append(cmd.Args[:last], fmt.Sprintf("--kuasar-tap-fd=%d", 3+len(cmd.ExtraFiles)), "--kuasar-net="+identity)
+	if p.SentryImages != nil && p.ReconfigureSentryNetwork {
+		cmd.Args = append(cmd.Args, "--kuasar-reconfigure-network")
+	}
+	cmd.Args = append(cmd.Args, id)
 }
 
 func (s *sentryProcess) run(ctx context.Context, files []*os.File, args ...string) error {
@@ -317,9 +326,9 @@ func (s *sentryProcess) bind(ctx context.Context, disks []DiskBackend, cfg *conf
 	if err := s.disks.open(ctx, disks, cfg, ioctl); err != nil {
 		return err
 	}
-	files, args := s.disks.arguments(nil)
-	if fresh != 0 {
-		args = append(args, fmt.Sprintf("--kuasar-fresh=%d", fresh))
+	files, args, err := s.disks.arguments(nil, fresh)
+	if err != nil {
+		return err
 	}
 	return s.run(ctx, files, args...)
 }
@@ -500,7 +509,10 @@ func (s *sentryProcess) restoreCommand(ctx context.Context) (*exec.Cmd, error) {
 		return nil, err
 	}
 	s.imageFiles = files
-	fds, args := s.disks.arguments(files.Dir())
+	fds, args, err := s.disks.arguments(files.Dir(), 0)
+	if err != nil {
+		return nil, err
+	}
 	cmd := s.command(ctx, append(args, s.id)...)
 	cmd.ExtraFiles = fds
 	return cmd, nil

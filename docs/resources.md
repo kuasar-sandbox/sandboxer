@@ -415,6 +415,8 @@ subtracted across runs.
 
 | Name | Source and meaning |
 |---|---|
+| `gvisor.cpu` | Dedicated cgroup v2 `cpu.stat usage_usec` above the run baseline, converted to ns |
+| `gvisor.memory` | Dedicated cgroup v2 `memory.current` in bytes, including charged runtime and cache memory |
 | `guest.cpu` | CH process `/proc/PID/stat` `guest_time` |
 | `guest.vcpu.N` | Validated `vcpuN` task's `guest_time` |
 | `ch.cpu`, `sandbox_ctl.cpu` | Respective process `utime + stime` |
@@ -422,6 +424,13 @@ subtracted across runs.
 | `filesystem.root`, `filesystem.disk-N` | Occupancy of one managed writable ext4 filesystem |
 | `ch.rss_anon`, `ch.rss_file` | CH status `RssAnon`, `RssFile`, separately |
 | `sandbox_ctl.rss_anon`, `sandbox_ctl.rss_file` | sandbox-ctl status `RssAnon`, `RssFile`, separately |
+
+On gVisor, read `gvisor.*` and `sandbox_ctl.*` separately. No new
+`ch.*`, `guest.cpu`, `guest.vcpu.N` or `guest.memory` readings are produced.
+Saved series remain readable. Missing reads and unobserved CPU tails
+have no zero-value guarantee. Check status and completeness before using
+a counter for billing. Registered overlays report their writable layer's
+logical block usage independent of snapshot or physical allocation.
 
 <a id="cpu-counters"></a>
 

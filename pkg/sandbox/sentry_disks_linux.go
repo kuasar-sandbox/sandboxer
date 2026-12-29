@@ -17,12 +17,14 @@ import (
 // overlay's immutable lower and mutable upper share the same budget.
 type sentryDisks []sentryDisk
 type sentryDisk struct {
-	name   string
-	bridge *gvisorblock.Bridge
+	name         string
+	overlay      bool
+	bridge       *gvisorblock.Bridge
+	lower, upper *os.File // Borrowed from bridge until close.
 }
 
 func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config.SandboxConfig, ctl *vhost.IOController) error {
-	if len(*s) != 0 || cfg == nil || len(disks) != 1+len(cfg.Boot.Disks) || !disks[0].Overlay {
+	if len(*s) != 0 || cfg == nil || len(disks) != 1+len(cfg.Boot.Disks) {
 		return errors.New("gvisor: invalid disk topology")
 	}
 	if err := validateSentryDisks(cfg); err != nil {
@@ -30,11 +32,12 @@ func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config
 	}
 	var next sentryDisks
 	for i, d := range disks {
-		name := ""
+		name, overlay := "", !cfg.SingleDisk()
 		if i > 0 {
-			name = cfg.Boot.Disks[i-1].Name
+			data := cfg.Boot.Disks[i-1]
+			name, overlay = data.Name, data.Overlay != nil
 		}
-		if d.Slot || d.Cow == nil || (i > 0 && name == "") {
+		if d.Slot || d.Cow == nil || d.Overlay != overlay || overlay != (d.Reader != nil) || (i > 0 && name == "") {
 			return errors.Join(fmt.Errorf("gvisor: invalid disk %d", i), next.close())
 		}
 		var budget *vhost.DiskIOBudget
@@ -51,37 +54,68 @@ func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config
 		if err != nil {
 			return errors.Join(fmt.Errorf("gvisor: open disk %d: %w", i, err), next.close())
 		}
-		next = append(next, sentryDisk{name, b})
+		lo, up := b.Files()
+		next = append(next, sentryDisk{name: name, overlay: overlay, bridge: b, lower: lo, upper: up})
 	}
 	*s = next
 	return nil
 }
 
-// Keep the root ABI and restore image descriptor stable. TAP, when
-// present, is appended after all disk handles by attachSentryQueue.
-func (s sentryDisks) arguments(state *os.File) ([]*os.File, []string) {
-	lo, up := s[0].bridge.Files()
-	files := []*os.File{lo, up}
-	args := []string{"kuasar-mount", "--lower-fd=3", "--upper-fd=4"}
+// The declared shape determines the root ABI. A missing lower must not turn
+// an overlay into an ext4 root. State follows the root, data follows state,
+// and attachSentryQueue appends a TAP after all disk handles.
+func (s sentryDisks) arguments(state *os.File, fresh uint16) ([]*os.File, []string, error) {
+	if len(s) == 0 || len(s) > 1+config.MaxDataDisks || fresh>>len(s) != 0 || (state != nil && fresh != 0) {
+		return nil, nil, errors.New("gvisor: invalid disk count or fresh overlay mask")
+	}
+	for i, d := range s {
+		if d.overlay != (d.lower != nil) || d.upper == nil || (!d.overlay && fresh&(1<<i) != 0) || (i > 0 && d.name == "") {
+			return nil, nil, fmt.Errorf("gvisor: invalid disk %d handles or initialization", i)
+		}
+	}
+	files := []*os.File{s[0].upper}
+	args := []string{"kuasar-mount"}
+	prefix := "--"
 	if state != nil {
+		args = []string{"restore", "--direct-io=off", "--background=true"}
+		prefix = "--kuasar-"
+	}
+	if s[0].overlay {
+		files = []*os.File{s[0].lower, s[0].upper}
+		args = append(args, prefix+"lower-fd=3")
+	} else {
+		args = append(args, "--kuasar-root-ext4")
+	}
+	args = append(args, fmt.Sprintf("%supper-fd=%d", prefix, 2+len(files)))
+	if state != nil {
+		args = append(args, fmt.Sprintf("--image-path=/proc/self/fd/%d", 3+len(files)))
 		files = append(files, state)
-		args = []string{"restore", "--direct-io=off", "--background=true", "--image-path=/proc/self/fd/5", "--kuasar-lower-fd=3", "--kuasar-upper-fd=4"}
 	}
 	var specs []string
 	for _, d := range s[1:] {
-		l, u := d.bridge.Files()
 		spec := hex.EncodeToString([]byte(d.name))
-		if l != nil {
+		if d.overlay {
 			spec += fmt.Sprintf(":%d", 3+len(files))
-			files = append(files, l)
+			files = append(files, d.lower)
 		}
 		specs = append(specs, fmt.Sprintf("%s:%d", spec, 3+len(files)))
-		files = append(files, u)
+		files = append(files, d.upper)
 	}
 	if len(specs) > 0 {
 		args = append(args, "--kuasar-disks="+strings.Join(specs, ","))
 	}
-	return files, args
+	if fresh != 0 {
+		args = append(args, fmt.Sprintf("--kuasar-fresh=%d", fresh))
+	}
+	seen := make(map[uintptr]bool, len(files))
+	for _, f := range files {
+		fd := f.Fd()
+		if fd == ^uintptr(0) || seen[fd] {
+			return nil, nil, errors.New("gvisor: closed or duplicate disk or state FD")
+		}
+		seen[fd] = true
+	}
+	return files, args, nil
 }
 
 // On a partial fence the owner rolls back any prepared checkpoint,

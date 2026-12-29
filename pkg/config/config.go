@@ -10,11 +10,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kuasar-sandbox/accelerator/pkg/manifest"
+	abi "github.com/kuasar-sandbox/guest-runtime/pkg/guestabi/proto"
 	"github.com/kuasar-sandbox/sandboxer/internal/executor"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
 	"github.com/kuasar-sandbox/sandboxer/pkg/resource"
@@ -205,7 +207,8 @@ const (
 // Prefetch is a string at the YAML boundary so invalid input survives parsing
 // and can be rejected with a field-specific validation error.
 type RestoreConfig struct {
-	Prefetch string `yaml:"prefetch,omitempty"`
+	NetworkFiles *RestoreNetworkFiles `yaml:"network_files,omitempty"`
+	Prefetch     string               `yaml:"prefetch,omitempty"`
 }
 
 // ParsePrefetchMode validates the public restore.prefetch spelling and returns
@@ -222,6 +225,11 @@ func ParsePrefetchMode(s string) (PrefetchMode, error) {
 }
 
 func (c RestoreConfig) validate() error {
+	if c.NetworkFiles != nil {
+		if err := c.NetworkFiles.Proto().Validate(); err != nil {
+			return err
+		}
+	}
 	_, err := ParsePrefetchMode(c.Prefetch)
 	return err
 }
@@ -1158,6 +1166,9 @@ func (p HostPolicy) validateRuntimeResources(c *SandboxConfig, requireCgroupCapa
 	if _, _, err := c.Usage.Intervals(); err != nil {
 		return err
 	}
+	if c.Restore.NetworkFiles != nil {
+		return errors.New("restore.network_files is only valid for a memory restore")
+	}
 	if err := c.Restore.validate(); err != nil {
 		return err
 	}
@@ -1885,6 +1896,8 @@ func (c *SandboxConfig) ProtoFiles() []proto.FileSpec {
 	out := make([]proto.FileSpec, len(files))
 	for i, f := range files {
 		out[i] = proto.FileSpec{Path: f.Path, Content: f.Content, Mode: f.Mode, Owner: f.Owner, ReadOnly: f.ReadOnly}
+		// The effective entry is ephemeral when an override exists.
+		out[i].ManagedNetwork = abi.IsNetworkFile(f.Path) && slices.ContainsFunc(c.EphemeralFiles, func(e FileConfig) bool { return e.Path == f.Path })
 	}
 	return out
 }

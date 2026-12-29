@@ -121,6 +121,10 @@ type Options struct {
 	// current attachment here. Return an error to abort and clean up the target.
 	// The caller still owns port reconciliation, release and publication.
 	OnSentryNetworkReady func(context.Context) error
+	// ReconfigureSentryNetwork allows a new IPv4 address, prefix, gateway or
+	// MTU for this restoration only. The TAP topology and MAC must match.
+	// The Sentry rejects incompatible saved bindings before restoring sockets.
+	ReconfigureSentryNetwork bool
 
 	checkpointReleaseSources func() error // temporary source pins; writers own the handoff
 }
@@ -373,7 +377,14 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 		return -1, err
 	}
 	snapCfg := *merged
+	// This text belongs only to this handoff. Do not propagate it into
+	// the running host's configuration or future checkpoint descriptions.
+	networkFiles := snapCfg.Restore.NetworkFiles.Proto()
+	snapCfg.Restore.NetworkFiles = nil
 	sentry := opts.Executor == executor.GVisor
+	if opts.ReconfigureSentryNetwork && (!sentry || !sentrynet.Enabled(snapCfg.Network)) {
+		return -1, errors.New("network reconfiguration requires a gvisor snapshot with a TAP")
+	}
 	if opts.OnSentryNetworkReady != nil && (!sentry || !sentrynet.Enabled(snapCfg.Network)) {
 		return -1, errors.New("network activation requires gvisor and a TAP")
 	}
@@ -853,6 +864,8 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 	// waitAPI → /vm.resume → restore{epoch} → local restore normalization.
 	return sandbox.ServeAndWait(sandbox.VMParams{
 		Executor: opts.Executor, SentryImages: images,
+		ReconfigureSentryNetwork: opts.ReconfigureSentryNetwork,
+
 		BaseDir:     sandbox.DefaultBaseDir(opts.BaseRoot, opts.PathID),
 		RunID:       opts.RunID,
 		DiskStorage: opts.storage, DiskCache: cowCache, DiskCurrentRun: opts.CurrentRun, DiskPlan: opts.checkpointPlan,
@@ -964,7 +977,7 @@ func run(ctx context.Context, opts Options) (code int, retErr error) {
 				restoreDeadline = config.NoForcedTimeout
 			}
 			muxSpec, err := openAndEstablishRestoreMUX(func() (net.Conn, proto.StdioSpec, error) {
-				return guestlink.OpenMUXViaRestoreContext(pc.Ctx, pc.Pinger.Client, 1, netSpec, restoreDeadline)
+				return guestlink.OpenMUXViaRestoreFilesContext(pc.Ctx, pc.Pinger.Client, 1, netSpec, networkFiles, restoreDeadline)
 			}, pc.EstablishMUX, pc.NotifyReady)
 			if err != nil {
 				return err

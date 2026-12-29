@@ -26,13 +26,13 @@ image in operator-owned locations, protected from workload writes.
 
 1. Build `make sandbox-ctl` here. The gVisor path needs no CH executable.
 2. Build `make sandbox-init sandbox-runtime` from the matching
-   [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/172) with static
-   Sentry disk projections. Bind the trusted EROFS bundle through `boot.runtime`.
+   [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/175) with static
+   Sentry disk projections and [managed restore files](https://github.com/kuasar-sandbox/guest-runtime/pull/174). Bind the trusted EROFS bundle through `boot.runtime`.
    E cold boot accepts a new basename with the same content identity. Keep
    the absolute binding and contents stable for memory restore.
-3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/22ff492b0eb669f1c9ac483096d8d5b760957b9d/experimental/kuasar)
-   with `kuasar/multidisk.patch` and the ext4 ownership fix at
-   `22ff492b0eb669f1c9ac483096d8d5b760957b9d`. Run
+3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/fe037e23c676cfb44de502f5eb76c7cf221db714/experimental/kuasar)
+   with `kuasar/reconfigure.patch` and `kuasar/root.patch` at
+   `fe037e23c676cfb44de502f5eb76c7cf221db714`. Run
    `bash experimental/kuasar/build.sh executor`. The script checks its generated
    Go source input. Deploy the contents of `out` under the printed
    build directory together. Keep `runsc`, its adjacent `gvisor-bin/` helpers
@@ -114,11 +114,40 @@ For loopback only, omit the network or supply just `network.hostname`. An existi
 network topology. Virtio bandwidth and PPS controls are unsupported.
 
 The SDK acquires the queue using `RuntimeSpec.Network` and finishes addressing
-with `LaunchSpec.Network`. On restore, provide a fresh binding and the same
+with `LaunchSpec.Network`. By default, on restore provide a fresh binding and the same
 guest MAC, IPv4 address, prefix, gateway and MTU. The snapshot retains the
 listener and local socket state. Established external TCP connections must
 reconnect after restore. A pre-commit abort retains the original queue and
 connections. Once committed, wait for source retirement before freeing it.
+
+For one memory restore, `--sentry-reconfigure-network` or
+`RestoreSpec.ReconfigureSentryNetwork` permits a new IPv4 address, prefix,
+gateway and effective MTU on the same NIC and MAC. Supply the complete
+destination identity. The next checkpoint records it. Address changes
+require compatible saved sockets. Wildcard TCP and UDP and loopback are
+supported. Explicit non-loopback local bindings and unrecognized transports
+can prevent a move. Discard a failed target and retry from the original S.
+The caller still owns each port generation and application publication.
+
+Network file contents are independent of hostname and address. Ordinary
+restore keeps the captured files. With a matching host and guest, mark them
+at cold launch by using `ephemeral_files` with the exact paths `/etc/hosts`
+and `/etc/resolv.conf`. Use the following host configuration only on
+memory restore. It also works on KVM with the matching runtime.
+
+```yaml
+restore:
+  network_files:
+    hosts: "127.0.1.1 epoch-1\n"
+    resolv_conf: "nameserver 192.0.2.53\n"
+```
+
+An omitted field preserves the captured bytes and an empty string clears
+the file. The guest checks the original content and the outer, executor
+and primary process mount views before thaw. The original bind and its
+permissions survive. A missing pin, changed file, inaccessible view or
+old guest fails this attempt. Applications may still cache old answers
+or maintain their own private mounts. No other file or init is replayed.
 
 For a port initially held down, use `RuntimeSpec.OnSentryNetworkReady` and
 `RestoreSpec.OnSentryNetworkReady`. Both callbacks run after Sentry configures
@@ -138,7 +167,10 @@ Make hooks idempotent as activation can precede a later startup failure.
 
 ## Compatibility and operational limits
 
-- Use an overlay root with an external, flat, uncompressed EROFS lower.
+- For a single writable root, supply a pre-populated compatible journal-free
+  ext4 disk as `boot.root.base` without an overlay. A blank `mkfs://ext4`
+  root lacks userspace. Keep the original root layout on memory restore.
+- For an overlay root, use an external, flat, uncompressed EROFS lower.
   Supply a compatible journal-free ext4 upper or use
   `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`. The built-in
   generator produces a sparse, empty filesystem. Only when it actually
@@ -153,7 +185,10 @@ Make hooks idempotent as activation can precede a later startup failure.
   filesystem and an I/O budget. Sentry interprets and assembles filesystems
   with DirectFS disabled. The host exports private, fixed-size FUSE objects.
   All writable disks participate in the same checkpoint with memory.
-  Overlay usage reporting still returns `UsageUnsupported`.
+  With a matching guest, `usage.enabled` reports the logical occupancy of
+  each managed disk once, including overlays. Old guests may report
+  unsupported. See [resource accounting](resources.md) for the separate
+  `gvisor.cpu` and `gvisor.memory` series.
 - Use `empty`, inherited image volumes and `tmpfs` for internal mounts.
   Mount options apply to tmpfs. Forward a host Unix socket to a guest service
   with `--connect /run/demo.sock:127.0.0.1:49983`. Reconnect clients after
@@ -202,3 +237,11 @@ subpaths, internal mounts, loopback forwarding and a private static cgroup.
 Add `GVISOR_TEST_RETAIN=1` for managed retirement and idempotent Reset.
 
 Set `GVISOR_TEST_NETWORK=1` with iproute2, nsenter and network namespace privileges to exercise a replacement TAP, wrong-MTU rejection, a restored TCP listener and a UDP-dependent hook on both restores.
+
+Use `GVISOR_TEST_NETWORK=1` with `GVISOR_TEST_RECONFIGURE=wildcard|tcp|udp`
+to test a move or a conflicting bind. For the managed file tests, choose
+`GVISOR_TEST_NETWORK_FILES=preserve|refresh|modified|overmount|legacy`
+with networking and the default disk set. Use the old guest only for
+`legacy`. The refresh case can run together with `wildcard`. With
+`GVISOR_TEST_EXT4_ROOT=1` supply a populated ext4 root as the second
+argument. The eight-disk test compares each filesystem with in-guest StatFS.
