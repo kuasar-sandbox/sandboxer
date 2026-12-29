@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/pkg/artifact"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
+	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorblock"
 	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
 )
 
@@ -180,6 +182,9 @@ func (r *Runtime) ListDataDisks(ctx context.Context) (DiskStateReport, error) {
 	}
 	r.diskStateMu.RLock()
 	defer r.diskStateMu.RUnlock()
+	if h := r.diskSnapshot; h != nil && h.sentry != nil && h.sentry.disks.pending() {
+		return DiskStateReport{}, fmt.Errorf("%w: slot activation pending", ctl.ErrDiskPending)
+	}
 	out := DiskStateReport{Disks: make([]ctl.DiskState, len(r.diskInventory))}
 	for i, entry := range r.diskInventory {
 		out.Disks[i] = entry.DiskState
@@ -295,6 +300,19 @@ func (r *Runtime) BindDisk(ctx context.Context, req BindDiskRequest) (err error)
 			return fmt.Errorf("%w: disk published, current-run directory sync pending: %w", ctl.ErrDiskPending, err)
 		}
 	}
+	// Keep post-commit failures out of the rollback path. An uncertain
+	// reply may already have installed this exact writer in the Sentry.
+	if h.sentry != nil {
+		slot := h.sentry.disks[ordinal+1].slot
+		if slot.pending {
+			if err := h.sentry.activate(ctx, ordinal); err != nil {
+				return fmt.Errorf("%w: activate slot %q: %w", ctl.ErrDiskPending, entry.Name, err)
+			}
+			r.diskStateMu.Lock()
+			slot.pending = false
+			r.diskStateMu.Unlock()
+		}
+	}
 	return nil
 }
 
@@ -326,6 +344,9 @@ func (r *Runtime) publishDiskSlotWithAccess(ctx context.Context, entry diskEntry
 	// the VM, releasing them on shutdown, rather than permanently borrowing a
 	// caller's HTTP request context.
 	readCtx, cancel := context.WithCancel(VMLifecycleContext(r.lifeCtx))
+	if h.sentry != nil {
+		readCtx = diskpolicy.WithOpaque(readCtx)
+	}
 	stopCancel := context.AfterFunc(ctx, cancel)
 	defer func() {
 		stopCancel()
@@ -416,11 +437,33 @@ func (r *Runtime) publishDiskSlotWithAccess(ctx context.Context, entry diskEntry
 	entry.liveAttempt = ""
 	entry.sourceID = sourceID
 	entry.SizeBytes = &size
+	// Prepare a private byte stream before the irreversible writer commit.
+	// Sentry entries use logical ordinals even when earlier overlays span
+	// two physical devices in the shared backend set.
+	var sd *sentryDisk
+	var bridge *gvisorblock.Bridge
+	if h.sentry != nil {
+		sd = &h.sentry.disks[entry.Ordinal+1]
+		if sd.name != entry.Name || sd.slot == nil || sd.slot.binding != nil || sd.bridge != nil {
+			return fmt.Errorf("gvisor: slot %q unavailable", entry.Name)
+		}
+		bridge, err = gvisorblock.OpenWritable(ctx, cow, sd.slot.budget)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Join(retErr, bridge.Close())
+			}
+		}()
+	}
 	err = r.diskBackends.BindSlot(entry.deviceIndex, &vhost.CowBackend{C: cow}, func() error {
 		if err := plan.Commit(ctx, cow); err != nil {
 			return err
 		}
-		h.Servers[entry.deviceIndex].SetSlotOrigin(plan.DiffPath, size)
+		if sd == nil {
+			h.Servers[entry.deviceIndex].SetSlotOrigin(plan.DiffPath, size)
+		}
 		return nil
 	})
 	if err != nil {
@@ -433,9 +476,15 @@ func (r *Runtime) publishDiskSlotWithAccess(ctx context.Context, entry diskEntry
 	h.RefLocations = locations
 	r.diskLaunch.RefLocations = locations
 	r.diskStateMu.Lock()
+	if sd != nil {
+		sd.bridge = bridge
+		sd.lower, sd.upper = bridge.Files()
+		sd.slot.binding = h.Cfg.Boot.Disks[entry.Ordinal].Binding
+		sd.slot.pending = true
+	}
 	r.diskInventory[entry.Ordinal] = entry
 	r.diskStateMu.Unlock()
-	if entry.dynamic {
+	if entry.dynamic && sd == nil {
 		if err := h.Servers[entry.deviceIndex].NotifyCapacity(); err != nil && r.logf != nil {
 			r.logf("disk %s capacity notification: %v", entry.Name, err)
 		}
@@ -450,6 +499,17 @@ func (r *Runtime) closeBoundDisks() error {
 	var err = r.releaseCheckpointProducer()
 	if f := r.spec.checkpointPlan.Following(); f != nil {
 		f.Stop()
+	}
+	if h := r.diskSnapshot; h != nil && h.sentry != nil && len(r.diskOwned) != 0 {
+		// Join the byte servers before releasing their writers, including a
+		// committed writer that never received an acknowledgement.
+		for i := range h.sentry.disks {
+			d := &h.sentry.disks[i]
+			if d.slot != nil && d.bridge != nil {
+				err = errors.Join(err, d.bridge.Close())
+				d.bridge = nil
+			}
+		}
 	}
 	for _, d := range r.diskOwned {
 		err = errors.Join(err, d.cow.Close())

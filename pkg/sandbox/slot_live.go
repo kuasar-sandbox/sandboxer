@@ -157,6 +157,9 @@ func (r *Runtime) BindDiskWithFiles(ctx context.Context, req BindDiskRequest, fi
 	defer cancel()
 	stop := context.AfterFunc(r.lifeCtx, cancel)
 	defer stop()
+	if r.diskSnapshot != nil && r.diskSnapshot.sentry != nil {
+		return fmt.Errorf("%w: gvisor does not support Live disk binding", ctl.ErrDiskUnsupported)
+	}
 	if !r.spec.EnableCheckpoint || (r.checkpointDirectoryOwner() == nil && r.spec.checkpointPlan.Following() == nil) {
 		return fmt.Errorf("%w: Live bind requires checkpoint ownership", ctl.ErrDiskUnsupported)
 	}

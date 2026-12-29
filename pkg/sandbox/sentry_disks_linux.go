@@ -13,14 +13,34 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
 )
 
-// One bridge (and one I/O budget) per logical disk, root first. An
-// overlay's immutable lower and mutable upper share the same budget.
+// One entry and one I/O budget per logical disk, root first. Empty slots
+// reserve their position and budget without opening a bridge. An overlay's
+// immutable lower and mutable upper share the same budget.
 type sentryDisks []sentryDisk
 type sentryDisk struct {
 	name         string
 	overlay      bool
+	slot         *sentrySlot
 	bridge       *gvisorblock.Bridge
 	lower, upper *os.File // Borrowed from bridge until close.
+}
+
+type sentrySlot struct {
+	declared int64 // Zero adopts the medium's size.
+	binding  *config.SlotBinding
+	budget   *vhost.DiskIOBudget
+	pending  bool // Writer committed, awaiting Sentry acknowledgement.
+}
+
+// The capture gate serializes slot commits and capture. Inventory readers
+// hold diskStateMu, which also protects both changes to pending.
+func (s sentryDisks) pending() bool {
+	for i := range s {
+		if slot := s[i].slot; slot != nil && slot.pending {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config.SandboxConfig, ctl *vhost.IOController) error {
@@ -32,17 +52,30 @@ func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config
 	}
 	var next sentryDisks
 	for i, d := range disks {
-		name, overlay := "", !cfg.SingleDisk()
+		disk := sentryDisk{overlay: !cfg.SingleDisk()}
 		if i > 0 {
 			data := cfg.Boot.Disks[i-1]
-			name, overlay = data.Name, data.Overlay != nil
+			disk.name, disk.overlay = data.Name, data.Overlay != nil
+			if data.Slot != nil {
+				capacity, _ := data.Slot.Capacity() // validated above
+				disk.slot = &sentrySlot{declared: capacity, binding: data.Binding}
+			}
 		}
-		if d.Slot || d.Cow == nil || d.Overlay != overlay || overlay != (d.Reader != nil) || (i > 0 && name == "") {
+		empty := disk.slot != nil && disk.slot.binding == nil
+		if d.Slot != (disk.slot != nil) || (d.Cow == nil) != empty || d.Overlay != disk.overlay || disk.overlay != (d.Reader != nil) || (i > 0 && disk.name == "") {
 			return errors.Join(fmt.Errorf("gvisor: invalid disk %d", i), next.close())
 		}
 		var budget *vhost.DiskIOBudget
 		if ctl != nil {
 			budget = ctl.NewDisk()
+		}
+		if empty {
+			disk.slot.budget = budget
+			next = append(next, disk)
+			continue
+		}
+		if disk.slot != nil && d.Cow.Size() != disk.slot.binding.SizeBytes {
+			return errors.Join(fmt.Errorf("gvisor: slot %q writer capacity mismatch", disk.name), next.close())
 		}
 		var b *gvisorblock.Bridge
 		var err error
@@ -54,8 +87,9 @@ func (s *sentryDisks) open(ctx context.Context, disks []DiskBackend, cfg *config
 		if err != nil {
 			return errors.Join(fmt.Errorf("gvisor: open disk %d: %w", i, err), next.close())
 		}
-		lo, up := b.Files()
-		next = append(next, sentryDisk{name: name, overlay: overlay, bridge: b, lower: lo, upper: up})
+		disk.bridge = b
+		disk.lower, disk.upper = b.Files()
+		next = append(next, disk)
 	}
 	*s = next
 	return nil
@@ -69,7 +103,11 @@ func (s sentryDisks) arguments(state *os.File, fresh uint16) ([]*os.File, []stri
 		return nil, nil, errors.New("gvisor: invalid disk count or fresh overlay mask")
 	}
 	for i, d := range s {
-		if d.overlay != (d.lower != nil) || d.upper == nil || (!d.overlay && fresh&(1<<i) != 0) || (i > 0 && d.name == "") {
+		empty := d.slot != nil && d.slot.binding == nil
+		if d.slot != nil && (i == 0 || d.overlay || d.slot.pending || (empty && d.bridge != nil)) {
+			return nil, nil, fmt.Errorf("gvisor: invalid slot at disk %d", i)
+		}
+		if d.overlay != (d.lower != nil) || (d.upper == nil) != empty || (!d.overlay && fresh&(1<<i) != 0) || (i > 0 && d.name == "") {
 			return nil, nil, fmt.Errorf("gvisor: invalid disk %d handles or initialization", i)
 		}
 	}
@@ -94,6 +132,14 @@ func (s sentryDisks) arguments(state *os.File, fresh uint16) ([]*os.File, []stri
 	var specs []string
 	for _, d := range s[1:] {
 		spec := hex.EncodeToString([]byte(d.name))
+		if d.slot != nil {
+			spec += fmt.Sprintf(":s:%d", d.slot.declared)
+			if d.slot.binding == nil {
+				specs = append(specs, spec)
+				continue
+			}
+			spec += fmt.Sprintf(":%x:%d", d.slot.binding.ID, d.slot.binding.SizeBytes)
+		}
 		if d.overlay {
 			spec += fmt.Sprintf(":%d", 3+len(files))
 			files = append(files, d.lower)
@@ -118,10 +164,22 @@ func (s sentryDisks) arguments(state *os.File, fresh uint16) ([]*os.File, []stri
 	return files, args, nil
 }
 
+// activate donates the same private handle and binding identity on every
+// retry. The Sentry owns first access, including filesystem validation.
+func (s *sentryProcess) activate(ctx context.Context, ordinal int) error {
+	d := &s.disks[ordinal+1]
+	b := d.slot.binding
+	arg := fmt.Sprintf("--kuasar-slot=%d:%x:%x:%d:3", ordinal, d.name, b.ID, b.SizeBytes)
+	return s.run(ctx, []*os.File{d.upper}, "kuasar-mount", arg)
+}
+
 // On a partial fence the owner rolls back any prepared checkpoint,
 // then resumes admission on every bridge before unpausing the Sentry.
 func (s sentryDisks) fence(ctx context.Context) error {
 	for i, d := range s {
+		if d.slot != nil && d.slot.binding == nil {
+			continue
+		}
 		if err := d.bridge.Fence(ctx); err != nil {
 			return fmt.Errorf("fence disk %d: %w", i, err)
 		}
@@ -131,14 +189,18 @@ func (s sentryDisks) fence(ctx context.Context) error {
 
 func (s sentryDisks) resume() (err error) {
 	for i := len(s) - 1; i >= 0; i-- {
-		err = errors.Join(err, s[i].bridge.Resume())
+		if s[i].bridge != nil {
+			err = errors.Join(err, s[i].bridge.Resume())
+		}
 	}
 	return err
 }
 
 func (s *sentryDisks) close() (err error) {
 	for i := len(*s) - 1; i >= 0; i-- {
-		err = errors.Join(err, (*s)[i].bridge.Close())
+		if (*s)[i].bridge != nil {
+			err = errors.Join(err, (*s)[i].bridge.Close())
+		}
 	}
 	*s = nil
 	return err

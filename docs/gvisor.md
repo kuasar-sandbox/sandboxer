@@ -26,13 +26,13 @@ image in operator-owned locations, protected from workload writes.
 
 1. Build `make sandbox-ctl` here. The gVisor path needs no CH executable.
 2. Build `make sandbox-init sandbox-runtime` from the matching
-   [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/175) with static
-   Sentry disk projections and [managed restore files](https://github.com/kuasar-sandbox/guest-runtime/pull/174). Bind the trusted EROFS bundle through `boot.runtime`.
+   [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/178) with lazy
+   disk slots, static Sentry disk projections and [managed restore files](https://github.com/kuasar-sandbox/guest-runtime/pull/174). Bind the trusted EROFS bundle through `boot.runtime`.
    E cold boot accepts a new basename with the same content identity. Keep
    the absolute binding and contents stable for memory restore.
-3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/fe037e23c676cfb44de502f5eb76c7cf221db714/experimental/kuasar)
-   with `kuasar/reconfigure.patch` and `kuasar/root.patch` at
-   `fe037e23c676cfb44de502f5eb76c7cf221db714`. Run
+3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/4a040ad82a5e82e01173ed644182dfe4397375a9/experimental/kuasar)
+   with `kuasar/slots.patch` at
+   `4a040ad82a5e82e01173ed644182dfe4397375a9`. Run
    `bash experimental/kuasar/build.sh executor`. The script checks its generated
    Go source input. Deploy the contents of `out` under the printed
    build directory together. Keep `runsc`, its adjacent `gvisor-bin/` helpers
@@ -204,8 +204,8 @@ Make hooks idempotent as activation can precede a later startup failure.
 - `sandbox-init`, Init, plugins, exec and restore hooks use the existing runtime
   protocol. The tested `launch.systemd` modes are `off`, `runtime`, and `auto`
   selecting the bundled manager. Image-supplied managers require separate
-  qualification. Keep `boot.cmdline` empty. Disk slots, runtime binding,
-  Workspace and NFS remain outside this profile.
+  qualification. Keep `boot.cmdline` empty. Orchestrator Workspace
+  and NFS remain outside this profile.
 - Use the default or `resources.diff_cow.discard: auto`. After Sentry
   commits ext4 data block frees, the private byte bridge can discard complete
   pages on writable disks. Large runs share the write budget. Retained
@@ -224,6 +224,50 @@ Make hooks idempotent as activation can precede a later startup failure.
   Source continuation, disk-only capture, ordinary snapshot/export, Live and
   remote restore are unsupported. Keep a compatible restore environment even
   after switching new runs back to KVM.
+
+## Binding a disk after launch
+
+[Disk slots](https://github.com/kuasar-sandbox/sandboxer/issues/625) share the
+eight data disk positions with static disks. Declare each slot and all its
+targets before boot. The following fragment adds a variable-size slot.
+
+```yaml
+boot:
+  disks:
+    - name: work
+      slot: {}
+mounts:
+  - {type: disk, source: work, subpath: input, target: /input}
+  - {type: disk, source: work, subpath: output, target: /output}
+```
+
+Capture before binding to reuse the same empty template with different disks.
+For example, create a 64 MiB disk for a running instance with path ID `demo`.
+
+```bash
+printf '%s\n' '{"kind":"disk","version":1,"size":67108864}' |
+    sandbox-ctl disk bind --path-id demo --disk work --disk-spec -
+sandbox-ctl disk list --path-id demo
+```
+
+Use `slot: {size: 64MiB}` for a fixed capacity. The first binding wins.
+If confirmation is lost, retry the same source. Until confirmed, listing
+and capture return a pending error. A different source cannot replace the
+writer. There is no detach operation. A slot accepts a single writable
+Sentry-compatible ext4 disk. Live delivery and layered slots are unsupported.
+
+Access to an empty target returns an I/O error. A successful bind only
+delivers the backing. The first access mounts ext4 inside the Sentry and
+projects the requested directory, creating missing components. Invalid
+media fail on access and stay bound. Usage sees the mounted disk once,
+even with multiple projections. Local snapshots preserve empty, bound,
+partially projected and fully mounted states. Keep the executor build and
+runtime bundle paired with the snapshot.
+
+Run `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh` with
+`SANDBOX_GVISOR_PATH` set as above. The test uses a static BusyBox,
+e2fsprogs and PyYAML. It checks reverse binding order around a static
+disk, per-disk occupancy and four memory restores.
 
 ## Validate
 

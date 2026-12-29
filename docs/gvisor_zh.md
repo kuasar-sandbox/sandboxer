@@ -17,8 +17,8 @@ Go SDK 的 `Executor` 零值沿用 KVM。从 E 冷启动时先用 `sandbox.OpenR
 可在单独的构建机上准备以下组件。聚合发行包未必包含实验组件。可执行文件树和 Runtime Bundle 由运维人员管理，禁止工作负载写入。
 
 1. 在本仓执行 `make sandbox-ctl`。gVisor 路径不需要 CH。
-2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/175) 上执行 `make sandbox-init sandbox-runtime`。使用支持静态磁盘投影和[受管文件刷新](https://github.com/kuasar-sandbox/guest-runtime/pull/174)的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
-3. 使用包含 `kuasar/reconfigure.patch` 和 `kuasar/root.patch`的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/fe037e23c676cfb44de502f5eb76c7cf221db714/experimental/kuasar)，检出 `fe037e23c676cfb44de502f5eb76c7cf221db714`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
+2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/178) 上执行 `make sandbox-init sandbox-runtime`。使用支持动态槽位、静态磁盘投影和[受管文件刷新](https://github.com/kuasar-sandbox/guest-runtime/pull/174)的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
+3. 使用包含 `kuasar/slots.patch` 的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/4a040ad82a5e82e01173ed644182dfe4397375a9/experimental/kuasar)，检出 `4a040ad82a5e82e01173ed644182dfe4397375a9`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
 
 ```bash
 export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
@@ -100,11 +100,39 @@ restore:
 - 最多可配置 8 块具名静态数据盘，可混用单层 ext4 和 EROFS 加 ext4 的 overlay。用 `mounts[].type: disk` 和 `source` 指定盘名，按需填写相对路径 `subpath`。同一盘的多处投影共享文件系统和 I/O 预算。宿主仅通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS 并在内部组装文件系统。所有写盘和内存一起提交快照。使用配套 Guest 并开启 `usage.enabled` 后，每块受管盘只计一次逻辑占用，包含 Overlay。旧 Guest 可能返回不支持。`gvisor.cpu` 和 `gvisor.memory` 的定义见[资源计量](resources_zh.md)。
 - 支持 `empty`、继承的镜像卷及 `tmpfs`，挂载选项用于 tmpfs。可通过 `--connect /run/demo.sock:127.0.0.1:49983` 将宿主 Unix 套接字转发到沙箱服务。恢复后客户端需重连。`@kuasar-` 前缀保留给管理端点。
 - 使用配套 Runtime Bundle 时，每个运行中的沙箱通过一个专用中继承载 `--connect`。每条连接独立开流并连接目标。中继异常退出会断开其承载的连接，客户端重连即可建立新会话。请求不会重放。快照冻结前会排空并回收中继，回滚与恢复使用新的传输连接。旧版运行时若在首次握手返回任何字节前退出，则沿用单次转发。建议先升级 guest-runtime，再升级 Sandboxer。管理、exec、KVM 和 TAP 流量均沿用原路径。参见 [RFC #617](https://github.com/kuasar-sandbox/sandboxer/issues/617)。
-- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持磁盘槽位、运行期绑定、Workspace 和 NFS。
+- `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持 Orchestrator Workspace 和 NFS。
 - 可省略 `resources.diff_cow.discard` 或设为 `auto`。Sentry 提交 ext4 数据块释放后，私有块桥可在写盘上丢弃完整页。大范围请求分段共用写预算。保留的快照继续引用原数据，物理空间回收取决于底层存储。暂不支持 `manual` 或 Guest 发起 FITRIM。
 - 私有静态 cgroup 支持小数形式的 `allocatable.cpu`、`overhead` 及 `watermark_high`，可省略 cgroup 路径。省略 `resources.startup.memory` 或设为容量。压力控制器调节 `memory.high`，`memory.max` 固定为容量加运行时开销。降低目标值不保证 RSS 立即下降。分别检查 `memory.current`、内存事件与前代 Holder 占用。该路径不使用 virtio balloon 或节点控制器。
 - 托管实例可保留当前盘组，退出后使用匹配的实例和运行标识执行 `reset`，生成可冷启动的制品。
 - 使用本地 `checkpoint create --snapshot=true`。磁盘和 memfd 共用提交决议，恢复时通过私有字节源读取状态和内存页。暂不支持源实例续跑、纯盘捕获、普通 snapshot/export、Live 和远端恢复。新实例改回 KVM 后仍应保留兼容的恢复环境。
+
+## 启动后绑定磁盘
+
+[磁盘槽位](https://github.com/kuasar-sandbox/sandboxer/issues/625)和静态盘合计最多 8 块。启动前声明槽位及全部挂载目标。以下配置片段声明一个容量随绑定介质确定的槽位。
+
+```yaml
+boot:
+  disks:
+    - name: work
+      slot: {}
+mounts:
+  - {type: disk, source: work, subpath: input, target: /input}
+  - {type: disk, source: work, subpath: output, target: /output}
+```
+
+在绑定前创建内存快照，可以从同一个空槽模板恢复多个实例，各自绑定不同的磁盘。下面的命令为正在运行、路径 ID 为 `demo` 的实例创建 64 MiB 磁盘。
+
+```bash
+printf '%s\n' '{"kind":"disk","version":1,"size":67108864}' |
+    sandbox-ctl disk bind --path-id demo --disk work --disk-spec -
+sandbox-ctl disk list --path-id demo
+```
+
+用 `slot: {size: 64MiB}` 固定容量。每个槽位只能绑定一次。丢失确认时用同一来源重试，确认前列盘和快照会返回待确认错误。禁止换源和解绑。槽位支持单块可写、符合 Sentry 要求的 ext4 盘，暂不支持 Live 交付和分层槽位。
+
+访问空槽返回 I/O 错误。绑定成功表示已交付介质。首次访问时 Sentry 才挂载 ext4 并投影对应目录，缺失的子目录会按需建立。无效介质在访问时报错并保留绑定。磁盘挂载后开始计量，多处投影只计一次。本地快照保留空槽、已绑未挂载、部分投影和全部挂载状态。内存快照需要配套的执行器构建和 Runtime Bundle。
+
+按上文设置 `SANDBOX_GVISOR_PATH` 后运行 `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh`。需要静态 BusyBox、e2fsprogs 和 PyYAML。脚本在两个槽位之间插入静态盘，验证反向绑定、逐盘用量和四次内存恢复。
 
 ## 验证
 
