@@ -217,3 +217,15 @@ func TestSentryRetiresAfterProducerReleaseError(t *testing.T) {
 		t.Fatalf("release=%d, expected exactly one kill", released)
 	}
 }
+
+func TestSentryLaunchDiscard(t *testing.T) {
+	c := &config.SandboxConfig{}
+	c.Boot.Root.Overlay = &config.OverlayConfig{}
+	for _, mode := range []string{"", "auto", "manual", "unknown"} {
+		c.Resources.DiffCOW.Discard = mode
+		err := ValidateSentryLaunch(c, nil)
+		if (err == nil) != (mode == "" || mode == "auto") {
+			t.Errorf("discard %q: %v", mode, err)
+		}
+	}
+}

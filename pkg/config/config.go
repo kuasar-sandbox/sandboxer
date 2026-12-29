@@ -1157,6 +1157,11 @@ func (c *SandboxConfig) ValidateColdProjection() error {
 }
 
 func (p HostPolicy) validateRuntimeResources(c *SandboxConfig, requireCgroupCapability bool) error {
+	if p.sentry {
+		if err := c.Resources.DiffCOW.ValidateSentryDiscard(); err != nil {
+			return err
+		}
+	}
 	if _, _, err := c.Resources.DiffCOW.Bytes(); err != nil {
 		return err
 	}
