@@ -69,6 +69,7 @@ func runCmd(args []string) int {
 
 	cgroupPath := fs.String("cgroup-path", "", "existing cgroup v2 target: absolute path or inherited fd=N; empty = no cgroup")
 	statsJSON := fs.String("stats-json", "", "if set, write per-backend + uffd stats as JSON to this path on shutdown")
+	reconfigureNetwork := fs.Bool("sentry-reconfigure-network", false, "with --restore, allow a compatible IPv4, gateway or MTU change on the same gVisor NIC")
 	networkFD := fs.Int("sentry-network-fd", -1, "wait for port activation over an inherited Unix stream socket before Sentry guest launch or restore")
 	readyFD := fs.Int("ready-fd", -1, "write control_ready and ready events to an inherited fd")
 
@@ -155,6 +156,10 @@ func runCmd(args []string) int {
 	defer closeLog()
 	if fs.NArg() != 0 {
 		fmt.Fprintln(diagnostics, "sandbox-ctl run: unexpected positional arguments")
+		return 2
+	}
+	if *reconfigureNetwork && (*restoreRef == "" || *requested == executor.KVM) {
+		fmt.Fprintln(diagnostics, "sandbox-ctl run: --sentry-reconfigure-network requires --restore with gvisor or auto")
 		return 2
 	}
 	if *fromRef != "" && *restoreRef != "" {
@@ -430,7 +435,11 @@ func runCmd(args []string) int {
 	if restoreR != "" {
 		return runRestore(ctx, cfg, presence, manifestCfg, restoreR,
 			*sandboxID, *pathID, chBin, rd, br, *statsJSON, stdioMode, *pingFatal, *statsInterval, forwards, refLocations,
-			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{NetworkReady: onNetworkReady, Executor: *requested, Checkpoint: *enableCheckpoint, Mode: *checkpointMode, CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage})
+			manifestFetcher, keyFn, localCodec, localRequired, notifyReadiness, diagnostics, runRetentionOptions{
+				NetworkReady: onNetworkReady, ReconfigureNetwork: *reconfigureNetwork,
+				Executor: *requested, Checkpoint: *enableCheckpoint, Mode: *checkpointMode,
+				CurrentRun: currentRun, RunID: *currentRunID, Storage: processStorage,
+			})
 	}
 
 	var sourceLaunch sandbox.LaunchSpec
@@ -503,13 +512,14 @@ func runCmd(args []string) int {
 }
 
 type runRetentionOptions struct {
-	NetworkReady func(context.Context) error
-	Executor     string
-	RunID        string
-	Checkpoint   bool
-	Mode         string
-	CurrentRun   *artifact.CurrentRun
-	Storage      *artifact.ProcessStorage
+	ReconfigureNetwork bool
+	NetworkReady       func(context.Context) error
+	Executor           string
+	RunID              string
+	Checkpoint         bool
+	Mode               string
+	CurrentRun         *artifact.CurrentRun
+	Storage            *artifact.ProcessStorage
 }
 
 // runRestore parses the snapshot reference and waits on the SDK restore owner.
@@ -597,7 +607,8 @@ func runRestore(ctx context.Context, cfg *config.SandboxConfig, presence config.
 		Forwards:            forwards,
 		NotifyReadiness:     notifyReadiness,
 
-		OnSentryNetworkReady: retention.NetworkReady,
+		OnSentryNetworkReady:     retention.NetworkReady,
+		ReconfigureSentryNetwork: retention.ReconfigureNetwork,
 	})
 	if err != nil {
 		fmt.Fprintln(diagnostics, err)

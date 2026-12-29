@@ -9,6 +9,8 @@ import (
 	abi "github.com/kuasar-sandbox/guest-runtime/pkg/guestabi/proto"
 )
 
+const TypeRestoreNetworkFiles = abi.TypeRestoreNetworkFiles
+
 const (
 	EnvironmentStopped = abi.EnvironmentStopped
 	EnvironmentFailed  = abi.EnvironmentFailed
@@ -76,6 +78,7 @@ type (
 	FileSpec           = abi.FileSpec
 	InitSpec           = abi.InitSpec
 	PluginSpec         = abi.PluginSpec
+	NetworkFiles       = abi.NetworkFiles
 	NetworkSpec        = abi.NetworkSpec
 	StdioSpec          = abi.StdioSpec
 	Winsize            = abi.Winsize

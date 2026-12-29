@@ -44,7 +44,7 @@ func (s *sampleSlot) start(index int, out chan<- sampleResult, read func() func(
 	return true
 }
 
-// Sampler is one Host scheduler with three fixed execution slots: CH proc,
+// Sampler is one Host scheduler with three fixed execution slots: CH proc or gVisor cgroup,
 // sandbox-ctl proc and the Guest/balloon round. A blocked source never receives
 // a replacement goroutine. The Manager's writer has its own independent slot.
 type Sampler struct {
@@ -58,6 +58,7 @@ type Sampler struct {
 	proc            *procReader
 	guest           *guestlink.UsageClient
 	balloon         *resctl.BalloonController
+	gvisor          *gvisorSource
 	slots           [3]sampleSlot
 	request         atomic.Uint64
 	paused          atomic.Bool
@@ -76,7 +77,15 @@ type Sampler struct {
 // or starts saving. Construction failure only releases its pinned descriptors;
 // it must not seal a run that never sampled. On success Stop owns cleanup.
 func NewSampler(m *Manager, vcpus, disks int, host *guestlink.HostClient, balloon *resctl.BalloonController, clock Clock) (*Sampler, error) {
-	return newSampler(m, vcpus, disks, host, balloon, clock, newProcReader)
+	s, err := newSampler(m, vcpus, disks, host, balloon, clock, newProcReader)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkCapacity(); err != nil {
+		m.closeFiles()
+		return nil, err
+	}
+	return s, nil
 }
 
 // The proc bootstrap seam exercises failures before sampling without changing
@@ -234,11 +243,10 @@ func (s *Sampler) round(parent context.Context) {
 			if index == 2 {
 				return s.readGuest(ctx, id)
 			}
-			pid, name := s.pid, "ch"
-			if index == 1 {
-				pid, name = os.Getpid(), "sandbox_ctl"
+			if index == 0 {
+				return s.readExecutor(id, false)
 			}
-			return s.readProcess(pid, name, id, false)
+			return s.readProcess(os.Getpid(), "sandbox_ctl", id, false)
 		})
 		if !pending[index] {
 			s.missing(index, id, s.clock.Now())
@@ -266,8 +274,15 @@ func (s *Sampler) round(parent context.Context) {
 }
 
 func (s *Sampler) missing(source int, id uint64, at time.Time) {
+	if source == 0 && s.gvisor != nil {
+		s.m.CounterMissing("gvisor.cpu", false)
+		_ = s.m.Gauge("gvisor.memory", s.epoch, id, at.Sub(s.start).Nanoseconds(), 0, Missing, 0)
+		return
+	}
 	if source == 2 {
-		_ = s.m.Gauge("guest.memory", s.source("guest.memory", ""), id, at.Sub(s.start).Nanoseconds(), 0, Missing, 0)
+		if s.gvisor == nil {
+			_ = s.m.Gauge("guest.memory", s.source("guest.memory", ""), id, at.Sub(s.start).Nanoseconds(), 0, Missing, 0)
+		}
 		for _, disk := range s.disks {
 			_ = s.m.Gauge("filesystem."+disk, s.source("filesystem."+disk, ""), id, at.Sub(s.start).Nanoseconds(), 0, Missing, 0)
 		}
@@ -405,6 +420,9 @@ func (s *Sampler) readGuest(ctx context.Context, id uint64) func() {
 		return func() { s.missing(2, id, s.clock.Now()) }
 	}
 	at := w.Started.Add(w.Finished.Sub(w.Started) / 2).Sub(s.start).Nanoseconds()
+	if s.gvisor != nil {
+		return func() { s.applyFilesystems(w, id, at) }
+	}
 	width := w.Finished.Sub(w.Started)
 	var balloon uint64
 	memoryStatus := w.Response.Memory.Status
@@ -441,29 +459,33 @@ func (s *Sampler) readGuest(ctx context.Context, id uint64) func() {
 			}
 		}
 		_ = s.m.Gauge("guest.memory", memorySource, id, at, used, memoryStatus, width)
-		for _, disk := range s.disks {
-			status, value := Missing, uint64(0)
-			identity := s.source("filesystem."+disk, "")
-			for _, fs := range w.Response.Filesystems {
-				if fs.Disk == disk {
-					status = fs.Status
-					v, e := filesystemUsed(fs)
-					if e == nil {
-						value = v
-						status = OK
-						var valid bool
-						identity, valid = s.stableSource("filesystem."+disk, fs.Incarnation)
-						if !valid {
-							status = Invalid
-						}
-					} else if status == proto.UsageOK {
+		s.applyFilesystems(w, id, at)
+	}
+}
+
+func (s *Sampler) applyFilesystems(w guestlink.UsageWindow, id uint64, at int64) {
+	for i, disk := range s.disks {
+		status, value := Missing, uint64(0)
+		identity := s.source("filesystem."+disk, "")
+		for _, fs := range w.Response.Filesystems {
+			if fs.Disk == disk {
+				status = fs.Status
+				v, e := filesystemUsed(fs, s.gvisor != nil && s.gvisor.overlay[i])
+				if e == nil {
+					value = v
+					status = OK
+					var valid bool
+					identity, valid = s.stableSource("filesystem."+disk, fs.Incarnation)
+					if !valid {
 						status = Invalid
 					}
-					break
+				} else if status == proto.UsageOK {
+					status = Invalid
 				}
+				break
 			}
-			_ = s.m.Gauge("filesystem."+disk, identity, id, at, value, status, w.Finished.Sub(w.Started))
 		}
+		_ = s.m.Gauge("filesystem."+disk, identity, id, at, value, status, w.Finished.Sub(w.Started))
 	}
 }
 
@@ -523,8 +545,14 @@ func (s *Sampler) Resume() { s.paused.Store(false); s.Ready() }
 func (s *Sampler) FinalCH(ctx context.Context) {
 	s.fence(false)
 	id := s.request.Add(1)
+	// A Sentry helper may outlive runsc. Its remaining CPU is unknown.
+	if s.gvisor != nil {
+		defer s.m.CounterMissing("gvisor.cpu", true)
+	}
 	missing := func() {
-		s.processMissing("ch", true)
+		if s.gvisor == nil {
+			s.processMissing("ch", true)
+		}
 		s.missing(0, id, s.clock.Now())
 	}
 	if ctx.Err() != nil {
@@ -532,7 +560,7 @@ func (s *Sampler) FinalCH(ctx context.Context) {
 		return
 	}
 	out := make(chan sampleResult, 1)
-	if !s.slots[0].start(0, out, func() func() { return s.readProcess(s.pid, "ch", id, true) }) {
+	if !s.slots[0].start(0, out, func() func() { return s.readExecutor(id, true) }) {
 		missing()
 		return
 	}
@@ -552,7 +580,9 @@ func (s *Sampler) FinalCH(ctx context.Context) {
 // The native CH CPU tail after the sample is unknown, not a final endpoint.
 func (s *Sampler) RetireCH(ctx context.Context) {
 	s.FinalCH(ctx)
-	s.m.CounterMissing("ch.cpu", true)
+	if s.gvisor == nil {
+		s.m.CounterMissing("ch.cpu", true)
+	}
 }
 
 func (s *Sampler) Stop(ctx context.Context) {

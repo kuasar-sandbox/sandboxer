@@ -13,10 +13,11 @@ import (
 // UsageClient owns the dedicated reusable management connection. Its request
 // slot belongs to the running sandbox, not a connection, and is never queued.
 type UsageClient struct {
-	Host      *HostClient
-	requestMu sync.Mutex
-	mu        sync.Mutex
-	conn      net.Conn
+	Host             *HostClient
+	ManagedOverlayV1 bool
+	requestMu        sync.Mutex
+	mu               sync.Mutex
+	conn             net.Conn
 }
 
 type UsageWindow struct {
@@ -80,7 +81,7 @@ func (c *UsageClient) Read(ctx context.Context, epoch string, id uint64) (UsageW
 	if budget > time.Second {
 		budget = time.Second
 	}
-	req := proto.UsageRequest{RunEpoch: epoch, RequestID: id, ReadBudgetNS: int64(budget)}
+	req := proto.UsageRequest{RunEpoch: epoch, RequestID: id, ReadBudgetNS: int64(budget), ManagedOverlayV1: c.ManagedOverlayV1}
 	if err := proto.WriteMessage(conn, &proto.Message{Type: proto.TypeUsageRequest, UsageRequest: &req}); err != nil {
 		return UsageWindow{}, err
 	}

@@ -101,6 +101,8 @@ type PostSpawnCtx struct {
 // callers (sandbox.Run / restore.Run) keep their own thin front-half
 // (config resolution, cgroup, controller admit) and converge here.
 type VMParams struct {
+	ReconfigureSentryNetwork bool // opt-in on a gVisor restore only
+
 	SentryImages     *gvisorstate.Images
 	Executor         string
 	RunID            string // new Host execution identity, never restored from Guest memory
@@ -755,7 +757,11 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 			usageManager, usageErr = usage.Open(p.BaseDir, p.SandboxID, fmt.Sprintf("%x", epoch), time.Now(), sampleInterval, flushInterval)
 		}
 		if usageErr == nil {
-			usageSampler, usageErr = usage.NewSampler(usageManager, p.SnapCfg.Resources.Capacity.CPU, logicalDiskCount(p), pinger.Client, p.Balloon, nil)
+			if sentry != nil {
+				usageSampler, usageErr = usage.NewGVisorSampler(usageManager, p.Cgroup.LocalPath(), usageOverlays(p), pinger.Client, nil)
+			} else {
+				usageSampler, usageErr = usage.NewSampler(usageManager, p.SnapCfg.Resources.Capacity.CPU, logicalDiskCount(p), pinger.Client, p.Balloon, nil)
+			}
 		}
 		if usageErr != nil {
 			// A failed sampler has released the freshly opened manager without
@@ -1645,6 +1651,20 @@ func startCH(cmd *exec.Cmd, netnsFile *os.File) error {
 		errCh <- cmd.Start()
 	}()
 	return <-errCh
+}
+
+// Cold launch fixes topology before loading a workload. A restore already
+// carries its concrete disks. A slot has one ext4 device when activated.
+func usageOverlays(p VMParams) []bool {
+	overlay := make([]bool, logicalDiskCount(p))
+	for i := range overlay {
+		if p.owner != nil && p.owner.deviceSet != nil {
+			overlay[i] = p.owner.spec.Disks[i].Overlay
+		} else {
+			overlay[i] = p.Disks[i].Overlay
+		}
+	}
+	return overlay
 }
 
 func logicalDiskCount(p VMParams) int {

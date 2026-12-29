@@ -81,6 +81,21 @@ func SetupGVisorCgroup(cfg *config.SandboxConfig) (*CgroupController, error) {
 	return cg, nil
 }
 
+// ReadGVisorUsage observes a pinned v2 cgroup. An unreadable or malformed
+// source is independently absent. Never substitute zero for a missing read.
+func ReadGVisorUsage(path string) (cpuUsec, memoryBytes *uint64) {
+	if path == "" {
+		return nil, nil
+	}
+	if v, err := readGVisorCounters(path, "cpu.stat", "usage_usec"); err == nil {
+		cpuUsec = &v[0]
+	}
+	if current, err := readHostMemoryCurrent(path); err == nil {
+		memoryBytes = &current
+	}
+	return
+}
+
 func requireUnifiedHierarchy(path string) error {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {

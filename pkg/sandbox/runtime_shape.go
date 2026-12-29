@@ -248,8 +248,8 @@ func checkOpaqueShape(ctx context.Context, cfg *config.SandboxConfig) error {
 	if !diskpolicy.Opaque(ctx) {
 		return nil
 	}
-	if cfg.Boot.Root.Base == "" {
-		return errors.New("gvisor: an external root image is required")
+	if !cfg.SingleDisk() && cfg.Boot.Root.Base == "" {
+		return errors.New("gvisor: an external overlay lower is required")
 	}
 	return validateSentryDisks(cfg)
 }

@@ -260,6 +260,8 @@ func preflightColdArtifacts(
 	return &coldPreparation{imageDefaults: imageDefaults}, nil
 }
 
+var errSentryEmptyRoot = errors.New("gvisor: a fresh mkfs root has no userspace; supply a populated ext4 filesystem")
+
 const ext4SuperblockMagicOffset = int64(1024 + 0x38)
 
 func preflightWritableExt4(
@@ -337,6 +339,17 @@ func preflightExt4WithBase(ctx context.Context, base diffstore.BlockReader, root
 		}
 		return nil
 	case templateURI != "":
+		// Reject only the selected generator, never an unused fallback for
+		// an existing writer. Opaque preflight must not parse filesystem data.
+		if diskpolicy.Opaque(ctx) && field == "boot.root" && root.Single() {
+			ref, err := config.ParseDiffTemplate(templateURI)
+			if err != nil {
+				return err
+			}
+			if ref.Kind == config.DiffTemplateMkfs {
+				return errSentryEmptyRoot
+			}
+		}
 		if err := ValidateDiffTemplate(ctx, templateURI, base, storage, locations); err != nil {
 			return fmt.Errorf("preflight %s diff_template: %w", field, err)
 		}

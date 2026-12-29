@@ -1190,12 +1190,15 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		}
 		// A configured template is only a fallback. Authorize initialization
 		// only if this fresh writer actually consumed the built-in generator.
-		if r.spec.Executor == executor.GVisor && root.Overlay != nil && init.Template != nil {
+		if r.spec.Executor == executor.GVisor && (isRoot || root.Overlay != nil) && init.Template != nil {
 			ref, err := config.ParseDiffTemplate(diffTemplate)
 			if err != nil {
 				return DiskBackend{}, err
 			}
 			if ref.Kind == config.DiffTemplateMkfs {
+				if isRoot && root.Single() {
+					return DiskBackend{}, errSentryEmptyRoot
+				}
 				// Keep the creation claim through Sentry attachment. Otherwise a
 				// failed mount leaves a published but unusable empty filesystem.
 				if overlaysReady == nil {
@@ -1294,6 +1297,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 	ls.Ext4Discard = discardMode
 	if r.spec.Executor == executor.GVisor {
 		ls.Ext4Discard = ""
+		ls.SentryRootExt4 = cfg.SingleDisk()
 		netSpec = sentrynet.Guest(cfg.Network)
 	}
 	ls.Network = netSpec

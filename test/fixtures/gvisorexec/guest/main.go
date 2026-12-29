@@ -33,8 +33,12 @@ func value(kind, id string) []byte {
 
 // Use one listener for all generations. A new UDP round trip from inside
 // each restore callback proves readiness before the workload is resumed.
-func startNetwork() (net.Listener, error) {
-	ln, err := net.Listen("tcp4", "192.0.2.2:18080")
+func startNetwork(wildcard bool) (net.Listener, error) {
+	address := "192.0.2.2:18080"
+	if wildcard {
+		address = "0.0.0.0:18080"
+	}
+	ln, err := net.Listen("tcp4", address)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +60,27 @@ func startNetwork() (net.Listener, error) {
 }
 
 func networkRoundTrip(id string) error {
-	c, err := net.DialTimeout("udp4", "192.0.2.1:18081", time.Second)
+	target := "192.0.2.1:18081"
+	if slices.Contains(os.Args[1:], "wildcard") && !slices.Contains(os.Args[1:], "bound-udp") {
+		// An off-link destination also checks the gateway, including /32.
+		target = "203.0.113.1:18081"
+		want, mtu := "192.0.2.2/30", 1400
+		if id != "cold" {
+			want, mtu = "198.51.100.2/32", 1380
+		}
+		nic, err := net.InterfaceByName("eth0")
+		if err != nil {
+			return err
+		}
+		addrs, err := nic.Addrs()
+		if err != nil {
+			return err
+		}
+		if nic.MTU != mtu || !slices.ContainsFunc(addrs, func(addr net.Addr) bool { return addr.String() == want }) {
+			return fmt.Errorf("eth0 addresses %v MTU %d, want %s MTU %d", addrs, nic.MTU, want, mtu)
+		}
+	}
+	c, err := net.DialTimeout("udp4", target, time.Second)
 	if err != nil {
 		return err
 	}
@@ -138,7 +162,26 @@ func run() error {
 	}
 	network := slices.Contains(os.Args[1:], "network")
 	if network {
-		ln, err := startNetwork()
+		wildcard := slices.Contains(os.Args[1:], "wildcard")
+		if wildcard {
+			// A wildcard TCP listener isolates the UDP veto. The loopback
+			// listener must remain local across a successful reconfiguration.
+			address := "0.0.0.0:18082"
+			if slices.Contains(os.Args[1:], "bound-udp") {
+				address = "192.0.2.2:18082"
+			}
+			udp, err := net.ListenPacket("udp4", address)
+			if err != nil {
+				return err
+			}
+			defer udp.Close()
+			local, err := net.Listen("tcp4", "127.0.0.1:18083")
+			if err != nil {
+				return err
+			}
+			defer local.Close()
+		}
+		ln, err := startNetwork(wildcard)
 		if err != nil {
 			return err
 		}

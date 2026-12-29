@@ -81,3 +81,15 @@ func runFromLogical(t *testing.T, portable *config.PortableSandboxConfig) sparse
 	}
 	return logical
 }
+
+func TestSentryReconfigureNetworkRequiresGVisorRestore(t *testing.T) {
+	for _, args := range [][]string{
+		{"--sentry-reconfigure-network"},
+		{"--sentry-reconfigure-network", "--from", "a.sandbox"},
+		{"--sentry-reconfigure-network", "--restore", "b.snapshot", "--executor=kvm"},
+	} {
+		if code := runCmd(args); code != 2 {
+			t.Fatalf("runCmd(%q) = %d, want 2", args, code)
+		}
+	}
+}

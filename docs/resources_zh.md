@@ -358,6 +358,8 @@ Counter 的 `complete: false` 保留已知总量，同时标记存在未知区�
 
 | Name | Source and meaning |
 |---|---|
+| `gvisor.cpu` | 独占 cgroup v2 的 `cpu.stat usage_usec` 减去本代基线，转换为纳秒 |
+| `gvisor.memory` | 独占 cgroup v2 的 `memory.current` 字节数，包含计入该组的运行时及缓存 |
 | `guest.cpu` | CH 进程 `/proc/PID/stat` 的 `guest_time` |
 | `guest.vcpu.N` | 已验证 `vcpuN` task 的 `guest_time` |
 | `ch.cpu`, `sandbox_ctl.cpu` | 对应进程 `utime + stime` |
@@ -365,6 +367,8 @@ Counter 的 `complete: false` 保留已知总量，同时标记存在未知区�
 | `filesystem.root`, `filesystem.disk-N` | 一个受管理可写 ext4 文件系统的占用 |
 | `ch.rss_anon`, `ch.rss_file` | CH status 的 `RssAnon`、`RssFile`, 分项保存 |
 | `sandbox_ctl.rss_anon`, `sandbox_ctl.rss_file` | sandbox-ctl status 的对应分项 |
+
+gVisor 的 `gvisor.*` 和 `sandbox_ctl.*` 分开统计，停止新增 `ch.*`、`guest.cpu`、`guest.vcpu.N`、`guest.memory` 读数，已保存的历史仍可读。缺样和退役时未观测到的 CPU 尾段不能按零折算，计费前需检查状态和完整性。受管 Overlay 按可写层统计逻辑块占用，与快照和物理分配口径分开。
 
 <a id="cpu-counters"></a>
 
@@ -548,6 +552,8 @@ Host manager 在接纳身份和指标元数据前检查这些限制; Counter 和
 <a id="usage-lifecycle"></a>
 
 ## Usage 生命周期与失败处理
+
+冷启动复用沙箱 ID 和存储时，两种执行器都会检查 v1 记录能否容纳历史指标和本次运行所需的指标。例如，挂载 8 块数据盘后切换执行器，可能需要 15 个瞬时指标，超过 14 个的上限。此时用量采集报告初始化错误，保留历史记录，工作负载仍可启动。
 
 Sampler 初始化失败时报告既有的不可用/错误状态, 释放文件所有权, 不保存或截断
 checkpoint. 原有字节仍可离线读取, 新建文件可能保持为空. 该次尝试不暴露未初始化

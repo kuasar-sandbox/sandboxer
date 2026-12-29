@@ -415,6 +415,8 @@ subtracted across runs.
 
 | Name | Source and meaning |
 |---|---|
+| `gvisor.cpu` | Dedicated cgroup v2 `cpu.stat usage_usec` above the run baseline, converted to ns |
+| `gvisor.memory` | Dedicated cgroup v2 `memory.current` in bytes, including charged runtime and cache memory |
 | `guest.cpu` | CH process `/proc/PID/stat` `guest_time` |
 | `guest.vcpu.N` | Validated `vcpuN` task's `guest_time` |
 | `ch.cpu`, `sandbox_ctl.cpu` | Respective process `utime + stime` |
@@ -422,6 +424,13 @@ subtracted across runs.
 | `filesystem.root`, `filesystem.disk-N` | Occupancy of one managed writable ext4 filesystem |
 | `ch.rss_anon`, `ch.rss_file` | CH status `RssAnon`, `RssFile`, separately |
 | `sandbox_ctl.rss_anon`, `sandbox_ctl.rss_file` | sandbox-ctl status `RssAnon`, `RssFile`, separately |
+
+On gVisor, read `gvisor.*` and `sandbox_ctl.*` separately. No new
+`ch.*`, `guest.cpu`, `guest.vcpu.N` or `guest.memory` readings are produced.
+Saved series remain readable. Missing reads and unobserved CPU tails
+have no zero-value guarantee. Check status and completeness before using
+a counter for billing. Registered overlays report their writable layer's
+logical block usage independent of snapshot or physical allocation.
 
 <a id="cpu-counters"></a>
 
@@ -652,6 +661,12 @@ subtract a saved old monotonic position from the current clock.
 <a id="usage-lifecycle"></a>
 
 ## Usage lifecycle and failure handling
+
+When a cold launch reuses a sandbox ID and its storage, both executors check
+whether the v1 record can hold the existing series and the new topology.
+For example, eight data disks and a change of executor can require 15 gauges
+in a record that holds 14. Usage then reports an initialization error and
+keeps the saved history. The workload can still start.
 
 If sampler initialization fails, usage reports the existing unavailable/error
 state and releases its file ownership without saving or truncating a checkpoint.

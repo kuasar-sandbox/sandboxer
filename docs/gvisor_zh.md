@@ -17,8 +17,8 @@ Go SDK 的 `Executor` 零值沿用 KVM。从 E 冷启动时先用 `sandbox.OpenR
 可在单独的构建机上准备以下组件。聚合发行包未必包含实验组件。可执行文件树和 Runtime Bundle 由运维人员管理，禁止工作负载写入。
 
 1. 在本仓执行 `make sandbox-ctl`。gVisor 路径不需要 CH。
-2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/172) 上执行 `make sandbox-init sandbox-runtime`。使用支持静态磁盘投影的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
-3. 使用包含 `kuasar/multidisk.patch` 和 ext4 属主修复的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/22ff492b0eb669f1c9ac483096d8d5b760957b9d/experimental/kuasar)，检出 `22ff492b0eb669f1c9ac483096d8d5b760957b9d`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
+2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/175) 上执行 `make sandbox-init sandbox-runtime`。使用支持静态磁盘投影和[受管文件刷新](https://github.com/kuasar-sandbox/guest-runtime/pull/174)的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
+3. 使用包含 `kuasar/reconfigure.patch` 和 `kuasar/root.patch`的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/fe037e23c676cfb44de502f5eb76c7cf221db714/experimental/kuasar)，检出 `fe037e23c676cfb44de502f5eb76c7cf221db714`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
 
 ```bash
 export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
@@ -72,16 +72,32 @@ network:
 
 端口号按实际分配填写。也可以使用 `tapfd.socket` 配合 `tapfd.request: "VSWITCH=sw0 PORT=3"`，或将 `tapfd` 换成 `tap: tap0`，接入已创建并启用的单队列 TAP，此时必须配置 MAC。帧格式由执行器选择。MTU 取值 576～9000，需预留封装开销。端口所有者在 OPEN 前配置最终来宾 IP。provider 返回的 MAC 和 IP 必须与配置相符，省略 MAC 时由 provider 提供。DNS 继续通过文件注入。Sentry 管理网卡，sandbox-init 处理主机名。仅需回环时可省略网络配置，也可单独设置 `network.hostname`。已有 E 的网络拓扑必须匹配。此模式不支持 virtio 带宽和 PPS 限制。
 
-SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提供三层配置。恢复时重新提供宿主绑定，保持来宾 MAC、IPv4 地址及前缀、下一跳和 MTU 一致。监听和本地通信状态保留，已建立的外部 TCP 连接需要应用重连。提交前中止保留原队列和已有连接。提交后等源实例完成退役再归还端口。
+SDK 通过 `RuntimeSpec.Network` 取得队列，在 `LaunchSpec.Network` 中提供三层配置。默认恢复时重新提供宿主绑定，保持来宾 MAC、IPv4 地址及前缀、下一跳和 MTU 一致。监听和本地通信状态保留，已建立的外部 TCP 连接需要应用重连。提交前中止保留原队列和已有连接。提交后等源实例完成退役再归还端口。
 
 初始端口处于 AdminDown 时，使用 `RuntimeSpec.OnSentryNetworkReady` 和 `RestoreSpec.OnSentryNetworkReady`。回调发生在 Sentry 网络就绪后、来宾 Init 或恢复钩子前。回调需要响应取消、限制等待时间，核验当代归属并等到 SetPortUp 成功后再返回。CLI 可通过 `--sentry-network-fd N` 传入专用 Unix 流式 socketpair 的一端（N ≥ 3）。在另一端收到 `network_ready\n`，确认端口启用成功后于 30 秒内回复 `ok\n`。断开、拒绝或超时均终止目标启动。已可用的绑定可以省略握手。单独控制管理侧访问，等独立的 `--ready-fd` 输出 `ready` 再发布地址。
 
 目标启动失败时先等目标清理。若启用回执丢失，先查询端口并核实代际归属，再由资源所有者 Detach。原快照可以重试。启用后仍可能启动失败，应用钩子应支持幂等重试。
 
+### 换址和受管网络文件
+
+单次内存恢复可用 `--sentry-reconfigure-network` 或 `RestoreSpec.ReconfigureSentryNetwork` 在相同网卡和 MAC 上更新 IPv4、前缀、网关与有效 MTU。提供完整目标配置，下一次快照记录新身份。换主地址前先检查已保存的套接字。支持通配 TCP、UDP 和回环，绑定具体非回环本地地址或无法判断的传输端点会阻止换址。失败后销毁目标，从原 S 重试。调用者仍须确认本代端口归属与应用发布时机。
+
+主机名与地址变化不会自动改写文件。默认恢复保留捕获的内容。冷启时用 `ephemeral_files` 明确投射 `/etc/hosts` 和 `/etc/resolv.conf`，随后仅在内存恢复时提供以下配置。使用配套运行时的 KVM 也可使用。
+
+```yaml
+restore:
+  network_files:
+    hosts: "127.0.1.1 epoch-1\n"
+    resolv_conf: "nameserver 192.0.2.53\n"
+```
+
+省略字段保留原内容，空字符串清空。解冻前校验原始内容和外层、执行器、主进程可见的挂载对象，原位更新并保留只读属性。缺少原始引用、内容变化、无法核对对象或旧 Guest 都会拒绝本次更新。不会重放其他文件或 Init。应用持有的解析缓存或另建的私有挂载仍需单独处理。
+
 ## 兼容范围和运行限制
 
-- 根盘采用 overlay，下层使用外部未压缩平铺 EROFS。写层可以使用兼容的无日志 ext4，也可设置 `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`。内置生成器提供稀疏空文件系统，仅当它确实创建了新 overlay 写层时，Sentry 才初始化 `upperdir` 与 `workdir`。新写层在挂载成功后才发布到指定路径，挂载失败会释放临时写层，允许原路径重试。已有写层、外部模板和恢复盘必须能直接使用。暂不支持裸 EROFS 直接作为 E。
-- 最多可配置 8 块具名静态数据盘，可混用单层 ext4 和 EROFS 加 ext4 的 overlay。用 `mounts[].type: disk` 和 `source` 指定盘名，按需填写相对路径 `subpath`。同一盘的多处投影共享文件系统和 I/O 预算。宿主仅通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS 并在内部组装文件系统。所有写盘和内存一起提交快照。Overlay 用量查询仍返回 `UsageUnsupported`。
+- 单层可写根盘可用 `boot.root.base` 指向已有用户空间的兼容无日志 ext4，省略 overlay。空白 `mkfs://ext4` 根盘缺少启动内容。内存恢复保持原根盘拓扑。
+- 根盘使用 overlay 时，下层使用外部未压缩平铺 EROFS。写层可以使用兼容的无日志 ext4，也可设置 `boot.root.overlay.diff_template: mkfs://ext4?size=64MiB`。内置生成器提供稀疏空文件系统，仅当它确实创建了新 overlay 写层时，Sentry 才初始化 `upperdir` 与 `workdir`。新写层在挂载成功后才发布到指定路径，挂载失败会释放临时写层，允许原路径重试。已有写层、外部模板和恢复盘必须能直接使用。暂不支持裸 EROFS 直接作为 E。
+- 最多可配置 8 块具名静态数据盘，可混用单层 ext4 和 EROFS 加 ext4 的 overlay。用 `mounts[].type: disk` 和 `source` 指定盘名，按需填写相对路径 `subpath`。同一盘的多处投影共享文件系统和 I/O 预算。宿主仅通过私有 FUSE 提供定长字节对象，Sentry 关闭 DirectFS 并在内部组装文件系统。所有写盘和内存一起提交快照。使用配套 Guest 并开启 `usage.enabled` 后，每块受管盘只计一次逻辑占用，包含 Overlay。旧 Guest 可能返回不支持。`gvisor.cpu` 和 `gvisor.memory` 的定义见[资源计量](resources_zh.md)。
 - 支持 `empty`、继承的镜像卷及 `tmpfs`，挂载选项用于 tmpfs。可通过 `--connect /run/demo.sock:127.0.0.1:49983` 将宿主 Unix 套接字转发到沙箱服务。恢复后客户端需重连。`@kuasar-` 前缀保留给管理端点。
 - 使用配套 Runtime Bundle 时，每个运行中的沙箱通过一个专用中继承载 `--connect`。每条连接独立开流并连接目标。中继异常退出会断开其承载的连接，客户端重连即可建立新会话。请求不会重放。快照冻结前会排空并回收中继，回滚与恢复使用新的传输连接。旧版运行时若在首次握手返回任何字节前退出，则沿用单次转发。建议先升级 guest-runtime，再升级 Sandboxer。管理、exec、KVM 和 TAP 流量均沿用原路径。参见 [RFC #617](https://github.com/kuasar-sandbox/sandboxer/issues/617)。
 - `sandbox-init`、Init、插件、exec 和恢复钩子沿用运行时协议。已验证 `launch.systemd` 的 `off`、`runtime` 和选用内置管理器的 `auto`。镜像自带管理器需单独验证。保持 `boot.cmdline` 为空。暂不支持磁盘槽位、运行期绑定、Workspace 和 NFS。
@@ -101,3 +117,5 @@ BIN=/opt/kuasar/bin SYSTEMD=runtime bash test/gvisor/checkpoint.sh lower.raw upp
 ```
 
 具备网络命名空间权限并安装 iproute2、nsenter 后，可设置 `GVISOR_TEST_NETWORK=1`。两次恢复都验证更换 TAP、拒绝错误 MTU、保留 TCP 监听和依赖 UDP 的恢复钩子。
+
+在 `GVISOR_TEST_NETWORK=1` 下选择 `GVISOR_TEST_RECONFIGURE=wildcard|tcp|udp` 测试换址或绑定冲突。默认盘组可另选 `GVISOR_TEST_NETWORK_FILES=preserve|refresh|modified|overmount|legacy`，仅 legacy 需要旧 Guest。refresh 可与 wildcard 联合运行。启用 `GVISOR_TEST_EXT4_ROOT=1` 时第二个参数传入已包含用户空间的 ext4 根盘。八盘用例逐盘对照箱内 StatFS。
