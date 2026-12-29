@@ -2,6 +2,7 @@ package usage
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/guestlink"
@@ -31,28 +32,43 @@ func NewGVisorSampler(m *Manager, path string, overlay []bool, host *guestlink.H
 	cpu, _ := resctl.ReadGVisorUsage(path)
 	s.gvisor = &gvisorSource{path: path, baseline: cpu, overlay: slices.Clone(overlay)}
 	s.guest.ManagedOverlayV1 = true
-	if err := s.checkGVisorCapacity(); err != nil {
+	if err := s.checkCapacity(); err != nil {
 		m.closeFiles()
 		return nil, err
 	}
 	return s, nil
 }
 
-// The v1 history may already contain KVM series or legacy gVisor records.
-// Never start with too few slots to record this topology. The old gVisor
-// memory probe could only emit invalid observations. Its placeholder can
-// give up a slot when all eight data disks are present; saved records stay
-// untouched, and a gauge with any measured value or coverage is retained.
-func (s *Sampler) checkGVisorCapacity() error {
+// A cold launch may change executor while retaining the same v1 history.
+// Check the union before sampling so a missing slot cannot silently drop
+// the first observations of a new series.
+func (s *Sampler) checkCapacity() error {
 	m := s.m // exclusively owned until Start
-	gauges := map[string]bool{"gvisor.memory": true, "sandbox_ctl.rss_anon": true, "sandbox_ctl.rss_file": true}
+	if len(m.live.Gauges) == 0 && len(m.live.Counters) == 0 {
+		return nil // newSampler already bounded this topology
+	}
+	gauges := map[string]bool{"sandbox_ctl.rss_anon": true, "sandbox_ctl.rss_file": true}
+	counters := map[string]bool{"sandbox_ctl.cpu": true}
+	if s.gvisor != nil {
+		gauges["gvisor.memory"] = true
+		counters["gvisor.cpu"] = true
+	} else {
+		gauges["ch.rss_anon"], gauges["ch.rss_file"], gauges["guest.memory"] = true, true, true
+		counters["ch.cpu"], counters["guest.cpu"] = true, true
+		for cpu := 0; cpu < s.proc.vcpuCount; cpu++ {
+			counters[fmt.Sprintf("guest.vcpu.%d", cpu)] = true
+		}
+	}
 	for _, disk := range s.disks {
 		gauges["filesystem."+disk] = true
 	}
 	for _, g := range m.live.Gauges {
 		gauges[g.Name] = true
 	}
-	if len(gauges) > MaxGauges && m.saved != nil {
+	// Legacy gVisor could only report invalid guest.memory. Reclaim its
+	// unused placeholder only for gVisor, preserving saved records and
+	// any gauge with a measured value or coverage.
+	if s.gvisor != nil && len(gauges) > MaxGauges && m.saved != nil {
 		for i, g := range m.saved.Snapshot.Gauges {
 			if g.Name == "guest.memory" && g.Status != OK && !g.ValueKnown && g.LastValue == 0 &&
 				g.Window.Samples == 0 && g.CoveredTotal == 0 && g.IntegralTotal == (Uint128{}) {
@@ -62,12 +78,11 @@ func (s *Sampler) checkGVisorCapacity() error {
 			}
 		}
 	}
-	counters := map[string]bool{"gvisor.cpu": true, "sandbox_ctl.cpu": true}
 	for _, c := range m.live.Counters {
 		counters[c.Name] = true
 	}
 	if len(gauges) > MaxGauges || len(counters) > MaxCounters {
-		return errors.New("usage: existing history has no room for gvisor metrics")
+		return errors.New("usage: existing history has no room for executor metrics")
 	}
 	return nil
 }

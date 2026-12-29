@@ -77,7 +77,15 @@ type Sampler struct {
 // or starts saving. Construction failure only releases its pinned descriptors;
 // it must not seal a run that never sampled. On success Stop owns cleanup.
 func NewSampler(m *Manager, vcpus, disks int, host *guestlink.HostClient, balloon *resctl.BalloonController, clock Clock) (*Sampler, error) {
-	return newSampler(m, vcpus, disks, host, balloon, clock, newProcReader)
+	s, err := newSampler(m, vcpus, disks, host, balloon, clock, newProcReader)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkCapacity(); err != nil {
+		m.closeFiles()
+		return nil, err
+	}
+	return s, nil
 }
 
 // The proc bootstrap seam exercises failures before sampling without changing

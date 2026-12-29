@@ -201,3 +201,44 @@ func TestGVisorLegacyFullGaugeHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestKVMCapacityAfterGVisor(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disks, vcpus int
+		full         bool
+	}{
+		{"fits", 8, MaxCounters - 4, false},
+		{"gauges", 9, 1, true},
+		{"counters", 1, MaxCounters - 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(&faultWriter{})
+			for _, name := range []string{"gvisor.memory", "sandbox_ctl.rss_anon", "sandbox_ctl.rss_file", "filesystem.root"} {
+				if err := m.Gauge(name, "old", 1, 1, 4096, OK, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < tc.disks-1; i++ {
+				if err := m.Gauge(fmt.Sprintf("filesystem.disk-%d", i), "old", 1, 1, 4096, OK, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Counter("gvisor.cpu", "old", 1, 1_000_000, true); err != nil {
+				t.Fatal(err)
+			}
+			m.saved = &Record{Snapshot: m.live.clone()}
+			m.live.newRun("new", time.Now(), time.Second, time.Minute)
+			s, err := NewSampler(m, tc.vcpus, tc.disks, nil, nil, nil)
+			if (err != nil) != tc.full || (s == nil) != tc.full {
+				t.Fatalf("capacity error = %v, want rejection = %v", err, tc.full)
+			}
+			for _, snap := range []Snapshot{m.live, m.saved.Snapshot} {
+				if len(snap.Gauges) != 3+tc.disks || snap.Gauges[0].Name != "gvisor.memory" ||
+					len(snap.Counters) != 1 || snap.Counters[0].Name != "gvisor.cpu" {
+					t.Fatal("lost existing gVisor history")
+				}
+			}
+		})
+	}
+}

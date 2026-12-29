@@ -662,6 +662,12 @@ subtract a saved old monotonic position from the current clock.
 
 ## Usage lifecycle and failure handling
 
+When a cold launch reuses a sandbox ID and its storage, both executors check
+whether the v1 record can hold the existing series and the new topology.
+For example, eight data disks and a change of executor can require 15 gauges
+in a record that holds 14. Usage then reports an initialization error and
+keeps the saved history. The workload can still start.
+
 If sampler initialization fails, usage reports the existing unavailable/error
 state and releases its file ownership without saving or truncating a checkpoint.
 Existing bytes remain readable offline; a newly created file may remain empty.
