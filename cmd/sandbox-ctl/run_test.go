@@ -199,3 +199,26 @@ func TestRunCmdMissingConfigHasSingleDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCmdGVisorDiscardPreflight(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "host.yaml")
+	for _, tt := range []struct{ executor, policy, want string }{
+		{"gvisor", "{}", "manifest config"},
+		{"gvisor", "{discard: auto}", "manifest config"},
+		{"gvisor", "{discard: manual}", "resources.diff_cow.discard=manual"},
+		{"kvm", "{discard: manual}", "manifest config"},
+	} {
+		if err := os.WriteFile(path, []byte("resources: {diff_cow: "+tt.policy+"}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// An unavailable storage config stops the command before any I/O
+		// backend starts. Manual mode must be rejected even earlier.
+		rc, stderr := captureStderr(t, func() int {
+			return runCmd([]string{"--executor", tt.executor, "--ch-binary", "unused", "--config", path, "--manifest-config", filepath.Join(dir, "missing.yaml")})
+		})
+		if rc != 1 || !strings.Contains(stderr, tt.want) {
+			t.Errorf("%s %s: rc=%d stderr=%q, want %q", tt.executor, tt.policy, rc, stderr, tt.want)
+		}
+	}
+}

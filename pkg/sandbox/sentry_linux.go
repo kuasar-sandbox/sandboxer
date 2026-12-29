@@ -60,10 +60,7 @@ func ValidateSentryLaunch(c *config.SandboxConfig, forwards []ForwardSpec) error
 			return fmt.Errorf("gvisor: unsupported mount type %q", m.Type)
 		}
 	}
-	if c.Resources.DiffCOW.Discard != "" {
-		return errors.New("gvisor does not support discard")
-	}
-	return nil
+	return c.Resources.DiffCOW.ValidateSentryDiscard()
 }
 
 func validateSentryDisks(c *config.SandboxConfig) error {

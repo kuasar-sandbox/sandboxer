@@ -669,7 +669,13 @@ func (c *Disk) Drain(ctx context.Context) error { return c.cache.drain(ctx, c) }
 // active payload before returning. Retained versions keep protected payload,
 // and partial edge pages retain their original contents.
 func (c *Disk) Discard(offset, length int64) error {
-	ctx, endOp, err := c.begin(nil)
+	return c.DiscardContext(nil, offset, length)
+}
+
+// DiscardContext is like Discard with cancelable admission and cache waits.
+// Cancellation does not roll back pages already accepted by the cache.
+func (c *Disk) DiscardContext(ctx context.Context, offset, length int64) error {
+	ctx, endOp, err := c.begin(ctx)
 	if err != nil {
 		return err
 	}

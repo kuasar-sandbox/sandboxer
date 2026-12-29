@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"golang.org/x/sys/unix"
 )
 
@@ -37,6 +38,7 @@ const (
 	releasedir  = 29
 	access      = 34
 	batchForget = 42
+	fallocate   = 43
 
 	bigWrites = 1 << 5
 	directIO  = 1
@@ -244,6 +246,35 @@ func (s *session) request(op uint32, ino uint64, in, out []byte) (int, unix.Errn
 		}
 		le.PutUint32(out, uint32(got))
 		return 8, 0
+	case fallocate:
+		// Sentry's FileDevice punches coalesced runs of committed ext4
+		// data blocks. Preallocation and all other modes are unsupported.
+		if len(in) != 32 || le.Uint64(in) != ino || le.Uint32(in[28:]) != 0 {
+			return 0, unix.EINVAL
+		}
+		if n.writer == nil || s.fenced {
+			return 0, unix.EROFS
+		}
+		if le.Uint32(in[24:]) != unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE {
+			return 0, unix.EOPNOTSUPP
+		}
+		off, length := int64(le.Uint64(in[8:])), int64(le.Uint64(in[16:]))
+		// Discard rounds inward. Never acknowledge a punch with partial
+		// edges, or mutate any prefix before validating the entire range.
+		if off < 0 || length <= 0 || off > n.size-length || off%diffstore.PageSize != 0 || length%diffstore.PageSize != 0 {
+			return 0, unix.EINVAL
+		}
+		// The range can exceed maxIO. Hold the request gate through all
+		// chunks and the reply so Fence cannot interleave with a punch.
+		for length > 0 {
+			chunk := min(length, maxIO)
+			if !s.admit(true, int(chunk)) || n.writer.DiscardContext(s.ctx, off, chunk) != nil {
+				return 0, unix.EIO
+			}
+			off += chunk
+			length -= chunk
+		}
+		return 0, 0
 	case fsync, flush:
 		if len(in) < 8 || le.Uint64(in) != ino {
 			return 0, unix.EINVAL

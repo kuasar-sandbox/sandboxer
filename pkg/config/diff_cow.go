@@ -64,6 +64,19 @@ func (c DiffCOWConfig) DiscardMode() (string, error) {
 	}
 }
 
+// ValidateSentryDiscard checks policy before a gVisor cold launch.
+// Sentry punches freed ext4 data blocks automatically and has no FITRIM.
+func (c DiffCOWConfig) ValidateSentryDiscard() error {
+	mode, err := c.DiscardMode()
+	if err != nil {
+		return err
+	}
+	if mode == proto.DiscardManual {
+		return fmt.Errorf("gvisor does not support resources.diff_cow.discard=manual or FITRIM")
+	}
+	return nil
+}
+
 func diffCOWSize(field, value string) (uint64, error) {
 	n, err := util.ParseSize(value)
 	if err != nil || n == 0 || n%4096 != 0 || n > uint64(int(^uint(0)>>1)) {
