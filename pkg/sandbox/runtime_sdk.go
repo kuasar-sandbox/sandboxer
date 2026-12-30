@@ -1013,7 +1013,7 @@ func (r *Runtime) Launch(ctx context.Context, spec LaunchSpec) error {
 		if err := required.CheckGuest(r.launch.DiskCapabilities()); err != nil {
 			return fail(err)
 		}
-		if required.SlotV1 {
+		if required.SlotV1 && r.spec.Executor != executor.GVisor {
 			required.CapacityChange = r.capturedCapacityChange()
 		}
 		portable.Boot.DiskCapabilities = &required

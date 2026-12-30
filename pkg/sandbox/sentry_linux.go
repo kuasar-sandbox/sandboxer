@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorblock"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/sentrynet"
@@ -75,8 +76,25 @@ func validateSentryDisks(c *config.SandboxConfig) error {
 		if d.PureBlock && d.Overlay != nil {
 			return errors.New("gvisor: conflicting block and overlay disk")
 		}
-		if d.Slot != nil || d.Binding != nil {
-			return errors.New("gvisor does not support disk slots")
+		if d.Slot == nil {
+			if d.Binding != nil {
+				return errors.New("gvisor: disk binding without a slot")
+			}
+			continue
+		}
+		if d.Name == "" || d.Overlay != nil || d.Disk != nil {
+			return errors.New("gvisor: expected a named single-device slot")
+		}
+		capacity, err := d.Slot.Capacity()
+		if err != nil {
+			return err
+		}
+		if b := d.Binding; b != nil {
+			if !d.PureBlock || len(b.ID) == 0 || len(b.ID) > 128 || b.SourceID == "" || diffstore.ValidateWritableSize(b.SizeBytes) != nil || (capacity != 0 && capacity != b.SizeBytes) {
+				return fmt.Errorf("gvisor: invalid slot binding for %q", d.Name)
+			}
+		} else if d.PureBlock || d.Base != "" || len(d.BaseFromRefs) != 0 || d.Diff != "" || d.DiffTemplate != "" {
+			return fmt.Errorf("gvisor: unbound slot %q has a disk source", d.Name)
 		}
 	}
 	return nil
@@ -90,8 +108,8 @@ func validateSentryRuntime(s RuntimeSpec) error {
 		return errors.New("gvisor requires a root and a valid data disk count")
 	}
 	for i, d := range s.Disks {
-		if d.Slot || (i > 0 && d.Name == "") {
-			return errors.New("gvisor requires static named data disks without slots")
+		if (i > 0 && d.Name == "") || (d.Slot && (i == 0 || d.Overlay || d.BaseCapacity != 0)) {
+			return errors.New("gvisor: expected named data disks and single-device data slots")
 		}
 	}
 	if s.Cmdline != "" {

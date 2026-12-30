@@ -10,8 +10,10 @@ import (
 
 	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
+	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/diffstore"
 	"github.com/kuasar-sandbox/sandboxer/pkg/internal/gvisorstate"
+	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
 )
 
 func TestSentryDirectRootPreflight(t *testing.T) {
@@ -45,8 +47,8 @@ func TestSentryDirectRootPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Boot.Disks = []config.DiskConfig{{Name: "slot", Slot: &config.DiskSlotConfig{}}}
-	if err = preflight(); err == nil {
-		t.Fatal("slot accepted with ext4 root")
+	if err = preflight(); err != nil {
+		t.Fatalf("unbound slot with ext4 root: %v", err)
 	}
 }
 
@@ -134,5 +136,150 @@ func TestSentryDiskArguments(t *testing.T) {
 	}
 	if _, _, err := (sentryDisks{overlay}).arguments(state, 1); err == nil {
 		t.Fatal("accepted fresh overlay on restore")
+	}
+}
+
+func TestSentrySlotArguments(t *testing.T) {
+	dir := t.TempDir()
+	file := func() *os.File {
+		f, err := os.CreateTemp(dir, "disk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	root, state, lower, upper, bound, last := file(), file(), file(), file(), file(), file()
+	disks := sentryDisks{
+		{upper: root},
+		{name: "a", slot: &sentrySlot{declared: 4096}},
+		{name: "b", overlay: true, lower: lower, upper: upper},
+		{name: "c", slot: &sentrySlot{binding: &config.SlotBinding{ID: "id", SizeBytes: 8192}}, upper: bound},
+		{name: "d", slot: &sentrySlot{}},
+		{name: "e", upper: last},
+	}
+	files, args, err := disks.arguments(nil, 4)
+	if err != nil || !slices.Equal(files, []*os.File{root, lower, upper, bound, last}) ||
+		!slices.Contains(args, "--kuasar-disks=61:s:4096,62:4:5,63:s:0:6964:8192:6,64:s:0,65:7") ||
+		!slices.Contains(args, "--kuasar-fresh=4") {
+		t.Fatalf("cold launch: %v %v %v", files, args, err)
+	}
+	files, args, err = disks.arguments(state, 0)
+	if err != nil || !slices.Equal(files, []*os.File{root, state, lower, upper, bound, last}) ||
+		!slices.Contains(args, "--kuasar-disks=61:s:4096,62:5:6,63:s:0:6964:8192:7,64:s:0,65:8") {
+		t.Fatalf("restore: %v %v %v", files, args, err)
+	}
+	if _, _, err := disks.arguments(nil, 2); err == nil {
+		t.Fatal("slot accepted a fresh overlay mask")
+	}
+	for _, d := range []sentryDisk{
+		{name: "a", slot: disks[1].slot, upper: bound},
+		{name: "a", slot: disks[3].slot},
+		{name: "a", slot: disks[3].slot, lower: lower, upper: bound, overlay: true},
+		{name: "a", slot: disks[3].slot, upper: root},
+	} {
+		if _, _, err := (sentryDisks{disks[0], d}).arguments(nil, 0); err == nil {
+			t.Fatalf("invalid slot handles: %+v", d)
+		}
+	}
+	empty := sentryDisks{disks[1], disks[4]}
+	if err := errors.Join(empty.fence(t.Context()), empty.resume(), empty.close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSentrySlotPreflight(t *testing.T) {
+	size := "8KiB"
+	slot := &config.DiskSlotConfig{Size: &size}
+	binding := &config.SlotBinding{ID: "saved", SourceID: "source", SizeBytes: 8192}
+	cfg := &config.SandboxConfig{}
+	cfg.Boot.Root.Overlay = &config.OverlayConfig{}
+	cfg.Boot.Disks = []config.DiskConfig{
+		{Name: "empty", Slot: &config.DiskSlotConfig{}},
+		{Name: "bound", Slot: slot, Binding: binding, PureBlock: true},
+	}
+	if err := validateSentryDisks(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []config.DiskConfig{
+		{Name: "bad", Binding: binding},
+		{Name: "bad", Slot: slot, RootConfig: config.RootConfig{Overlay: &config.OverlayConfig{}}},
+		{Name: "bad", Slot: slot, Disk: &config.DiskV1{}},
+		{Name: "bad", Slot: slot, PureBlock: true},
+		{Name: "bad", Slot: slot, PureBlock: true, Binding: &config.SlotBinding{ID: "x", SourceID: "src", SizeBytes: 4096}},
+	} {
+		cfg.Boot.Disks = []config.DiskConfig{d}
+		if err := validateSentryDisks(cfg); err == nil {
+			t.Fatalf("accepted invalid slot: %+v", d)
+		}
+	}
+}
+
+// Simulate a committed writer with a lost acknowledgement. The test command
+// writes through FD 3 and exits unsuccessfully on its first invocation.
+func TestSentrySlotPendingRetry(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	f, err := os.CreateTemp(dir, "writer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	bin := filepath.Join(dir, "runsc")
+	const command = `#!/bin/sh
+set -eu
+case "$*" in
+  *" kuasar-mount --kuasar-slot=1:6c617465:6964:1048576:3 sandbox") ;;
+  *) exit 2 ;;
+esac
+printf x >&3
+if [ ! -f attempted ]; then touch attempted; exit 1; fi
+`
+	if err := os.WriteFile(bin, []byte(command), 0700); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(1 << 20)
+	req := BindDiskRequest{SlotName: "late", Disk: config.DiskV1{Kind: "disk", Version: 1, Size: &size}}
+	binding := &config.SlotBinding{ID: "id", SourceID: req.Disk.Identity(), SizeBytes: size}
+	h := &SnapshotHandler{EnableCheckpoint: true, sentry: &sentryProcess{
+		binary: bin, dir: dir, id: "sandbox", disks: sentryDisks{
+			{}, {name: "other", slot: &sentrySlot{}},
+			{name: "late", slot: &sentrySlot{binding: binding, pending: true}, upper: f},
+		},
+	}}
+	r := &Runtime{state: runtimeRunning, lifeCtx: ctx, diskBackends: &vhost.BackendSet{}, diskSnapshot: h}
+	h.runtime = r
+	r.diskInventory = []diskEntry{
+		{DiskState: ctl.DiskState{Name: "other", State: diskUnbound}, reserved: true},
+		{DiskState: ctl.DiskState{Name: "late", Ordinal: 1, State: diskReady, SizeBytes: &size}, reserved: true, sourceID: binding.SourceID},
+	}
+	if err := r.BindDisk(ctx, req); !errors.Is(err, ctl.ErrDiskPending) {
+		t.Fatalf("failed handoff: %v", err)
+	}
+	if _, err := r.ListDataDisks(ctx); !errors.Is(err, ctl.ErrDiskPending) {
+		t.Fatalf("reported ready before acknowledgement: %v", err)
+	}
+	if _, err := h.Handle(ctl.Request{Type: ctl.TypeCheckpointSnapshotRequest, CheckpointID: "cut"}); !errors.Is(err, ctl.ErrDiskPending) || h.capture.runtimeOutcome != ctl.RuntimeUnchanged {
+		t.Fatalf("capture during handoff: %v %q", err, h.capture.runtimeOutcome)
+	}
+	conflict := req
+	conflict.Disk.DiffTemplate = "file:///other"
+	if err := r.BindDisk(ctx, conflict); !errors.Is(err, ctl.ErrDiskConflict) {
+		t.Fatalf("conflicting bind: %v", err)
+	}
+	live := req
+	live.AttemptID = ctl.NewBindAttemptID()
+	if err := r.BindDisk(ctx, live); !errors.Is(err, ctl.ErrDiskUnsupported) {
+		t.Fatalf("Live bind: %v", err)
+	}
+	for range 2 {
+		if err := r.BindDisk(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if report, err := r.ListDataDisks(ctx); err != nil || report.Disks[1].State != diskReady {
+		t.Fatalf("acknowledged state: %v %v", report, err)
+	}
+	if data, err := os.ReadFile(f.Name()); err != nil || string(data) != "xx" {
+		t.Fatalf("expected exactly two handoffs of the same descriptor: %q %v", data, err)
 	}
 }

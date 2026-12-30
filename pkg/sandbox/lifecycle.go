@@ -1288,6 +1288,12 @@ func (h *SnapshotHandler) handleContext(ctx context.Context, req ctl.Request, cg
 	defer func() {
 		h.capture.finishCapture(attempt, req.ResumeAfter, resp, err)
 	}()
+	// Bind and capture share the gate. A failed descriptor handoff can
+	// leave a durable writer whose Sentry acknowledgement is still unknown.
+	if h.sentry != nil && h.sentry.disks.pending() {
+		attempt.outcome = ctl.RuntimeUnchanged
+		return resp, fmt.Errorf("%w: slot activation pending", ctl.ErrDiskPending)
+	}
 	opts := RunOptions{
 		sentry:         h.sentry,
 		captureAttempt: &attempt,
