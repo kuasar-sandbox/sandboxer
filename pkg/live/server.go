@@ -53,10 +53,11 @@ func NewServer(key [32]byte, objects map[string]OpenArtifact, maxStreams uint32)
 	if len(refs) == 0 {
 		return nil, errors.New("live: empty service inventory")
 	}
-	if maxStreams == 0 {
-		// Do not impose a product stream cap. Zero in http2.Server would
-		// select its library default rather than remove the limit.
-		maxStreams = math.MaxUint32
+	if maxStreams == 0 || maxStreams > math.MaxInt32 {
+		// Go 1.27 defaults to 250 for both zero and values above MaxInt32.
+		// MaxInt32 covers every possible client stream on a connection:
+		// clients use only the odd IDs in the 31-bit stream ID space.
+		maxStreams = math.MaxInt32
 	}
 	return &Server{key: key, scope: scope, objects: copy, maxStreams: maxStreams}, nil
 }
