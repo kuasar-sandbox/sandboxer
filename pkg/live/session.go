@@ -228,7 +228,11 @@ func (s *Session) acquire(ctx context.Context, source *Source, priority uint8, p
 		if priority == 1 && limit > 1 {
 			limit--
 		}
-		if source.reg == nil && len(s.streams) < limit {
+		// On Go 1.27 x/net estimates the peer limit using two separate
+		// snapshots. An extra OPEN queued inside the transport can wait
+		// forever for the registration it should have asked to yield.
+		// Let the first OPEN proceed while a previous stream drains.
+		if source.reg == nil && len(s.streams) < limit && (len(s.streams) == 0 || s.conn.CanTakeNewRequest()) {
 			withdraw()
 			r := newRegistration(s, source, priority)
 			r.opening = true

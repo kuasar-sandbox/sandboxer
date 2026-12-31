@@ -146,15 +146,19 @@ func TestForegroundQuotaAcrossSources(t *testing.T) {
 }
 
 func TestDefaultServerDoesNotImposeStreamCap(t *testing.T) {
-	ref := testRef(t, "overlay/default-streams")
-	ctx, session := testSession(t, map[string]OpenArtifact{ref: testObject(t, ref, "overlay", &testSparse{size: 512}, nil)}, 0)
-	source, err := session.Open(ctx, ref, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-	if got := session.conn.State().MaxConcurrentStreams; got != math.MaxUint32 {
-		t.Fatalf("stream limit=%d", got)
+	for _, limit := range []uint32{0, math.MaxInt32, math.MaxInt32 + 1, math.MaxUint32} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			ref := testRef(t, "overlay/default-streams")
+			ctx, session := testSession(t, map[string]OpenArtifact{ref: testObject(t, ref, "overlay", &testSparse{size: 512}, nil)}, limit)
+			source, err := session.Open(ctx, ref, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			if got := session.conn.State().MaxConcurrentStreams; got != math.MaxInt32 {
+				t.Fatalf("stream limit=%d, want %d", got, math.MaxInt32)
+			}
+		})
 	}
 }
 
