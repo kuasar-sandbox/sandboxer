@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/kuasar-sandbox/sandboxer/internal/diskpolicy"
 	"github.com/kuasar-sandbox/sandboxer/pkg/config"
 	"github.com/kuasar-sandbox/sandboxer/pkg/ctl"
@@ -224,24 +226,46 @@ func TestSentrySlotPendingRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	bin := filepath.Join(dir, "runsc")
-	const command = `#!/bin/sh
-set -eu
-case "$*" in
-  *" kuasar-mount --kuasar-slot=1:6c617465:6964:1048576:3 sandbox") ;;
-  *) exit 2 ;;
-esac
-printf x >&3
-if [ ! -f attempted ]; then touch attempted; exit 1; fi
-`
-	if err := os.WriteFile(bin, []byte(command), 0700); err != nil {
-		t.Fatal(err)
-	}
+	client, peer := sessionPair(t)
+	go func() {
+		for i := range 2 {
+			var msg [256]byte
+			var rights [128]byte
+			n, m, flags, _, e := peer.ReadMsgUnix(msg[:], rights[:])
+			if e != nil {
+				return
+			}
+			cms, err := unix.ParseSocketControlMessage(rights[:m])
+			if err != nil || len(cms) != 1 {
+				peer.Close()
+				return
+			}
+			fds, err := unix.ParseUnixRights(&cms[0])
+			if err != nil || len(fds) != 2 {
+				peer.Close()
+				return
+			}
+			ack, file := os.NewFile(uintptr(fds[0]), "reply"), os.NewFile(uintptr(fds[1]), "upper")
+			if flags&(unix.MSG_CTRUNC|unix.MSG_TRUNC) != 0 || string(msg[:n]) != `["kuasar-mount","--kuasar-slot=1:6c617465:6964:1048576:3"]` {
+				ack.WriteString("invalid slot or malformed request " + string(msg[:n]))
+				file.Close()
+				ack.Close()
+				return
+			}
+			_, err = file.WriteString("x")
+			file.Close()
+			if err == nil && i == 1 {
+				ack.WriteString("ok")
+			}
+			// Deliberately lose the first acknowledgement after the successful hand-off.
+			ack.Close()
+		}
+	}()
 	size := int64(1 << 20)
 	req := BindDiskRequest{SlotName: "late", Disk: config.DiskV1{Kind: "disk", Version: 1, Size: &size}}
 	binding := &config.SlotBinding{ID: "id", SourceID: req.Disk.Identity(), SizeBytes: size}
 	h := &SnapshotHandler{EnableCheckpoint: true, sentry: &sentryProcess{
-		binary: bin, dir: dir, id: "sandbox", disks: sentryDisks{
+		session: client.session, dir: dir, id: "sandbox", disks: sentryDisks{
 			{}, {name: "other", slot: &sentrySlot{}},
 			{name: "late", slot: &sentrySlot{binding: binding, pending: true}, upper: f},
 		},

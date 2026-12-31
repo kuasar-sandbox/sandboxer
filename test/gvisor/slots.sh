@@ -4,10 +4,8 @@
 set -euo pipefail
 umask 077
 : "${BIN:?directory with sandbox-ctl, vmlinux and sandbox-runtime.bundle}"
-: "${SANDBOX_GVISOR_PATH:?path to the matching Kuasar runsc}"
 BIN=$(realpath "$BIN")
-export SANDBOX_GVISOR_PATH
-SANDBOX_GVISOR_PATH=$(realpath "$SANDBOX_GVISOR_PATH")
+"${SANDBOX_GVISOR_PATH:-$BIN/sandbox-ctl}" gvisor --check
 BUSYBOX=$(realpath "${BUSYBOX:-/usr/bin/busybox}")
 unset MANIFEST_KEY MANIFEST_CONFIG SANDBOX_CONFIG SANDBOX_RUN_ROOT SANDBOX_BASE_ROOT
 cd "$(dirname "$0")/../.."

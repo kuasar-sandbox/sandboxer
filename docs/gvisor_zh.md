@@ -18,15 +18,17 @@ Go SDK 的 `Executor` 零值沿用 KVM。从 E 冷启动时先用 `sandbox.OpenR
 
 1. 在本仓执行 `make sandbox-ctl`。gVisor 路径不需要 CH。
 2. 在配套的 [guest-runtime](https://github.com/kuasar-sandbox/guest-runtime/pull/178) 上执行 `make sandbox-init sandbox-runtime`。使用支持动态槽位、静态磁盘投影和[受管文件刷新](https://github.com/kuasar-sandbox/guest-runtime/pull/174)的版本，通过 `boot.runtime` 显式指定可信 EROFS 包。从 E 冷启时，内容身份相同的包可以改名。恢复内存快照时保持绝对路径和内容一致。
-3. 使用包含 `kuasar/slots.patch` 的[项目 fork](https://github.com/kuasar-sandbox/gvisor/tree/4a040ad82a5e82e01173ed644182dfe4397375a9/experimental/kuasar)，检出 `4a040ad82a5e82e01173ed644182dfe4397375a9`，运行 `bash experimental/kuasar/build.sh executor`。脚本会验证生成的 Go 源码输入。在打印的构建目录下找到 `out`，将其中的 `runsc`、相邻的 `gvisor-bin/` 辅助程序目录及 `sums` 一同部署，保持目录结构。
+3. 按发布摘要校验宿主制品 `gvisor-sentry-x86_64-vX.Y.Z.tar.gz`。将三个可执行文件安装到 `bin/sandbox-ctl` 同级的 `bin/gvisor-bin/` 目录。升级和回退时一并切换 CLI 和 Sentry。
 
 ```bash
-export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
-(cd /opt/kuasar/gvisor && sha256sum -c sums)
-"$SANDBOX_GVISOR_PATH" --version
+/opt/kuasar/bin/sandbox-ctl gvisor --check
 ```
 
-预期版本为 `runsc version kuasar-v1-<构建哈希>`。只使用可信的本地 checkpoint，保留能恢复存量快照的构建，直至快照退役。构建不兼容时拒绝恢复。修改执行器字段不能转换快照。
+预期输出 `kuasar-launch/1 kuasar-v1-<构建哈希>`。启动前核对 gVisor 模块路径、版本、校验和、目标平台、Go 工具链和 Sentry 构建身份，同时检查两个辅助程序可执行。纯 KVM 安装无需 Sentry 制品。
+
+CLI 在 `cmd/sandbox-ctl` 独立模块中构建。使用 Go 1.27.5 和 `make sandbox-ctl`，Makefile 会按需创建临时工作区。使用已有开发工作区时，将本仓根目录、`cmd/sandbox-ctl` 及依赖的未发布组件一起加入。SDK 用户可用 `SANDBOX_GVISOR_PATH` 指向配套的 `sandbox-ctl`。内部子命令 `gvisor` 负责单次运行期间的启动和管理，通过私有 Unix 分组套接字报告就绪状态、交接磁盘、更新网络和请求中继。
+
+只使用可信的本地 checkpoint。保留原配套构建和 Runtime 直至快照退役，迁移前的内存快照仍应使用原版启动器恢复。构建不兼容时拒绝恢复。修改执行器字段不能转换快照。
 
 调用者需要 Linux amd64、seccomp、命名空间、已启用 CPU 和内存控制器的 cgroup v2、`/dev/fuse`、独立 FUSE 挂载及恢复所用的 userfaultfd 权限。提供独占的空 cgroup 或允许创建私有叶节点。运行目录应足够短，以免超过 Unix socket 路径限制。
 
@@ -57,7 +59,7 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
 
 ## 可选以太网与端口管理
 
-[Sandboxer RFC #612](https://github.com/kuasar-sandbox/sandboxer/issues/612) 支持在回环接口之外接入一张静态 IPv4 网卡。先升级 [Connector #156](https://github.com/kuasar-sandbox/connector/pull/156) 对应的 TAPFD provider，再部署配套的 runsc、guest-runtime 和 Sandboxer。旧 provider 无法确认裸以太网帧格式，启动会被拒绝。KVM 沿用 virtio 帧头。
+[Sandboxer RFC #612](https://github.com/kuasar-sandbox/sandboxer/issues/612) 支持在回环接口之外接入一张静态 IPv4 网卡。先升级 [Connector #156](https://github.com/kuasar-sandbox/connector/pull/156) 对应的 TAPFD provider，再部署配套的 Sentry、guest-runtime 和 Sandboxer。旧 provider 无法确认裸以太网帧格式，启动会被拒绝。KVM 沿用 virtio 帧头。
 
 ```yaml
 network:
@@ -132,13 +134,13 @@ sandbox-ctl disk list --path-id demo
 
 访问空槽返回 I/O 错误。绑定成功表示已交付介质。首次访问时 Sentry 才挂载 ext4 并投影对应目录，缺失的子目录会按需建立。无效介质在访问时报错并保留绑定。磁盘挂载后开始计量，多处投影只计一次。本地快照保留空槽、已绑未挂载、部分投影和全部挂载状态。内存快照需要配套的执行器构建和 Runtime Bundle。
 
-按上文设置 `SANDBOX_GVISOR_PATH` 后运行 `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh`。需要静态 BusyBox、e2fsprogs 和 PyYAML。脚本在两个槽位之间插入静态盘，验证反向绑定、逐盘用量和四次内存恢复。
+完成配套检查后运行 `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh`。需要静态 BusyBox、e2fsprogs 和 PyYAML。脚本在两个槽位之间插入静态盘，验证反向绑定、逐盘用量和四次内存恢复。
 
 ## 验证
 
 设置 `GVISOR_TEST_DISKS=1` 验证 mkfs、八块混合数据盘、并发写入、多目录投影、内部挂载、回环转发与私有静态 cgroup。加上 `GVISOR_TEST_RETAIN=1` 可验证托管实例退役与 Reset 幂等性。
 
-在本仓以具备所需权限的身份运行[两代恢复测试](../test/gvisor/checkpoint.sh)。`BIN` 下应有 `sandbox-ctl`、`vmlinux` 和 `sandbox-runtime.bundle`。准备含静态 BusyBox 的底图及兼容的 ext4 可写层。脚本核对进程 PID、匿名内存、共享脏映射、删除后仍保持打开的文件、磁盘写入、钩子顺序、恢复信号和执行器冲突拒绝。
+在本仓以具备所需权限的身份运行[两代恢复测试](../test/gvisor/checkpoint.sh)。可提前编译 `test/fixtures/gvisorexec` 和 `test/fixtures/gvisorexec/guest`，分别用 `FIXTURE` 和 `PROBE` 传入绝对路径，避免以 root 身份编译。`BIN` 下应有 `sandbox-ctl`、`gvisor-bin/`、`vmlinux` 和 `sandbox-runtime.bundle`。准备含静态 BusyBox 的底图及兼容的 ext4 可写层。脚本核对进程 PID、匿名内存、共享脏映射、删除后仍保持打开的文件、磁盘写入、钩子顺序、恢复信号和执行器冲突拒绝。
 
 ```bash
 BIN=/opt/kuasar/bin SYSTEMD=runtime bash test/gvisor/checkpoint.sh lower.raw upper.raw

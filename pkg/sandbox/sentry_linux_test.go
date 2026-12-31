@@ -106,10 +106,10 @@ func TestSentryRequiresProjectBuild(t *testing.T) {
 	if runtime.GOARCH != "amd64" {
 		t.Skip("Linux amd64 only")
 	}
-	bin := t.TempDir() + "/runsc"
+	bin := t.TempDir() + "/sandbox-ctl"
 	t.Setenv("SANDBOX_GVISOR_PATH", bin)
 	for _, build := range []string{"upstream", "kuasar-v1-abc", "kuasar-v1-" + strings.Repeat("z", 64), "kuasar-v1-" + strings.Repeat("1", 64)} {
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'runsc version "+build+"'\n"), 0700); err != nil {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n[ \"$*\" = 'gvisor --check' ] || exit 1\necho 'kuasar-launch/1 "+build+"'\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		path, hash, err := ProbeSentry(t.Context())
@@ -159,15 +159,15 @@ func TestSentryCaptureCapabilities(t *testing.T) {
 
 func TestSentryQueueArguments(t *testing.T) {
 	p := VMParams{NetMAC: "02:00:00:00:00:01", SnapCfg: &config.SandboxConfig{Network: config.NetworkConfig{IP: "192.0.2.2/24", Nexthop: "192.0.2.1", MTU: 1400}}}
-	cmd := &exec.Cmd{Args: []string{"runsc", "run", "id"}}
+	cmd := &exec.Cmd{Args: []string{"sandbox-ctl", "cold", "id"}}
 	attachSentryQueue(cmd, p)
-	if !slices.Equal(cmd.Args, []string{"runsc", "run", "--kuasar-tap-fd=3", "--kuasar-net=" + p.NetMAC, "id"}) {
+	if !slices.Equal(cmd.Args, []string{"sandbox-ctl", "cold", "--kuasar-tap-fd=3", "--kuasar-net=" + p.NetMAC, "id"}) {
 		t.Fatal(cmd.Args)
 	}
 	p.SentryImages = &gvisorstate.Images{}
-	cmd = &exec.Cmd{Args: []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "id"}, ExtraFiles: make([]*os.File, 3)}
+	cmd = &exec.Cmd{Args: []string{"sandbox-ctl", "restore", "--image-path=/proc/self/fd/5", "id"}, ExtraFiles: make([]*os.File, 3)}
 	attachSentryQueue(cmd, p)
-	if !slices.Equal(cmd.Args, []string{"runsc", "restore", "--image-path=/proc/self/fd/5", "--kuasar-tap-fd=6", "--kuasar-net=192.0.2.2/24," + p.NetMAC + ",192.0.2.1,1400", "id"}) {
+	if !slices.Equal(cmd.Args, []string{"sandbox-ctl", "restore", "--image-path=/proc/self/fd/5", "--kuasar-tap-fd=6", "--kuasar-net=192.0.2.2/24," + p.NetMAC + ",192.0.2.1,1400", "id"}) {
 		t.Fatal(cmd.Args)
 	}
 }
@@ -175,15 +175,15 @@ func TestSentryQueueArguments(t *testing.T) {
 func TestSentryQueueReconfigurationIsRestoreOnly(t *testing.T) {
 	p := VMParams{ReconfigureSentryNetwork: true, NetMAC: "02:00:00:00:00:01",
 		SnapCfg: &config.SandboxConfig{Network: config.NetworkConfig{IP: "198.51.100.2/32", Nexthop: "198.51.100.1", MTU: 1380}}}
-	cmd := &exec.Cmd{Args: []string{"runsc", "run", "id"}}
+	cmd := &exec.Cmd{Args: []string{"sandbox-ctl", "cold", "id"}}
 	attachSentryQueue(cmd, p)
 	if slices.Contains(cmd.Args, "--kuasar-reconfigure-network") {
 		t.Fatal(cmd.Args)
 	}
 	p.SentryImages = &gvisorstate.Images{}
-	cmd = &exec.Cmd{Args: []string{"runsc", "restore", "id"}}
+	cmd = &exec.Cmd{Args: []string{"sandbox-ctl", "restore", "id"}}
 	attachSentryQueue(cmd, p)
-	if !slices.Equal(cmd.Args, []string{"runsc", "restore", "--kuasar-tap-fd=3", "--kuasar-net=198.51.100.2/32," + p.NetMAC + ",198.51.100.1,1380", "--kuasar-reconfigure-network", "id"}) {
+	if !slices.Equal(cmd.Args, []string{"sandbox-ctl", "restore", "--kuasar-tap-fd=3", "--kuasar-net=198.51.100.2/32," + p.NetMAC + ",198.51.100.1,1380", "--kuasar-reconfigure-network", "id"}) {
 		t.Fatal(cmd.Args)
 	}
 }

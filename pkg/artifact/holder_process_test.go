@@ -20,13 +20,17 @@ import (
 // Exercise the launcher with the actual CLI, inherited configuration and
 // process boundary. No receiving goroutine is injected into the resolver.
 func TestMain(m *testing.M) {
+	if inherited := os.Getenv("KUASAR_TEST_HOLDER_BINARY"); inherited != "" {
+		os.Setenv("PATH", filepath.Dir(inherited)+string(os.PathListSeparator)+os.Getenv("PATH"))
+		os.Exit(m.Run())
+	}
 	dir, err := os.MkdirTemp("", "artifact-holder-test-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	binary := filepath.Join(dir, "sandbox-ctl")
-	command := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, "../../cmd/sandbox-ctl")
+	command := exec.Command("../../scripts/with-cli-workspace.sh", filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", binary, "./cmd/sandbox-ctl")
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	if err = command.Run(); err != nil {

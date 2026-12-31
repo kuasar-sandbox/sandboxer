@@ -157,7 +157,7 @@ type VMParams struct {
 
 	// CH inherits a TAPFD queue after the memfd (fd 4). Sentry inherits a
 	// raw queue after any image descriptors. Close the Sentry handoff copy
-	// once runsc is running. Callers retain fallback cleanup on spawn errors.
+	// once the launcher is ready. Callers retain fallback cleanup on spawn errors.
 	// NetMAC is the effective guest MAC.
 	TapFile *os.File
 	NetMAC  string
@@ -1306,7 +1306,7 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 	chStdioCleanup := func() {}
 	if sentry != nil {
 		if p.SentryImages == nil {
-			cmd = sentry.command(backendCtx, "run", sentry.id)
+			cmd = sentry.command(backendCtx, "cold", sentry.id)
 		} else {
 			cmd, err = sentry.restoreCommand(backendCtx)
 			if err != nil {
@@ -1369,7 +1369,21 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		backendWG.Wait()
 		return -1, fmt.Errorf("sandbox start cancelled: %w", err)
 	}
-	if err := startCH(cmd, p.NetnsFile); err != nil {
+	var remote *os.File
+	if sentry != nil {
+		endpoint, err := sentry.attach(cmd)
+		if err != nil {
+			cancelBackends()
+			backendWG.Wait()
+			return -1, err
+		}
+		remote = endpoint
+	}
+	spawnErr := startCH(cmd, p.NetnsFile)
+	if remote != nil {
+		remote.Close()
+	}
+	if err := spawnErr; err != nil {
 		cancelBackends()
 		backendWG.Wait()
 		return -1, fmt.Errorf("spawn CH: %w", err)
@@ -1500,13 +1514,13 @@ func ServeAndWait(p VMParams) (exitCode int, retErr error) {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	})
 
-	// runsc can publish its control socket before the restored kernel
+	// Sentry can publish its control socket before the restored kernel
 	// accepts tasks. No management relay may exec inside a partial kernel.
 	if sentry != nil {
 		if err = sentry.waitRunning(postSpawnCtx); err == nil {
 			if p.TapFile != nil {
 				_ = p.TapFile.Close()
-			} // runsc now owns the queue
+			} // the launcher now owns the queue
 			err = sentry.startLinks(backendCtx, vsockBase, launchSock)
 		}
 		if err != nil {
