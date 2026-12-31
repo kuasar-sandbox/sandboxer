@@ -37,7 +37,7 @@ func TestCacheReclaimWireRoundTrip(t *testing.T) {
 	intent := &CacheReclaimIntent{ID: 3, Bytes: 4 << 20, Observation: 2}
 	original := &Message{Type: TypeCacheReclaimUpdate, Token: "token", CacheReclaim: &CacheReclaimState{
 		RunID: testCacheReclaimRun, Current: 8 << 20, LastSeq: 7, Intent: intent,
-		Done: &CacheReclaimDone{Task: task, Current: 8 << 20, Intent: intent},
+		Done: &CacheReclaimDone{Task: task, Current: 8 << 20, Intent: intent, EvictedCleanPages: new(uint64)},
 	}, CacheReclaimAck: 6, CacheReclaimStatus: &CacheReclaimStatus{InFlightTasks: 1, InFlightBytes: 4 << 20, LegacyParticipants: 2}}
 	var wire bytes.Buffer
 	if err := WriteMessage(&wire, original); err != nil {
@@ -50,6 +50,10 @@ func TestCacheReclaimWireRoundTrip(t *testing.T) {
 	copyState := CloneCacheReclaimState(original.CacheReclaim)
 	copyState.Intent.Bytes = 4096
 	copyState.Done.Intent.ID = 99
+	*copyState.Done.EvictedCleanPages = 42
+	if *original.CacheReclaim.Done.EvictedCleanPages != 0 {
+		t.Fatal("mutable RPC snapshot aliases the completed page count")
+	}
 	if original.CacheReclaim.Intent.Bytes != 4<<20 || original.CacheReclaim.Done.Intent.ID != 3 {
 		t.Fatal("mutable RPC snapshot aliases the live outbox")
 	}
@@ -61,7 +65,7 @@ func TestCacheReclaimClientUpdateAndStateSync(t *testing.T) {
 	defer serverConn.Close()
 	client := &Client{conn: clientConn, token: "before"}
 	task := CacheReclaimTask{RunID: testCacheReclaimRun, Seq: 1, Source: CacheReclaimAutonomous, IntentID: 1, MaxBytes: 4 << 20, Target: 8 << 20}
-	state := CacheReclaimState{RunID: testCacheReclaimRun, Current: 8 << 20, LastSeq: 1, Done: &CacheReclaimDone{Task: task, Current: 8 << 20}}
+	state := CacheReclaimState{RunID: testCacheReclaimRun, Current: 8 << 20, LastSeq: 1, Done: &CacheReclaimDone{Task: task, Current: 8 << 20, EvictedCleanPages: new(uint64(1024))}}
 	errs := make(chan error, 1)
 	requests := make(chan Message, 2)
 	go func() {
@@ -94,7 +98,7 @@ func TestCacheReclaimClientUpdateAndStateSync(t *testing.T) {
 	if err != nil || synced.CacheReclaimAck != 1 || !HasFeature(synced.ClientFeatures, FeatureCacheReclaimV1) || client.Token() != "after" {
 		t.Fatalf("sync: %+v %v", synced, err)
 	}
-	if req := <-requests; req.Type != TypeCacheReclaimUpdate || req.CacheReclaim.Done.Task.Seq != 1 || req.CacheRequested != 0 {
+	if req := <-requests; req.Type != TypeCacheReclaimUpdate || !reflect.DeepEqual(req.CacheReclaim, &state) || req.CacheRequested != 0 {
 		t.Fatalf("intent/completion used wrong message: %+v", req)
 	}
 	if req := <-requests; req.Type != TypeStateSync || !reflect.DeepEqual(req.CacheReclaim, &state) {
@@ -102,5 +106,19 @@ func TestCacheReclaimClientUpdateAndStateSync(t *testing.T) {
 	}
 	if err := <-errs; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCacheReclaimOptionalPageCounts(t *testing.T) {
+	var wire bytes.Buffer
+	if err := WriteMessage(&wire, &Message{Type: TypeCacheReclaimUpdate, CacheReclaim: &CacheReclaimState{Done: &CacheReclaimDone{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(wire.Bytes(), []byte("evicted_clean_pages")) {
+		t.Fatal("missing page count was serialized as a measurement")
+	}
+	msg, err := ReadMessage(&wire)
+	if err != nil || msg.CacheReclaim.Done.EvictedCleanPages != nil {
+		t.Fatalf("legacy completion: %+v, %v", msg, err)
 	}
 }

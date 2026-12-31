@@ -38,6 +38,9 @@ type CacheReclaimDone struct {
 	Task    CacheReclaimTask    `json:"task"`
 	Current uint64              `json:"current"`
 	Intent  *CacheReclaimIntent `json:"intent,omitempty"`
+	// EvictedCleanPages counts only removals made by this task, including
+	// removals before a failed physical shrink. Nil means unreported.
+	EvictedCleanPages *uint64 `json:"evicted_clean_pages,omitempty"`
 }
 
 // CacheReclaimState is also included in StateSync. LastSeq is retained after
@@ -79,6 +82,9 @@ func CloneCacheReclaimState(in *CacheReclaimState) *CacheReclaimState {
 	}
 	if in.Done != nil {
 		done := *in.Done
+		if done.EvictedCleanPages != nil {
+			done.EvictedCleanPages = new(*done.EvictedCleanPages)
+		}
 		done.Intent = CloneCacheReclaimIntent(in.Done.Intent)
 		out.Done = &done
 	}
@@ -91,4 +97,16 @@ func CloneCacheReclaimIntent(in *CacheReclaimIntent) *CacheReclaimIntent {
 	}
 	out := *in
 	return &out
+}
+
+// CacheReclaimView counts accepted completions in one member lifetime.
+// Compare samples only for the same client and StatsID. YieldTasks is a
+// subset of CompletedTasks. UnreportedTasks counts missing or invalid pages.
+type CacheReclaimView struct {
+	StatsID                   string `json:"stats_id"`
+	CompletedTasks            uint64 `json:"completed_tasks"`
+	YieldTasks                uint64 `json:"yield_tasks"`
+	TotalReturnedBytes        uint64 `json:"total_returned_bytes"`
+	ReportedEvictedCleanPages uint64 `json:"reported_evicted_clean_pages"`
+	UnreportedTasks           uint64 `json:"unreported_tasks"`
 }

@@ -1,7 +1,9 @@
 package resctl
 
 import (
+	"bytes"
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -50,7 +52,7 @@ func TestCoordinatedCacheRequiresPermitAndRetainsCompletion(t *testing.T) {
 	}
 	c.adjust(false)
 	state := h.cacheReclaimState()
-	if state.Done == nil || state.Done.Current != 8*mib || state.Done.Intent == nil || state.Done.Intent.Bytes != 4*mib || h.CacheReservation() != 8*mib {
+	if state.Done == nil || state.Done.Current != 8*mib || state.Done.EvictedCleanPages == nil || *state.Done.EvictedCleanPages != 0 || state.Done.Intent == nil || state.Done.Intent.Bytes != 4*mib || h.CacheReservation() != 8*mib {
 		t.Fatalf("missing physically completed outbox: %+v", state)
 	}
 	if local := h.localState(); local.cacheReclaim.Done == nil || local.cacheReservation != 8*mib {
@@ -84,6 +86,53 @@ func TestCoordinatedCacheRequiresPermitAndRetainsCompletion(t *testing.T) {
 	c.adjust(true)
 	if s := h.cacheReclaimState(); s.Task != nil || s.Done != nil || s.Intent != nil || s.LastSeq != 2 {
 		t.Fatalf("consumed opportunity resurrected: %+v", s)
+	}
+}
+
+func TestCoordinatedCacheReportsTaskEvictions(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name string
+		used int
+		want uint64
+	}{
+		{"unused", 0, 0},
+		{"partly_used", 6 * mib, 512},
+		{"full", 8 * mib, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := disconnectedCoordinatedCache(t, 8*mib)
+			disk, err := diffstore.OpenDisk(filepath.Join(t.TempDir(), "disk.diff"), nil,
+				diffstore.DiffInit{CreateSize: 8 * mib}, diffstore.WithCache(c.cache))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			if tc.used > 0 {
+				if _, err := disk.WriteAt(bytes.Repeat([]byte{0x72}, tc.used), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := disk.Drain(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task := resource.CacheReclaimTask{RunID: coordinatedTestRun, Seq: 1, Source: resource.CacheReclaimYield, MaxBytes: 4 * mib, Target: 4 * mib}
+			for range 2 {
+				if err := h.acceptCacheReclaimResponse(&task, 0); err != nil {
+					t.Fatal(err)
+				}
+				c.adjust(false)
+				done := h.localState().cacheReclaim.Done
+				if done == nil || done.Current != task.Target || done.EvictedCleanPages == nil || *done.EvictedCleanPages != tc.want {
+					t.Fatalf("want %d evictions at %d bytes, got %+v", tc.want, task.Target, done)
+				}
+				// A mutable snapshot must not alter the next retransmission.
+				*done.EvictedCleanPages++
+			}
+			if got := disk.BackendStats()["diff_cache_resize_evicted_pages"]; got != tc.want {
+				t.Fatalf("disk evictions=%v, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

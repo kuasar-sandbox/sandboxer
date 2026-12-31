@@ -161,6 +161,13 @@ Per-disk backend counters `diff_cache_admission_evicted_pages`,
 `diff_cache_resize_evicted_pages` and `diff_cache_upper_read_miss_pages`
 count replaced, reclaimed and missed upper pages respectively.
 
+When a coordinated task finishes, its optional `done.evicted_clean_pages`
+counts 4 KiB Clean pages removed by all its shrink steps, including pages
+removed before a backing rollback. Unused capacity can be returned without
+evicting any pages. The runtime retains the measured value, including zero,
+until ACK and resends it unchanged during StateSync. Older runtimes can omit
+it. This diagnostic field does not affect grants or settlement.
+
 When Admit also confirms `cache_reclaim_v1`, idle cache produces a finite
 background intent through `cache_reclaim_update`. It never releases pages
 without a node-issued task. The node coordinates autonomous reclaim and

@@ -891,8 +891,10 @@ func TestCOWCacheElasticCapacityRefusesBusyShrink(t *testing.T) {
 	gate := newWorkerGate()
 	defer gate.open()
 	// Freeze the writer so dirty and writeback pages cannot be evicted.
-	cache, err := newCache(4*cowBlockSize, 4*cowBlockSize, cacheHooks{beforeWrite: func([]*cachePage) error {
-		gate.wait()
+	cache, err := newCache(4*cowBlockSize, 4*cowBlockSize, cacheHooks{beforeWrite: func(pages []*cachePage) error {
+		if pages[0].key.block != 3 {
+			gate.wait()
+		}
 		return nil
 	}})
 	if err != nil {
@@ -900,15 +902,20 @@ func TestCOWCacheElasticCapacityRefusesBusyShrink(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cache.Close() })
 	cow := cachedCOW(t, cache, 4, nil)
+	// Leave exactly one Clean page, fewer than the two needed by the step.
+	writePage(t, cow, 3, 0x54)
+	if err := cow.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	writePage(t, cow, 0, 0x51)
 	awaitSignal(t, gate.entered)
 	writePage(t, cow, 1, 0x52)
 	writePage(t, cow, 2, 0x53)
-	if ok, err := cache.TryResizeCapacity(2 * cowBlockSize); err != nil || ok {
-		t.Fatalf("shrink must wait for frozen/dirty pages: %v, %v", ok, err)
+	if ok, evicted, err := cache.TryResizeCapacityWithEvictions(2 * cowBlockSize); err != nil || ok || evicted != 0 {
+		t.Fatalf("blocked shrink: ok=%t evicted=%d err=%v", ok, evicted, err)
 	}
-	if got := cache.Stats(); got.Capacity != 4*cowBlockSize || got.Used != 3*cowBlockSize {
-		t.Fatalf("failed shrink changed quota or dropped dirty pages: %+v", got)
+	if got := cache.Stats(); got.Capacity != 4*cowBlockSize || got.Used != 4*cowBlockSize {
+		t.Fatalf("failed shrink changed quota or dropped pages: %+v", got)
 	}
 	gate.open()
 	if err := cow.Drain(context.Background()); err != nil {
@@ -917,7 +924,7 @@ func TestCOWCacheElasticCapacityRefusesBusyShrink(t *testing.T) {
 	if ok, err := cache.TryResizeCapacity(2 * cowBlockSize); err != nil || !ok {
 		t.Fatalf("shrink after writeback: %v, %v", ok, err)
 	}
-	for i, value := range []byte{0x51, 0x52, 0x53} {
+	for i, value := range []byte{0x51, 0x52, 0x53, 0x54} {
 		checkRead(t, cow, i, bytes.Repeat([]byte{value}, cowBlockSize))
 	}
 }

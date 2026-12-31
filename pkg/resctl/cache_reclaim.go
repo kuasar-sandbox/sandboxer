@@ -109,7 +109,7 @@ func (h *ControllerHooks) acceptCacheReclaimResponse(task *resource.CacheReclaim
 
 // completeCacheReclaim records a safe physical return before any network call.
 // StateSync can therefore never resurrect charge after a disconnected return.
-func (h *ControllerHooks) completeCacheReclaim(task resource.CacheReclaimTask, current uint64, intent *resource.CacheReclaimIntent) error {
+func (h *ControllerHooks) completeCacheReclaim(task resource.CacheReclaimTask, current, evictedCleanPages uint64, intent *resource.CacheReclaimIntent) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	state := &h.cacheReclaim
@@ -119,7 +119,10 @@ func (h *ControllerHooks) completeCacheReclaim(task resource.CacheReclaimTask, c
 	}
 	state.Task = nil
 	state.Intent = resource.CloneCacheReclaimIntent(intent)
-	state.Done = &resource.CacheReclaimDone{Task: task, Current: current, Intent: resource.CloneCacheReclaimIntent(intent)}
+	state.Done = &resource.CacheReclaimDone{
+		Task: task, Current: current, Intent: resource.CloneCacheReclaimIntent(intent),
+		EvictedCleanPages: &evictedCleanPages,
+	}
 	state.Current = current
 	h.cacheReservation = current
 	return nil

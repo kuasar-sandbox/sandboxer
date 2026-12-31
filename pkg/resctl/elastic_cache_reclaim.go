@@ -49,7 +49,7 @@ func (c *elasticCacheController) adjustCoordinatedReclaim(s diffstore.BudgetSnap
 		if task.Target != 0 {
 			wanted = min(wanted, s.Capacity-min(s.Capacity, task.Target))
 		}
-		released := c.reclaimBudget(wanted)
+		released, evicted := c.reclaimBudget(wanted)
 		after := c.cache.BudgetSnapshot()
 		current := after.Capacity
 		if after.Resident > current {
@@ -91,7 +91,7 @@ func (c *elasticCacheController) adjustCoordinatedReclaim(s diffstore.BudgetSnap
 		// A successful physical return is not a new observation that replenishes
 		// already consumed opportunity. Keep only the original unissued balance.
 		c.reclaimObserved, c.reclaimObservedSet = after, true
-		if err := c.hooks.completeCacheReclaim(task, current, next); err == nil {
+		if err := c.hooks.completeCacheReclaim(task, current, evicted, next); err == nil {
 			_ = c.hooks.syncCacheReclaim()
 		}
 		return true

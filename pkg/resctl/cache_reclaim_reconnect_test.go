@@ -64,6 +64,7 @@ func TestCoordinatedCacheReconnectReplaysLostCompletion(t *testing.T) {
 			return &resource.Message{Type: resource.TypeAck, CacheReservation: budget, CacheReclaimTask: task, CacheReclaimAck: ack}, false
 		case resource.TypeStateSync:
 			if req.CacheReclaim == nil || req.CacheReclaim.Done == nil || req.CacheReclaim.Done.Task.Seq != 1 ||
+				req.CacheReclaim.Done.EvictedCleanPages == nil || *req.CacheReclaim.Done.EvictedCleanPages != 0 ||
 				req.CacheReclaim.LastSeq != 1 || req.AppliedCacheReservation != 8*mib || req.CacheReclaim.Done.Current != 8*mib {
 				return &resource.Message{Type: resource.TypeError, Msg: "state sync lost accepted task/completed outbox"}, false
 			}
