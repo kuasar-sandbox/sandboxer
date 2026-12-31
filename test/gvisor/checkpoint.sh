@@ -242,8 +242,11 @@ start() {
     if ((DISKS && generation == 0)); then
         args+=(--config "$WORK/host.yaml:$WORK/inputs/disks.yaml")
     fi
+    # Sentry reopens its inherited stderr. A regular file would give it a
+    # separate offset and let guest output overwrite earlier launcher logs.
+    # A single pipe reader preserves both writers and keeps RUN_PID on timeout.
     timeout -k 10 240 "${NETCMD[@]}" "$CTL" run "${args[@]}" --run-id "test-$generation" "$@" \
-        >"$WORK/run-$generation.log" 2>&1 &
+        > >(cat >"$WORK/run-$generation.log") 2>&1 &
     RUN_PID=$!
     local deadline=$((SECONDS + 60))
     while ((SECONDS < deadline)); do
