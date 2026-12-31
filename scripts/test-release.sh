@@ -271,7 +271,10 @@ cp "$fixture_root/main.go" "$fixture_root/cmd/sandbox-init/main.go"
 printf 'package fixture\nfunc Run() {}\n' > "$fixture_root/cmd/fixture/sdk.go"
 printf 'module github.com/kuasar-sandbox/sandboxer/cmd/sandbox-ctl\n\ngo 1.24\n' > "$fixture_root/cmd/sandbox-ctl/go.mod"
 printf 'package main\nimport "github.com/kuasar-sandbox/sandboxer/cmd/fixture"\nfunc main(){fixture.Run()}\n' > "$fixture_root/cmd/sandbox-ctl/main.go"
-go -C "$TMP" work init ./project ./project/cmd/sandbox-ctl
+# Only this synthetic project has a second workspace. Resolve its toolchain
+# with GOWORK=off, so the product's source driver retains its selected modules.
+fixture_go="$(go -C "$TMP" env GOROOT)/bin/go"
+"$fixture_go" -C "$TMP" work init ./project ./project/cmd/sandbox-ctl
 fixture_project_sha="$(init_fixture_repo "$fixture_root" LICENSE LICENSES NOTICE .gitignore scripts native-deps/Makefile go.mod main.go cmd)"
 (cd "$fixture_root" && GOWORK=off GOOS=linux GOARCH=amd64 go build -buildvcs=true -o "$TMP/go-fixture" .)
 release_materials_require_go_revision "$TMP/go-fixture" "$fixture_project_sha"
@@ -290,7 +293,7 @@ if (release_materials_require_go_revision "$TMP/unstamped-go-fixture" "$fixture_
   fail "release accepted a binary without source stamping"
 fi
 for binary in sandbox-ctl sandbox-init; do
-  (cd "$fixture_root" && GOWORK="$TMP/go.work" GOOS=linux GOARCH=amd64 go build -buildvcs=true -o "$TMP/bin/$binary" "./cmd/$binary")
+  (cd "$fixture_root" && GOWORK="$TMP/go.work" GOOS=linux GOARCH=amd64 "$fixture_go" build -buildvcs=true -o "$TMP/bin/$binary" "./cmd/$binary")
 done
 # Native fixture is inspected, never executed.
 install -m 0755 "$TMP/go-fixture" "$TMP/bin/cloud-hypervisor"
