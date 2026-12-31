@@ -265,6 +265,46 @@ func TestElasticCacheSubsegmentPhysicalBudget(t *testing.T) {
 	}
 }
 
+func TestResizeRollbackKeepsCleanEvictions(t *testing.T) {
+	if !ElasticCacheSupported() {
+		t.Skip("elastic cache requires independently chargeable 4 KiB pages")
+	}
+	cache, err := NewElasticCache(4*cowBlockSize, 0, 4*cowBlockSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cache.Close() })
+	d := cachedCOW(t, cache, 4, nil)
+	for i := range 3 {
+		writePage(t, d, i, byte(i+1))
+	}
+	if err := d.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Withhold the one unused slot. The single Clean eviction succeeds, but
+	// backing.reclaim cannot release both slots and keeps the old charge.
+	cache.mu.Lock()
+	held := cache.backing.take()
+	cache.mu.Unlock()
+	ok, evicted, err := cache.TryResizeCapacityWithEvictions(2 * cowBlockSize)
+	cache.mu.Lock()
+	cache.backing.put(held)
+	cache.mu.Unlock()
+	if err == nil || ok || evicted != 1 || cache.Err() != nil {
+		t.Fatalf("shrink: ok=%t evicted=%d err=%v sticky=%v", ok, evicted, err, cache.Err())
+	}
+	if got := cache.BudgetSnapshot(); got.Capacity != 4*cowBlockSize || got.Resident != got.Capacity || got.Used != 2*cowBlockSize {
+		t.Fatalf("unexpected rollback: %+v", got)
+	}
+	if ok, evicted, err := cache.TryResizeCapacityWithEvictions(2 * cowBlockSize); err != nil || !ok || evicted != 0 {
+		t.Fatalf("retry: ok=%t evicted=%d err=%v", ok, evicted, err)
+	}
+	for i := range 3 {
+		checkRead(t, d, i, bytes.Repeat([]byte{byte(i + 1)}, cowBlockSize))
+	}
+}
+
 func TestResizeRollbackReportsFatalOutsideLocks(t *testing.T) {
 	if !ElasticCacheSupported() {
 		t.Skip("elastic cache requires independently chargeable 4 KiB pages")
@@ -331,8 +371,8 @@ func TestCacheAdmissionEvictionsAndUpperMissesByDisk(t *testing.T) {
 	counts(b, 0, 0)
 	checkRead(t, a, 0, bytes.Repeat([]byte{0x31}, cowBlockSize))
 	counts(a, 2, 1)
-	if ok, err := cache.TryResizeCapacity(cowBlockSize); err != nil || !ok {
-		t.Fatalf("shrink: %t %v", ok, err)
+	if ok, evicted, err := cache.TryResizeCapacityWithEvictions(cowBlockSize); err != nil || !ok || evicted != 1 {
+		t.Fatalf("shrink: ok=%t evicted=%d err=%v", ok, evicted, err)
 	}
 	counts(b, 0, 0)
 	checkRead(t, b, 0, []byte{0x42})

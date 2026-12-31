@@ -219,7 +219,7 @@ func (c *elasticCacheController) adjust(tick bool) {
 		if target > 0 {
 			var released uint64
 			if (seq == 0 || seq != c.pendingAck) && s.Capacity > max(minimum, target) {
-				released = c.reclaimBudget(s.Capacity - max(minimum, target))
+				released, _ = c.reclaimBudget(s.Capacity - max(minimum, target))
 			}
 			// A lost acknowledgement may be retried without evicting more pages.
 			// StateSync can cancel this request or replace it with a new sequence.
@@ -240,7 +240,7 @@ func (c *elasticCacheController) adjust(tick bool) {
 			idle := s.Capacity - s.Used + s.Expired
 			if s.Capacity > minimum && idle >= cacheBudgetUnit {
 				wanted := min(s.Capacity-minimum, idle/cacheBudgetUnit*cacheBudgetUnit)
-				if released := c.reclaimBudget(wanted); released > 0 {
+				if released, _ := c.reclaimBudget(wanted); released > 0 {
 					_ = c.reportReclaim(0)
 					if released == cacheMaxBatch && wanted > released {
 						c.moreIdleReclaim = true
@@ -322,12 +322,12 @@ func cacheHasGrowthDemand(s diffstore.BudgetSnapshot, margin uint64) bool {
 }
 
 // reclaimBudget releases at most one bounded request per invocation. The caller
-// never requires the requested amount to be returned.
-func (c *elasticCacheController) reclaimBudget(request uint64) uint64 {
+// may receive a partial return or no bytes even after Clean pages are evicted.
+func (c *elasticCacheController) reclaimBudget(request uint64) (released, evictedCleanPages uint64) {
 	s := c.cache.BudgetSnapshot()
 	minimum := min(s.Maximum, cacheBudgetUnit)
 	if s.Capacity <= minimum || request == 0 || c.ctx.Err() != nil {
-		return 0
+		return 0, 0
 	}
 	size := min(request, min(cacheMaxBatch, s.Capacity-minimum))
 	beforeDemand := s.Demand
@@ -336,7 +336,8 @@ func (c *elasticCacheController) reclaimBudget(request uint64) uint64 {
 	var reclaimedInBurst uint64
 	for applied > next && c.ctx.Err() == nil {
 		step := max(next, applied-cachePhysicalReclaimBatch)
-		ok, err := c.cache.TryResizeCapacity(step)
+		ok, evicted, err := c.cache.TryResizeCapacityWithEvictions(step)
+		evictedCleanPages += evicted
 		if err != nil || !ok {
 			break
 		}
@@ -358,7 +359,7 @@ func (c *elasticCacheController) reclaimBudget(request uint64) uint64 {
 		c.lastDemand = beforeDemand
 		c.pendingGrowth = false
 	}
-	return s.Capacity - applied
+	return s.Capacity - applied, evictedCleanPages
 }
 
 // Physical pages are already returned when the node sees a lower baseline.

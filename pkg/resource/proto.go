@@ -234,6 +234,9 @@ type ReservationView struct {
 	Provisional           bool          `json:"provisional"`
 	RecoverySource        string        `json:"recovery_source"`
 	StartupExpired        bool          `json:"startup_expired,omitempty"`
+
+	// Only paginated admin_list responses carry per-member reclaim results.
+	CacheReclaim *CacheReclaimView `json:"cache_reclaim,omitempty"`
 }
 
 // Key is the unique instance cursor. SID is accepted only for read-only

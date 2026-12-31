@@ -143,6 +143,11 @@ Runner 按新准入的 4 KiB 缓存页估算增长速率，在突发写耗尽当
 `diff_cache_resize_evicted_pages` 和 `diff_cache_upper_read_miss_pages`
 分别统计为新页腾位而淘汰的页数、缩容淘汰的页数和 upper 读未命中的页数。
 
+协调回收完成时，可选字段 `done.evicted_clean_pages` 汇总本任务各步实际移除的 4 KiB
+Clean 页，包括物理收缩回滚前已经淘汰的页。仅返还空闲容量时，淘汰页数可为零。
+运行时收到 ACK 前保留原值，StateSync 重发沿用同一结果。旧运行时可省略该字段。
+该统计只供诊断，不参与授额和结算。
+
 Admit 同时确认 `cache_reclaim_v1` 后，闲置缓存只通过独立的
 `cache_reclaim_update` 报告有限主动意图，获得节点许可后才执行物理回收。
 节点使用同一个有限后台执行路径协调主动回收与缓存不足时的补充让渡；

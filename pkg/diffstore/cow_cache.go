@@ -306,17 +306,24 @@ func NewElasticCache(maxCacheSize, maxDirtySize, initialSize uint64, options ...
 // remains in force. Elastic caches also reclaim physical backing pages
 // before reporting a successful shrink to the resource controller.
 func (c *Cache) TryResizeCapacity(size uint64) (bool, error) {
-	return c.resizeCapacity(context.Background(), size, false)
+	return c.resizeCapacity(context.Background(), size, false, nil)
+}
+
+// TryResizeCapacityWithEvictions reports Clean pages removed by this call,
+// even if the backing shrink later fails and capacity is restored.
+func (c *Cache) TryResizeCapacityWithEvictions(size uint64) (ok bool, evictedCleanPages uint64, err error) {
+	ok, err = c.resizeCapacity(context.Background(), size, false, &evictedCleanPages)
+	return ok, evictedCleanPages, err
 }
 
 // ApplyGrantedGrowth installs an already authorized elastic grant in 1 MiB
 // steps. On failure, BudgetSnapshot reports the installed prefix. Writers can
 // wait for a local step before replacing active Clean pages.
 func (c *Cache) ApplyGrantedGrowth(ctx context.Context, size uint64) (bool, error) {
-	return c.resizeCapacity(ctx, size, true)
+	return c.resizeCapacity(ctx, size, true, nil)
 }
 
-func (c *Cache) resizeCapacity(ctx context.Context, size uint64, granted bool) (bool, error) {
+func (c *Cache) resizeCapacity(ctx context.Context, size uint64, granted bool, evicted *uint64) (bool, error) {
 	if size == 0 || size%cowBlockSize != 0 || size/cowBlockSize > uint64(c.maxCapacity) {
 		return false, fmt.Errorf("diffstore: effective cache size outside configured bounds")
 	}
@@ -409,6 +416,9 @@ func (c *Cache) resizeCapacity(ctx context.Context, size uint64, granted bool) (
 				victim := c.oldestCleanLocked()
 				victim.key.cow.resizeEvictions++
 				c.releaseLocked(victim)
+			}
+			if evicted != nil {
+				*evicted = uint64(excess)
 			}
 		}
 	}
