@@ -24,7 +24,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	testHolderBinary = filepath.Join(directory, "sandbox-ctl")
-	command := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", testHolderBinary, "../../cmd/sandbox-ctl")
+	command := exec.Command("../../scripts/with-cli-workspace.sh", filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", testHolderBinary, "./cmd/sandbox-ctl")
 	if output, err := command.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "build holder: %v: %s\n", err, output)
 		os.RemoveAll(directory)

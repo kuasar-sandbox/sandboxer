@@ -71,7 +71,7 @@ build: sandbox-ctl cloud-hypervisor
 
 sandbox-ctl:
 	@mkdir -p "$(BINDIR)"
-	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 $(GO) build $(GO_BUILD_FLAGS) -ldflags '$(VERSION_LDFLAGS)' -o "$(BINDIR)/sandbox-ctl" ./cmd/sandbox-ctl
+	GOOS=linux GOARCH=$(GO_ARCH) CGO_ENABLED=0 GO="$(GO)" ./scripts/with-cli-workspace.sh ./scripts/build-cli.sh '$(VERSION_LDFLAGS)' $(GO_BUILD_FLAGS) -o "$(BINDIR)/sandbox-ctl"
 	$(call link_bin,sandbox-ctl)
 
 native-deps:
@@ -87,10 +87,10 @@ test: test-e2e-scripts
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-environment-rust.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-cloud-hypervisor-retry.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-environment-tools.py
-	CGO_ENABLED=0 $(GO) test ./...
+	CGO_ENABLED=0 GO="$(GO)" ./scripts/with-cli-workspace.sh $(GO) test ./... ./cmd/sandbox-ctl/...
 
 vet:
-	CGO_ENABLED=0 $(GO) vet ./...
+	CGO_ENABLED=0 GO="$(GO)" ./scripts/with-cli-workspace.sh $(GO) vet ./... ./cmd/sandbox-ctl/...
 
 clean:
 	rm -rf bin build

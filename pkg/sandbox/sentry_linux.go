@@ -27,7 +27,6 @@ import (
 	"github.com/kuasar-sandbox/sandboxer/pkg/memory"
 	"github.com/kuasar-sandbox/sandboxer/pkg/memorycheckpoint"
 	"github.com/kuasar-sandbox/sandboxer/pkg/proto"
-	"github.com/kuasar-sandbox/sandboxer/pkg/resctl"
 	"github.com/kuasar-sandbox/sandboxer/pkg/snapshot"
 	"github.com/kuasar-sandbox/sandboxer/pkg/util"
 	"github.com/kuasar-sandbox/sandboxer/pkg/vhost"
@@ -154,8 +153,10 @@ func prepareSentryHost(cfg *config.SandboxConfig, kernel, required string) (prep
 }
 
 type sentryProcess struct {
+	boot                                  []byte
+	session                               *net.UnixConn
+	sendMu                                sync.Mutex
 	binary, build, root, id, control, dir string
-	cg                                    *resctl.CgroupController
 	disks                                 sentryDisks
 	imageFiles                            *gvisorblock.Images
 	parent                                *gvisorstate.Images
@@ -179,11 +180,15 @@ func ProbeSentry(ctx context.Context) (string, string, error) {
 	}
 	bin := os.Getenv("SANDBOX_GVISOR_PATH")
 	if bin == "" {
-		bin = "runsc"
+		if self, e := os.Executable(); e == nil && filepath.Base(self) == "sandbox-ctl" {
+			bin = self
+		} else {
+			bin = "sandbox-ctl"
+		}
 	}
 	bin, err := util.LocateBinary(bin)
 	if err != nil {
-		return "", "", fmt.Errorf("gvisor requires the Kuasar runsc build (SANDBOX_GVISOR_PATH): %w", err)
+		return "", "", fmt.Errorf("gvisor requires the Kuasar launcher build (SANDBOX_GVISOR_PATH): %w", err)
 	}
 	bin, err = filepath.Abs(bin)
 	if err != nil {
@@ -191,14 +196,14 @@ func ProbeSentry(ctx context.Context) (string, string, error) {
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ver, err := exec.CommandContext(probe, bin, "--version").Output()
+	ver, err := exec.CommandContext(probe, bin, "gvisor", "--check").CombinedOutput()
 	if err != nil {
-		return "", "", fmt.Errorf("probe runsc: %w", err)
+		return "", "", fmt.Errorf("check gVisor launcher and Sentry: %w: %.1024s", err, ver)
 	}
-	version, _, _ := strings.Cut(string(ver), "\n")
-	hash, ok := strings.CutPrefix(version, "runsc version kuasar-v1-")
+	version := strings.TrimSuffix(string(ver), "\n")
+	hash, ok := strings.CutPrefix(version, "kuasar-launch/1 kuasar-v1-")
 	if _, err := hex.DecodeString(hash); !ok || len(hash) != 64 || err != nil {
-		return "", "", errors.New("gvisor requires a compatible Kuasar runsc build")
+		return "", "", errors.New("gvisor requires a compatible Kuasar launcher build")
 	}
 	return bin, hash, nil
 }
@@ -219,7 +224,7 @@ func newSentryProcess(ctx context.Context, p VMParams) (*sentryProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &sentryProcess{binary: bin, build: hash, dir: dir, root: filepath.Join(dir, "s"), id: "ks" + control[:12], control: control, cg: p.Cgroup, logf: p.Logf}
+	s := &sentryProcess{binary: bin, build: hash, dir: dir, root: filepath.Join(dir, "s"), id: "ks" + control[:12], control: control, logf: p.Logf}
 	if p.SentryImages != nil {
 		if p.SentryImages.Info.Build != hash {
 			os.RemoveAll(dir)
@@ -276,38 +281,23 @@ func (s *sentryProcess) configure(p VMParams) error {
 	if len(s.socket()) >= 108 {
 		return errors.New("gvisor: runtime directory too long for control socket")
 	}
-	caps := strings.Fields("CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_KILL CAP_CHOWN CAP_FOWNER CAP_SETPCAP CAP_NET_ADMIN CAP_NET_RAW CAP_MKNOD CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_FSETID CAP_SYS_RESOURCE")
-	type object = map[string]any
-	var ns []object
-	for _, kind := range []string{"mount", "pid", "uts", "ipc", "network"} {
-		ns = append(ns, object{"type": kind})
-	}
-	oci := object{
-		"ociVersion":  "1.0.2",
-		"root":        object{"path": empty, "readonly": true},
-		"annotations": object{"dev.kuasar.sandbox.root": "v1", "dev.gvisor.spec.rootfs.type": "erofs", "dev.gvisor.spec.rootfs.source": bundle},
-		"process":     object{"args": []string{"/sbin/init", "sentry", s.control}, "cwd": "/", "user": object{"uid": 0, "gid": 0}, "env": []string{"PATH=/bin:/sbin:/opt/sandbox-runtime/bin:/usr/bin"}, "capabilities": object{"bounding": caps, "effective": caps, "permitted": caps}},
-		"mounts":      []object{{"type": "proc", "source": "proc", "destination": "/proc"}, {"type": "sysfs", "source": "sysfs", "destination": "/sys"}, {"type": "tmpfs", "source": "tmpfs", "destination": "/dev"}},
-		"linux":       object{"namespaces": ns, "resources": object{"memory": object{"limit": p.CapBytes}}},
-	}
-	data, err := json.Marshal(oci)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(s.dir, "config.json"), data, 0600)
+	s.boot, err = json.Marshal(struct {
+		Bundle, Control, Build string
+		Capacity               uint64
+	}{bundle, s.control, s.build, uint64(p.CapBytes)})
+	return err
 }
 
 func (s *sentryProcess) socket() string { return filepath.Join(s.root, "runsc-"+s.id+".sock") }
 
 func (s *sentryProcess) command(ctx context.Context, args ...string) *exec.Cmd {
-	prefix := []string{"--root=" + s.root, "--platform=systrap", "--network=none", "--allow-live-tcp-migration=false", "--allow-connected-on-save=false", "--ignore-cgroups", "--in-sandbox-cgroup=v2", "--overlay2=none", "--directfs=false"}
-	cmd := exec.CommandContext(ctx, s.binary, append(prefix, args...)...)
+	cmd := exec.CommandContext(ctx, s.binary, args...)
 	cmd.Dir = s.dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
 }
 
-// attachSentryQueue is called once when starting runsc. For a cold runtime
+// attachSentryQueue is called once when starting the launcher. For a cold runtime
 // only the MAC is known. Restore must rebuild the entire NIC before sockets.
 func attachSentryQueue(cmd *exec.Cmd, p VMParams) {
 	identity := p.NetMAC
@@ -321,20 +311,6 @@ func attachSentryQueue(cmd *exec.Cmd, p VMParams) {
 		cmd.Args = append(cmd.Args, "--kuasar-reconfigure-network")
 	}
 	cmd.Args = append(cmd.Args, id)
-}
-
-func (s *sentryProcess) run(ctx context.Context, files []*os.File, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := s.command(ctx, append(args, s.id)...)
-	cmd.ExtraFiles = files
-	if err := s.cg.ConfigureSysProcAttr(cmd.SysProcAttr); err != nil {
-		return err
-	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("runsc %s: %w: %.1024s", args[0], err, out)
-	}
-	return nil
 }
 
 func (s *sentryProcess) bind(ctx context.Context, disks []DiskBackend, cfg *config.SandboxConfig, fresh uint16, ioctl *vhost.IOController) error {
@@ -359,50 +335,25 @@ func (s *sentryProcess) destroy() error {
 
 func (s *sentryProcess) close() error {
 	s.drainLinks()
-	err := s.destroy()
+	// This cleanup runs after reaping the launcher (or failing to spawn).
+	// The launcher owns Sentry teardown. Only retirement sends delete and
+	// needs to distinguish a missing acknowledgement from a successful stop.
+	var err error
+	if s.session != nil {
+		s.session.Close()
+	}
 	if s.imageFiles != nil {
 		err = errors.Join(err, s.imageFiles.Close())
 	}
 	err = errors.Join(err, s.disks.close())
-	if err != nil {
-		return err
-	}
-	return os.RemoveAll(s.dir)
+	return errors.Join(err, os.RemoveAll(s.dir))
 }
 
-// A relay lives in the outer PID namespace. No application path or argument
-// participates in constructing its command. Closing stdin cancels idle accept.
+// The launcher waits on a relay inside Sentry. Closing stdin cancels idle accept.
 type sentryRelay struct {
-	cmd *exec.Cmd
+	cmd interface{ Wait() error }
 	in  io.WriteCloser
 	out io.ReadCloser
-}
-
-func (s *sentryProcess) relay(ctx context.Context, side string) (*sentryRelay, error) {
-	cmd := s.command(ctx, "exec", s.id, "/opt/sandbox-runtime/bin/sandbox-init", "sentry-relay", "--"+side, s.control)
-	if err := s.cg.ConfigureSysProcAttr(cmd.SysProcAttr); err != nil {
-		return nil, err
-	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		in.Close()
-		return nil, err
-	}
-	// The stdio pipes are also owned by the relay task inside Sentry.
-	// Killing just the outer runsc client leaves the acceptor alive during
-	// capture. Signal EOF first, then join the client before freezing.
-	cmd.Cancel = func() error { _ = in.Close(); return nil }
-	cmd.WaitDelay = 4 * time.Second
-	if err = cmd.Start(); err != nil {
-		in.Close()
-		out.Close()
-		return nil, err
-	}
-	return &sentryRelay{cmd, in, out}, nil
 }
 
 func (r *sentryRelay) bridge(conn net.Conn, first []byte) {
@@ -579,32 +530,4 @@ func (s *sentryProcess) abortCapture(c *gvisorstate.Capture) error {
 		}
 	}
 	return s.startLinks(s.linkParent, s.base, s.launch)
-}
-
-// Wait for the restore process to publish running state before accepting the
-// one-shot guest Restore exchange. An exec started against a partial state
-// directory can exit before it ever connects to PID 1.
-func (s *sentryProcess) waitRunning(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var last string
-	for {
-		cmd := s.command(ctx, "state", s.id)
-		if err := s.cg.ConfigureSysProcAttr(cmd.SysProcAttr); err != nil {
-			return err
-		}
-		out, err := cmd.CombinedOutput()
-		var state struct {
-			Status string `json:"status"`
-		}
-		if err == nil && json.Unmarshal(out, &state) == nil && state.Status == "running" {
-			return nil
-		}
-		last = string(out)
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("gvisor waiting for running state: %w: %.512s", ctx.Err(), last)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
 }

@@ -303,6 +303,10 @@ release_materials_finish() {
     # have their notices collected separately. Organization membership is not
     # a license-material exemption.
     case "$module" in
+      github.com/kuasar-sandbox/sandboxer)
+        # The nested CLI and the SDK come from one clean project checkout.
+        [[ "$version" == '(devel)' && "$checksum" == '-' ]] || fail "sandboxer SDK must come from the selected project"
+        continue ;;
       github.com/kuasar-sandbox/accelerator|github.com/kuasar-sandbox/connector|github.com/kuasar-sandbox/guest-runtime) continue ;;
     esac
     directory="$(release_materials_go_source "$module" "$version" "$checksum")"
@@ -355,6 +359,9 @@ release_materials_validate_go() (
     # Only explicitly supported sibling modules use separately collected
     # notices. Other modules, including go-erofs, stay versioned dependencies.
     case "$unit:$module" in
+      sandboxer:github.com/kuasar-sandbox/sandboxer)
+        [[ "$version" == '(devel)' && "$checksum" == '-' ]] || fail "sandboxer SDK must come from the selected project"
+        label=project ;;
       sandboxer:github.com/kuasar-sandbox/accelerator|sandboxer:github.com/kuasar-sandbox/connector|sandboxer:github.com/kuasar-sandbox/guest-runtime|\
       orchestrator:github.com/kuasar-sandbox/accelerator|orchestrator:github.com/kuasar-sandbox/connector|orchestrator:github.com/kuasar-sandbox/sandboxer|\
       runtime:github.com/kuasar-sandbox/accelerator|runtime:github.com/kuasar-sandbox/sandboxer)

@@ -1050,7 +1050,7 @@ scratch；Windows 挂载目录、仅 tmpfs 测试或跳过特权用例不能证�
 
 ```bash
 # 准备好的 Go 源码环境；TMPDIR 应位于待测文件系统：
-CGO_ENABLED=0 go test -skip='^TestRace' -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
+CGO_ENABLED=0 ./scripts/with-cli-workspace.sh go test -skip='^TestRace' -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
   ./pkg/config ./pkg/sandboxfile ./pkg/snapshot ./pkg/restore ./pkg/sandbox ./pkg/ctl ./cmd/sandbox-ctl
 # 在协调源码工作区中，仅执行已标记的 race 用例：
 python3 -B ../kuasar-sandbox/ci/integration/race_cases.py

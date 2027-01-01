@@ -86,7 +86,7 @@ check_go_binary() {
     || fail "Go build info is missing from $file"
   awk -F '\t' -v expected_arch="$go_arch" -v expected="github.com/kuasar-sandbox/sandboxer/cmd/$(basename "$file")" '
     $2 == "path" { paths++; if ($3 != expected) bad=1 }
-    $2 == "mod" { modules++; if ($3 != "github.com/kuasar-sandbox/sandboxer") bad=1 }
+    $2 == "mod" { modules++; if ($3 != "github.com/kuasar-sandbox/sandboxer" && ($3 != expected || $3 != "github.com/kuasar-sandbox/sandboxer/cmd/sandbox-ctl")) bad=1 }
     $2 == "build" && $3 ~ /^GOOS=/ { os++; if ($3 != "GOOS=linux") bad=1 }
     $2 == "build" && $3 ~ /^GOARCH=/ { arch++; if ($3 != "GOARCH=" expected_arch) bad=1 }
     END { exit bad || paths != 1 || modules != 1 || os != 1 || arch != 1 }

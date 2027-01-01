@@ -30,23 +30,33 @@ image in operator-owned locations, protected from workload writes.
    disk slots, static Sentry disk projections and [managed restore files](https://github.com/kuasar-sandbox/guest-runtime/pull/174). Bind the trusted EROFS bundle through `boot.runtime`.
    E cold boot accepts a new basename with the same content identity. Keep
    the absolute binding and contents stable for memory restore.
-3. Use the [project fork](https://github.com/kuasar-sandbox/gvisor/tree/4a040ad82a5e82e01173ed644182dfe4397375a9/experimental/kuasar)
-   with `kuasar/slots.patch` at
-   `4a040ad82a5e82e01173ed644182dfe4397375a9`. Run
-   `bash experimental/kuasar/build.sh executor`. The script checks its generated
-   Go source input. Deploy the contents of `out` under the printed
-   build directory together. Keep `runsc`, its adjacent `gvisor-bin/` helpers
-   and `sums` in the same layout.
+3. Verify the selected host archive `gvisor-sentry-x86_64-vX.Y.Z.tar.gz`
+   against its release digest. Install all three executables in
+   `bin/gvisor-bin/` alongside `bin/sandbox-ctl`. Keep the Sentry directory
+   and the CLI together when switching or rolling back a release.
 
 ```bash
-export SANDBOX_GVISOR_PATH=/opt/kuasar/gvisor/runsc
-(cd /opt/kuasar/gvisor && sha256sum -c sums)
-"$SANDBOX_GVISOR_PATH" --version
+/opt/kuasar/bin/sandbox-ctl gvisor --check
 ```
 
-Expect `runsc version kuasar-v1-<build hash>`. Use trusted local checkpoints
-and keep their matching build until retirement. Reject incompatible state.
-Changing the executor field cannot convert a snapshot.
+Expect `kuasar-launch/1 kuasar-v1-<build hash>`. The check compares the
+gVisor module path, version and checksum, the build target, the toolchain
+and the linked Sentry identity. It also checks that both native helpers
+are executable. A KVM-only installation needs no Sentry files.
+
+The CLI builds from the nested `cmd/sandbox-ctl` module. Use Go 1.27.5 and
+`make sandbox-ctl`. The Makefile creates a temporary workspace when needed.
+If using a development workspace, include both this checkout and its
+`cmd/sandbox-ctl` module alongside any unpublished component inputs.
+SDK users can set `SANDBOX_GVISOR_PATH` to a matching `sandbox-ctl`.
+The internal `gvisor` command is a private launcher for one sandbox generation.
+It has no standalone lifecycle API. It sends readiness, disk handoffs,
+network changes and relay requests over a private Unix packet connection.
+
+Keep the original executable set and trusted runtime available for existing
+memory checkpoints. This includes the original launcher for checkpoints made
+before the CLI migration. Incompatible builds reject restore. Changing the
+executor field cannot convert a checkpoint.
 
 The caller needs Linux amd64, seccomp, namespace support, cgroup v2 with CPU
 and memory controls, access to `/dev/fuse`, detached FUSE mounts and userfaultfd
@@ -88,7 +98,7 @@ sandbox-ctl run --restore "$SNAPSHOT" --config restore-host.yaml \
 [Sandboxer RFC #612](https://github.com/kuasar-sandbox/sandboxer/issues/612)
 adds one static IPv4 interface to loopback. Upgrade the TAPFD provider
 ([Connector #156](https://github.com/kuasar-sandbox/connector/pull/156))
-first, then deploy the matching runsc, guest bundle and Sandboxer. A legacy
+first, then deploy the matching Sentry, guest bundle and Sandboxer. A legacy
 provider cannot acknowledge raw frames. KVM keeps its virtio headers.
 
 ```yaml
@@ -264,15 +274,16 @@ even with multiple projections. Local snapshots preserve empty, bound,
 partially projected and fully mounted states. Keep the executor build and
 runtime bundle paired with the snapshot.
 
-Run `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh` with
-`SANDBOX_GVISOR_PATH` set as above. The test uses a static BusyBox,
+Run `BIN=/opt/kuasar/bin bash test/gvisor/slots.sh` after the pairing check. The test uses a static BusyBox,
 e2fsprogs and PyYAML. It checks reverse binding order around a static
 disk, per-disk occupancy and four memory restores.
 
 ## Validate
 
+Set `FIXTURE` and `PROBE` to absolute paths to prebuilt `test/fixtures/gvisorexec`
+and `test/fixtures/gvisorexec/guest` executables to skip compilation as root.
 From this checkout run the privileged [two-generation test](../test/gvisor/checkpoint.sh).
-`BIN` must contain `sandbox-ctl`, `vmlinux` and `sandbox-runtime.bundle`. Supply
+`BIN` must contain `sandbox-ctl`, `gvisor-bin/`, `vmlinux` and `sandbox-runtime.bundle`. Supply
 a prepared lower containing static BusyBox and a compatible ext4 upper. The
 script checks PID continuity, anonymous memory, shared dirty mappings, an
 unlinked open file, disk writes, hook order, restore signals and mismatch refusal.

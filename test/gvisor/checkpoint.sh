@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in Linux/amd64 test. No KVM, image extraction, host mount or mkfs.
 #
-#   BIN=/absolute/bin SANDBOX_GVISOR_PATH=/absolute/runsc \
+#   BIN=/absolute/bin \
 #     bash test/gvisor/checkpoint.sh LOWER.raw UPPER.raw
 #
 # BIN contains sandbox-ctl, vmlinux (E identity only) and the matching
@@ -33,10 +33,7 @@ UPPER=$(realpath "$2")
 SYSTEMD=${SYSTEMD:-off}
 case "$SYSTEMD" in off|auto|runtime|provided) ;; *) echo "bad SYSTEMD" >&2; exit 2;; esac
 if [[ ${PREPARE_ONLY:-0} != 1 ]]; then
-    : "${SANDBOX_GVISOR_PATH:?path to the matching Kuasar runsc}"
-    export SANDBOX_GVISOR_PATH
-    SANDBOX_GVISOR_PATH=$(realpath "$SANDBOX_GVISOR_PATH")
-    [[ -x $SANDBOX_GVISOR_PATH && -x $BIN/sandbox-ctl ]]
+    "${SANDBOX_GVISOR_PATH:-$BIN/sandbox-ctl}" gvisor --check
 fi
 unset MANIFEST_KEY MANIFEST_CONFIG SANDBOX_CONFIG SANDBOX_RUN_ROOT SANDBOX_BASE_ROOT
 
@@ -70,19 +67,6 @@ esac
 if ((RETAIN)); then START+=(--retain-instance test-instance); fi
 if ((DISKS)); then
     START+=(--connect "$WORK/49983:127.0.0.1:49983" --connect "$WORK/49999:127.0.0.1:49999")
-    # Count only forwarding helpers. Management and exec keep using --guest.
-    # Record starts per generation so an unexpected reconnect is visible.
-    export GVISOR_REAL_RUNSC="$SANDBOX_GVISOR_PATH"
-    export SANDBOX_GVISOR_PATH="$WORK/trace-runsc"
-    cat >"$SANDBOX_GVISOR_PATH" <<'SH'
-#!/bin/bash
-set -eu
-for arg; do
-    if [[ $arg == --forward ]]; then echo start >>"$GVISOR_FORWARD_LOG"; fi
-done
-exec "$GVISOR_REAL_RUNSC" "$@"
-SH
-    chmod 700 "$SANDBOX_GVISOR_PATH"
 fi
 cleanup() {
     local status=$?
@@ -114,9 +98,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-CGO_ENABLED=0 go build -trimpath -o "$WORK/fixture" ./test/fixtures/gvisorexec
-CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$WORK/probe" ./test/fixtures/gvisorexec/guest
-E=$("$WORK/fixture" pack "$WORK/inputs" "$LOWER" "$UPPER" \
+# A privileged test host can use fixtures built on a separate machine.
+if [[ -z ${FIXTURE:-} ]]; then
+    FIXTURE="$WORK/fixture"
+    CGO_ENABLED=0 go build -trimpath -o "$FIXTURE" ./test/fixtures/gvisorexec
+fi
+if [[ -z ${PROBE:-} ]]; then
+    PROBE="$WORK/probe"
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$PROBE" ./test/fixtures/gvisorexec/guest
+fi
+E=$("$FIXTURE" pack "$WORK/inputs" "$LOWER" "$UPPER" \
     "$BIN/vmlinux" "$BIN/sandbox-runtime.bundle" "$SYSTEMD")
 python3 - "$BIN" >"$WORK/host.yaml" <<'PY'
 import json, pathlib, sys
@@ -239,7 +230,6 @@ start() {
     local generation=$1
     shift
     if [[ -n $NETNS ]]; then replace_tap "$generation"; fi
-    export GVISOR_FORWARD_LOG="$WORK/forward-$generation"
     local args=("${START[@]}")
     if [[ -n $DNS_PEER ]]; then
         network_files_prepare "$generation"
@@ -252,8 +242,11 @@ start() {
     if ((DISKS && generation == 0)); then
         args+=(--config "$WORK/host.yaml:$WORK/inputs/disks.yaml")
     fi
+    # Sentry reopens its inherited stderr. A regular file would give it a
+    # separate offset and let guest output overwrite earlier launcher logs.
+    # A single pipe reader preserves both writers and keeps RUN_PID on timeout.
     timeout -k 10 240 "${NETCMD[@]}" "$CTL" run "${args[@]}" --run-id "test-$generation" "$@" \
-        >"$WORK/run-$generation.log" 2>&1 &
+        > >(cat >"$WORK/run-$generation.log") 2>&1 &
     RUN_PID=$!
     local deadline=$((SECONDS + 60))
     while ((SECONDS < deadline)); do
@@ -269,7 +262,7 @@ start() {
 }
 install_probe() {
     # Only the in-sandbox process writes files inside the guest.
-    timeout -k 3 45 "$CTL" exec "${TARGET[@]}" --tty=false --stdin-from "$WORK/probe" -- \
+    timeout -k 3 45 "$CTL" exec "${TARGET[@]}" --tty=false --stdin-from "$PROBE" -- \
         /bin/busybox sh -ec '
             cd /run/lifecycle-probe
             /bin/busybox cat >pending
@@ -303,7 +296,8 @@ def check(port):
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     list(pool.map(check, ["49983", "49999"] * 8))
 PY
-    [[ $(wc -l <"$GVISOR_FORWARD_LOG") == 1 ]]
+    # Count actual Sentry exec starts after the concurrent connections.
+    [[ $(grep -Fc 'kuasar-launch: forward relay started' "$WORK/run-$generation.log") == 1 ]]
     # Compare logical occupancy against independent reads through each
     # workload mount. Two projections of d0 and d1 must not double count.
     guest stat -f -c '%b %f %S %s' / /d{0..7} >"$WORK/blocks-$generation"
@@ -433,7 +427,7 @@ PY
     if ((DISKS)); then wait "$client"; fi
     wait "$RUN_PID"
     RUN_PID=""
-    SNAPSHOT=$("$WORK/fixture" check "$WORK/base/gv/checkpoint" "g$id" "$WORK/checkpoint-$id.json")
+    SNAPSHOT=$("$FIXTURE" check "$WORK/base/gv/checkpoint" "g$id" "$WORK/checkpoint-$id.json")
 }
 reject_wrong_executor() {
     local rc=0
