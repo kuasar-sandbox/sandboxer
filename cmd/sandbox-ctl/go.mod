@@ -4,7 +4,7 @@ go 1.27.5
 
 // Build with the sibling SDK in the same workspace. The root module must
 // stay usable by SDK consumers without the gVisor dependency graph.
-require github.com/kuasar-sandbox/gvisor v0.0.0-20261231234134-310c439ee3c1
+require github.com/kuasar-sandbox/gvisor v0.1.0
 
 require (
 	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
