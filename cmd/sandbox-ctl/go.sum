@@ -15,8 +15,8 @@ github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl76
 github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
 github.com/google/subcommands v1.0.2-0.20190508160503-636abe8753b8 h1:8nlgEAjIalk6uj/CGKCdOO8CQqTeysvcW4RFZ6HbkGM=
 github.com/google/subcommands v1.0.2-0.20190508160503-636abe8753b8/go.mod h1:ZjhPrFU+Olkh9WazFPsl27BQ4UPiG37m3yTrtFlrHVk=
-github.com/kuasar-sandbox/gvisor v0.0.0-20261231234134-310c439ee3c1 h1:DwlgnII3pMjKXcbUD59zq0nbTtt6zY0MoTpa0iR7+As=
-github.com/kuasar-sandbox/gvisor v0.0.0-20261231234134-310c439ee3c1/go.mod h1:1KWfd8nFDfipy+nEdLU0jAsBO4hfipYVcu9cCQZq20E=
+github.com/kuasar-sandbox/gvisor v0.1.0 h1:c8vK4/C3vR9TA6f0vPbWIr/7HkH0AYWpkCWeYBurlGA=
+github.com/kuasar-sandbox/gvisor v0.1.0/go.mod h1:1KWfd8nFDfipy+nEdLU0jAsBO4hfipYVcu9cCQZq20E=
 github.com/libp2p/go-buffer-pool v0.0.2 h1:QNK2iAFa8gjAe1SPz6mHSMuCcjs+X1wlHzeOSqcmlfs=
 github.com/libp2p/go-buffer-pool v0.0.2/go.mod h1:MvaB6xw5vOrDl8rYZGLFdKAuk/hRoRZd1Vi32+RXyFM=
 github.com/libp2p/go-yamux/v5 v5.1.0 h1:8Qlxj4E9JGJAQVW6+uj2o7mqkqsIVlSUGmTWhlXzoHE=
