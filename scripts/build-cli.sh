@@ -16,6 +16,8 @@ if [[ $GOARCH == amd64 ]]; then
         -o "$tools/kuasar-build-id" "$module/cmd/kuasar-build-id"
     identity=$("$tools/kuasar-build-id")
     [[ $identity =~ ^kuasar-v1-[0-9a-f]{64}$ ]] || { echo 'invalid Sentry identity' >&2; exit 1; }
-    ldflags+=" -s -w -X $module/runsc/version.version=$identity"
+    # usage_perf.py needs the CLI's Go symbols and DWARF. Leave stripping
+    # to the caller. The shared identity describes the separate Sentry.
+    ldflags+=" -X $module/runsc/version.version=$identity"
 fi
 "$go" build -mod=readonly -ldflags "$ldflags" "$@" ./cmd/sandbox-ctl

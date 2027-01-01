@@ -1379,7 +1379,7 @@ path, tmpfs-only run or skipped privileged test does not establish those results
 
 ```bash
 # In the prepared Go source environment, with TMPDIR on the filesystem under test:
-CGO_ENABLED=0 go test -skip='^TestRace' -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
+CGO_ENABLED=0 ./scripts/with-cli-workspace.sh go test -skip='^TestRace' -count=1 ./pkg/diffstore/... ./pkg/vhost ./pkg/artifact \
   ./pkg/config ./pkg/sandboxfile ./pkg/snapshot ./pkg/restore ./pkg/sandbox ./pkg/ctl ./cmd/sandbox-ctl
 # In the coordinated source workspace, run only the marked race cases:
 python3 -B ../kuasar-sandbox/ci/integration/race_cases.py
